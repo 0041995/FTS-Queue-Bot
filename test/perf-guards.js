@@ -115,7 +115,9 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
     '禁止给挂单扫描加缓存（会基于过期数据决策）');
   assert(/const mine = await scanMyActiveOrders/.test(text), '卖单必须保留独立扫描');
   assert(!/getCurrentRound|roundIdCache/.test(text), '禁止给 currentRound 加缓存（领取轮次可能滞后）');
-  assert(/inst\.queue\.currentRound\(room\)/.test(text), 'currentRound 必须实时读链');
+  // v1.8.6: 实时读链的形式从 inst.queue/readQueue 固化合约改为 queueOf(p)(绑定节点池选中的
+  // provider)。断言意图不变: currentRound 每次都必须真实发起链上读，不允许任何形式的缓存。
+  assert(/queueOf\(p\)\.currentRound\(room\)/.test(text), 'currentRound 必须实时读链');
   assert(!/getCurrentRound\(room\)/.test(text), '不得替换为缓存版 currentRound');
   assert(!/const jsBodies = new Map\(\)/.test(text), '网页合约探测链路保持原样');
   assert(!/Promise\.all\(\[\s*mgr\.rpc\(p => p\.getTransactionCount/.test(text),

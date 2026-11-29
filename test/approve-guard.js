@@ -126,7 +126,11 @@ function makeEnsure(cfg, balOverride) {
     CFG,
     ethers,
     computeApproveTarget,
-    mgr: { rpc: async (fn) => fn(inst) },
+    // v1.8.6: ensureFunds 改为"用节点池选中的 provider 发请求"(usdtOf(p)/p.getBalance)，
+    // 桩同步升级: rpc 回调收到 provider 桩，usdtOf 返回账号的 USDT 合约桩。
+    mgr: { rpc: async (fn) => fn({ getBalance: async () => ethers.parseEther('1') }) },
+    usdtOf: () => inst.usdt,
+    queueOf: () => (inst.queue || {}),
     info: () => { }, err: () => { }, errOnce: () => { }, warnOnce: () => { },
     formatError: (e) => e.message || String(e),
     roomLabel: () => '房间0',

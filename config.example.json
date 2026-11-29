@@ -1,5 +1,7 @@
 {
-  "ROOMS": [0],
+  "ROOMS": [
+    0
+  ],
   "SNIPE_MIN_COUNT": 30,
   "SNIPE_MAX_COUNT": 60,
   "SNIPE_DELAY_MS": 0,
@@ -15,7 +17,10 @@
   "RPC_MIN_SPACING_MS": 40,
   "ACCOUNT_STAGGER_MS": 120,
   "NODE_POOL_ENABLED": true,
-  "NODE_TIER_CONCURRENCY": { "fast": 14, "slow": 12 },
+  "NODE_TIER_CONCURRENCY": {
+    "fast": 14,
+    "slow": 12
+  },
   "CLAIM_WIN": true,
   "MINER_ENABLED": false,
   "MINER_MODE": "old",
@@ -30,6 +35,7 @@
   "FLEX_DONOR_KEEP_BNB": 0.01,
   "GAME_URL": "https://fatris.fans/dapp/game",
   "MARKET_URL": "https://fatris.fans/dapp/market",
+  "MARKET_ADDR": "0xC9D3812ed8860c9A9B282626C52E1f93Db1F8075",
   "WEB_AUTO_SYNC": false,
   "WEB_SYNC_ALLOW_FUNDS_KEYS": false,
   "TRADE_BUY_ENABLED": false,

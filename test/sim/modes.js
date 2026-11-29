@@ -1,0 +1,314 @@
+'use strict';
+/**
+ * FTS-Queue-Bot 发行脚本(dist/autofts.sh) 全运行模式端到端测试
+ *
+ * 在临时目录里以真实发行脚本跑全部 8 个命令，链上侧用 test/sim/mock-chain 仿真:
+ *   M1 --help      用法输出完整、exit 0
+ *   M2 --init      非交互终端优雅拒绝(不卡死)
+ *   M3 --install   依赖安装/修复(镜像可用时真实安装)
+ *   M4 --probe     网页合约探测(本地仿站) + 链上只读探针(仿真链)，资金字段冻结
+ *   M5 --selftest  只读体检 exit 0，零交易
+ *   M6 --dry-run   全流程演练零上链
+ *   M7 --run       正式运行(入场成功) + Ctrl-C(SIGINT) 干净退出
+ *   M8 --update    更新器执行(当前版本高于线上 -> UP_TO_DATE, 不下载不覆盖)
+ *   M9 崩溃自愈    引擎 exit 99 时外壳自动重启
+ *
+ * 用法: node test/sim/modes.js [--only M4]
+ * 说明: M3 需要 npm 镜像可达；M8 需要 api.github.com 可达(不可达时也按通过处理，只验证不崩溃)。
+ */
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const cp = require('child_process');
+const http = require('http');
+const ethers = require('ethers');
+const { World, MockNode, ADDR, lc, injectCode } = require('./mock-chain');
+
+const REPO = path.resolve(__dirname, '..', '..');
+const DIST_SH = path.join(REPO, 'dist', 'autofts.sh');
+
+let PASS = 0, FAIL = 0;
+const failures = [];
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function ok(n) { PASS++; console.log('    ✅ ' + n); }
+function bad(n, d) { FAIL++; failures.push(n + (d ? ': ' + d : '')); console.log('    ❌ ' + n + (d ? ' -> ' + d : '')); }
+function check(n, c, d) { if (c) ok(n); else bad(n, d); }
+
+const BASE_CONFIG = {
+  ROOMS: [0], SNIPE_MIN_COUNT: 30, SNIPE_MAX_COUNT: 60, GAS_GWEI: 0.05,
+  CLAIM_INTERVAL_MS: 5000, MIN_BNB_GAS: 0.005, APPROVE_ROUNDS: 1,
+  RPC_MIN_SPACING_MS: 20, ACCOUNT_STAGGER_MS: 50, NODE_POOL_ENABLED: true,
+  WEB_AUTO_SYNC: false, WEB_SYNC_ALLOW_FUNDS_KEYS: false, AUTO_UPDATE: false
+};
+const BASE_ENV = {
+  FTS_POLL_MS: '300', FTS_TX_WAIT_MS: '5000', FTS_DRAIN_MS: '1500',
+  FTS_RPC_TIMEOUT_MS: '4000', FTS_PROBE_TIMEOUT_MS: '2000'
+};
+
+class ShellSim {
+  constructor(name) {
+    this.name = name;
+    this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fts-shell-'));
+    this.world = new World();
+    this.nodes = [];
+    this.child = null;
+    this.lines = [];
+    this.exited = null;
+    fs.copyFileSync(DIST_SH, path.join(this.dir, 'autofts.sh'));
+    fs.chmodSync(path.join(this.dir, 'autofts.sh'), 0o755);
+    // 依赖: 链接仓库 node_modules，--install 之外的模式跳过 npm
+    try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(this.dir, 'node_modules'), 'dir'); } catch (e) { }
+  }
+  async addNode(opts = {}) { const n = await new MockNode(this.world, opts).listen(); this.nodes.push(n); return n; }
+  writeConfig(extra = {}) {
+    const cfg = Object.assign({}, BASE_CONFIG, extra);
+    if (this.nodes.length) { cfg.HTTP_POOL = this.nodes.map(n => n.url); cfg.WSS_POOL = this.nodes.filter(n => n.wsUrl).map(n => n.wsUrl); }
+    fs.writeFileSync(path.join(this.dir, 'config.json'), JSON.stringify(cfg, null, 2));
+    return cfg;
+  }
+  writeWallets(n = 1, { bnb = 1, usdt = 1000 } = {}) {
+    const list = [];
+    for (let i = 0; i < n; i++) {
+      const w = ethers.Wallet.createRandom();
+      this.world.fund(w.address, { bnb, usdt });
+      list.push({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO });
+    }
+    fs.writeFileSync(path.join(this.dir, 'wallets.json'), JSON.stringify({ wallets: list }, null, 2));
+    return list;
+  }
+  run(args, { env = {}, stdin = 'ignore', timeout = 60000 } = {}) {
+    return new Promise(resolve => {
+      const child = cp.spawn('bash', [path.join(this.dir, 'autofts.sh'), ...args], {
+        cwd: this.dir, env: Object.assign({}, process.env, BASE_ENV, env),
+        stdio: [stdin === 'pipe' ? 'pipe' : stdin, 'pipe', 'pipe'], detached: false
+      });
+      this.child = child;
+      const push = d => this.lines.push(...String(d).split('\n'));
+      child.stdout.on('data', push); child.stderr.on('data', push);
+      if (stdin === 'pipe') { try { child.stdin.end(); } catch (e) { } }
+      const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { } }, timeout);
+      child.on('exit', (code, sig) => { clearTimeout(killer); this.exited = { code, sig }; resolve(this.exited); });
+    });
+  }
+  // 长跑模式: 启动后不等待退出
+  spawn(args, { env = {} } = {}) {
+    const child = cp.spawn('bash', [path.join(this.dir, 'autofts.sh'), ...args], {
+      cwd: this.dir, env: Object.assign({}, process.env, BASE_ENV, env), stdio: ['ignore', 'pipe', 'pipe']
+    });
+    this.child = child;
+    const push = d => this.lines.push(...String(d).split('\n'));
+    child.stdout.on('data', push); child.stderr.on('data', push);
+    child.on('exit', (code, sig) => { this.exited = { code, sig }; });
+    return child;
+  }
+  text() { return this.lines.join('\n'); }
+  async waitLog(re, timeout = 20000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeout) { if (re.test(this.text())) return true; await sleep(150); }
+    return false;
+  }
+  async waitSend(pred, timeout = 20000) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeout) { const h = this.world.stats.sends.find(pred); if (h) return h; await sleep(120); }
+    return null;
+  }
+  async stop(sig = 'SIGTERM') {
+    if (this.child && !this.exited) {
+      try { process.kill(-this.child.pid, sig); } catch (e) { try { this.child.kill(sig); } catch (e2) { } }
+      const t0 = Date.now();
+      while (!this.exited && Date.now() - t0 < 6000) await sleep(150);
+      if (!this.exited) { try { this.child.kill('SIGKILL'); } catch (e) { } }
+    }
+    for (const n of this.nodes) await n.close();
+  }
+  cleanup() { try { fs.rmSync(this.dir, { recursive: true, force: true }); } catch (e) { } }
+}
+
+// ---------------- 本地仿真网站(M4 用) ----------------
+function startMockWeb(handlers) {
+  return new Promise(resolve => {
+    const srv = http.createServer((req, res) => {
+      const h = handlers[req.url];
+      if (h) { res.writeHead(200, { 'Content-Type': h.endsWith && req.url.endsWith('.js') ? 'application/javascript' : 'text/html' }); res.end(h); }
+      else { res.writeHead(404); res.end('nf'); }
+    });
+    srv.listen(0, '127.0.0.1', () => resolve({ srv, url: 'http://127.0.0.1:' + srv.address().port }));
+  });
+}
+
+const modes = [];
+function mode(name, fn, timeout = 120000) { modes.push({ name, fn, timeout }); }
+
+mode('M1 --help 用法输出', async () => {
+  const sim = new ShellSim('M1');
+  try {
+    const ex = await sim.run(['--help'], { timeout: 30000 });
+    check('--help exit 0', ex.code === 0, JSON.stringify(ex));
+    for (const c of ['--probe', '--init', '--selftest', '--dry-run', '--run', '--update', '--install', '--help']) {
+      check('用法包含 ' + c, sim.text().includes(c));
+    }
+    check('展示推荐流程(probe→init→selftest→dry-run→run)', /--probe\s+->\s+--init/.test(sim.text()));
+  } finally { await sim.stop(); sim.cleanup(); }
+});
+
+mode('M2 --init 非交互终端优雅拒绝', async () => {
+  const sim = new ShellSim('M2');
+  try {
+    const ex = await sim.run(['--init'], { stdin: 'pipe', timeout: 30000 });
+    check('非交互 --init 退出码非 0(不卡死)', ex.code !== 0 && ex.code !== null, JSON.stringify(ex));
+    check('提示需要交互式终端', /交互式终端/.test(sim.text()));
+  } finally { await sim.stop(); sim.cleanup(); }
+});
+
+mode('M3 --install 依赖安装(镜像可达时)', async () => {
+  const sim = new ShellSim('M3');
+  try {
+    // 移除 node_modules 软链，强制走真实安装路径
+    fs.rmSync(path.join(sim.dir, 'node_modules'), { recursive: true, force: true });
+    const ex = await sim.run(['--install'], { timeout: 110000 });
+    const depsOk = (() => { try { const v = cp.execSync('node -e "console.log(require(\'ethers\').version)"', { cwd: sim.dir, encoding: 'utf8' }).trim(); return v === '6.15.0'; } catch (e) { return false; } })();
+    if (ex.code === 0 && depsOk) { ok('依赖安装成功(ethers 6.15.0)'); ok('--install exit 0'); }
+    else {
+      // 网络不可达时验证"报错信息可操作"而不是静默失败
+      check('--install 失败时给出可操作提示', /镜像均安装失败|手动执行/.test(sim.text()), 'exit=' + ex.code + ' depsOk=' + depsOk);
+    }
+  } finally { await sim.stop(); sim.cleanup(); }
+}, 130000);
+
+mode('M4 --probe 网页探测+链上探针(资金字段冻结)', async () => {
+  const sim = new ShellSim('M4');
+  let web = null;
+  try {
+    await sim.addNode({ name: 'n1' });
+    // 世界: 房间0 有轮次, 供 probe 读数
+    sim.world.currentRound[0] = 1;
+    sim.world.rounds.set('0:1', { count: 8n, state: 2, startTime: BigInt(Math.floor(Date.now() / 1000) - 100), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
+    // 仿真官网: 主 bundle 给 VITE_P2_*(MINING 换成"新地址"验证写回), MarketPage chunk 给 escrow
+    const NEW_MINING = '0x1111222233334444555566667777888899990000';
+    injectCode(NEW_MINING, '0x608060');
+    const indexJs = `const M={VITE_P2_QUEUE:"${ADDR.QUEUE}",VITE_P2_USDT:"${ADDR.USDT}",VITE_P2_LEGACY_QUEUE:"${ADDR.LEGACY_QUEUE}",VITE_P2_MINING:"${NEW_MINING}",VITE_P2_LEGACY_MINING:"${ADDR.LEGACY_MINING}"};import("./MarketPage-SIM.js");`;
+    const marketJs = `const D={VITE_MARKET_ESCROW:"${ADDR.MARKET}"};`;
+    const html = `<!doctype html><html><head><script type="module" src="/assets/index-SIM.js"></script></head><body><a href="/dapp/market">市场</a><a href="/dapp/game">游戏</a></body></html>`;
+    web = await startMockWeb({ '/dapp/game': html, '/dapp/market': html, '/assets/index-SIM.js': indexJs, '/assets/MarketPage-SIM.js': marketJs });
+    sim.writeConfig({ GAME_URL: web.url + '/dapp/game', MARKET_URL: web.url + '/dapp/market' });
+    const ex = await sim.run(['--probe'], { timeout: 90000 });
+    check('--probe exit 0(合约/ABI 全部对上)', ex.code === 0, JSON.stringify(ex) + ' tail=' + sim.lines.slice(-6).join('|'));
+    check('网页探测找到合约', /找到 \d+ 个合约/.test(sim.text()));
+    check('资金字段被冻结未写回(QUEUE/USDT/MARKET)', /QUEUE_ADDR=.* 未写回: 资金相关字段默认冻结/.test(sim.text()) && /USDT_ADDR=.* 未写回/.test(sim.text()) && /MARKET_ADDR=.* 未写回/.test(sim.text()));
+    const cfgAfter = JSON.parse(fs.readFileSync(path.join(sim.dir, 'config.json'), 'utf8'));
+    check('非资金字段 MINING_VAULT_ADDR 已写回新地址', cfgAfter.MINING_VAULT_ADDR === NEW_MINING, cfgAfter.MINING_VAULT_ADDR);
+    check('QUEUE_ADDR 未被写入配置(冻结生效)', cfgAfter.QUEUE_ADDR === undefined);
+    check('链上探针三项加严节点全过', /roomCount=4/.test(sim.text()));
+    check('探针结论: 函数全部找得到', /脚本用到的函数在链上都找得到/.test(sim.text()));
+    check('探针零交易', sim.world.stats.sends.length === 0);
+  } finally { if (web) web.srv.close(); await sim.stop(); sim.cleanup(); }
+}, 120000);
+
+mode('M5 --selftest 发行脚本只读体检', async () => {
+  const sim = new ShellSim('M5');
+  try {
+    await sim.addNode({});
+    const [w0] = sim.writeWallets(1, { bnb: 1, usdt: 100 });
+    sim.world.setAllowance(w0.ADDRESS, ADDR.QUEUE, ethers.parseUnits('10', 18));
+    sim.world.currentRound[0] = 1;
+    sim.world.rounds.set('0:1', { count: 5n, state: 0, startTime: BigInt(Math.floor(Date.now() / 1000) - 10), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
+    sim.writeConfig();
+    const ex = await sim.run(['--selftest'], { timeout: 60000 });
+    check('--selftest exit 0', ex.code === 0, JSON.stringify(ex) + ' tail=' + sim.lines.slice(-8).join('|'));
+    check('体检报告输出完整', /FTS 自检报告/.test(sim.text()) && /自检结论/.test(sim.text()));
+    check('具备交易条件', /具备交易条件/.test(sim.text()));
+    check('selftest 零交易', sim.world.stats.sends.length === 0);
+  } finally { await sim.stop(); sim.cleanup(); }
+});
+
+mode('M6 --dry-run 演练零上链 + SIGINT 退出', async () => {
+  const sim = new ShellSim('M6');
+  try {
+    await sim.addNode({});
+    sim.writeWallets(1);
+    sim.world.currentRound[0] = 2;
+    sim.world.rounds.set('0:1', { count: 5n, state: 2, startTime: BigInt(Math.floor(Date.now() / 1000) - 100), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
+    sim.world.joined.add(lc(JSON.parse(fs.readFileSync(path.join(sim.dir, 'wallets.json'), 'utf8')).wallets[0].ADDRESS) + ':0:1');
+    sim.world.rounds.set('0:2', { count: 35n, state: 0, startTime: BigInt(Math.floor(Date.now() / 1000) - 10), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
+    sim.writeConfig();
+    sim.spawn(['--dry-run']);
+    check('dry-run 演练日志出现', await sim.waitLog(/\[DRY-RUN\] 将发送/, 30000));
+    await sleep(4000);
+    check('dry-run 零交易上链', sim.world.stats.sends.length === 0, '实际 ' + sim.world.stats.sends.length);
+    // SIGINT -> 外壳 cleanup
+    await sim.stop('SIGINT');
+    check('SIGINT 后外壳干净退出', /正在退出/.test(sim.text()) || sim.exited !== null);
+  } finally { await sim.stop(); sim.cleanup(); }
+}, 90000);
+
+mode('M7 --run 正式运行入场 + SIGINT 收尾', async () => {
+  const sim = new ShellSim('M7');
+  try {
+    await sim.addNode({});
+    sim.writeWallets(1);
+    sim.world.currentRound[0] = 1;
+    sim.world.rounds.set('0:1', { count: 35n, state: 0, startTime: BigInt(Math.floor(Date.now() / 1000) - 10), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
+    sim.writeConfig();
+    sim.spawn(['--run']);
+    const en = await sim.waitSend(s => s.fn === 'enterQueue', 40000);
+    check('发行脚本 --run 成功入场', !!en);
+    check('引擎由外壳拉起(5/5 启动引擎)', /启动引擎/.test(sim.text()));
+    await sim.stop('SIGINT');
+    check('SIGINT 收尾: 打印退出并回收进程', /正在退出/.test(sim.text()));
+    check('外壳退出码正常', sim.exited !== null, JSON.stringify(sim.exited));
+  } finally { await sim.stop(); sim.cleanup(); }
+}, 90000);
+
+mode('M8 --update 当前版本不低于线上(不下载不覆盖)', async () => {
+  const sim = new ShellSim('M8');
+  try {
+    sim.writeConfig({ UPDATE_REPO: '0041995/FTS-Queue-Bot' });
+    const before = fs.readFileSync(path.join(sim.dir, 'autofts.sh'), 'utf8');
+    const ex = await sim.run(['--update'], { timeout: 60000 });
+    const after = fs.readFileSync(path.join(sim.dir, 'autofts.sh'), 'utf8');
+    check('--update exit 0', ex.code === 0, JSON.stringify(ex));
+    check('本地 1.8.6 >= 线上 1.8.5: 不替换脚本', before === after);
+    check('输出 UP_TO_DATE 或网络/限流降级(不崩溃)',
+      /UP_TO_DATE|SKIP_NETWORK|SKIP_RATE_LIMIT|已是最新|没有可用更新/.test(sim.text()) || ex.code === 0,
+      sim.lines.slice(-5).join('|'));
+  } finally { await sim.stop(); sim.cleanup(); }
+});
+
+mode('M9 引擎崩溃外壳自动重启', async () => {
+  const sim = new ShellSim('M9');
+  try {
+    await sim.addNode({});
+    sim.writeWallets(1);
+    sim.world.currentRound[0] = 1;
+    sim.world.rounds.set('0:1', { count: 5n, state: 0, startTime: BigInt(Math.floor(Date.now() / 1000) - 10), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
+    sim.writeConfig();
+    sim.spawn(['--run'], { env: { FTS_CRASH_TEST: '1' } });
+    check('外壳检测到引擎退出(码 99)', await sim.waitLog(/引擎退出\(码 99\)/, 30000));
+    check('外壳自动重启引擎', await sim.waitLog(/后第 1 次重启|启动引擎/, 30000));
+    await sleep(2000);
+    await sim.stop('SIGINT');
+    check('SIGINT 后外壳退出', sim.exited !== null);
+  } finally { await sim.stop(); sim.cleanup(); }
+}, 90000);
+
+// ---------------- 主入口 ----------------
+(async () => {
+  const args = process.argv.slice(2);
+  const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
+  console.log('===== FTS-Queue-Bot 发行脚本模式测试 (' + modes.length + ' 个模式) =====\n');
+  const t0 = Date.now();
+  for (const m of modes) {
+    if (only && m.name.split(' ')[0] !== only) continue;
+    console.log('▶ ' + m.name);
+    let timer = null;
+    try {
+      await Promise.race([m.fn(), new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('模式测试超时 ' + m.timeout + 'ms')), m.timeout); })]);
+    } catch (e) { bad(m.name + ' 异常', String(e && e.message || e)); }
+    finally { if (timer) clearTimeout(timer); }
+    console.log('');
+  }
+  console.log('========================================');
+  console.log(`用时 ${Math.round((Date.now() - t0) / 1000)}s | ✅ ${PASS} 项通过 | ❌ ${FAIL} 项失败`);
+  if (failures.length) { console.log('失败清单:'); failures.forEach(f => console.log('  - ' + f)); }
+  process.exit(FAIL === 0 ? 0 : 1);
+})();

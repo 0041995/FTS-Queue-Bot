@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================
-# FTS 多账号自动打金脚本 v1.8.5 - 加固版 (Termux / Linux 通用)
+# FTS 多账号自动打金脚本 v1.8.6 - 加固版 (Termux / Linux 通用)
 # ==============================================================
 set -uo pipefail
 
@@ -10,7 +10,7 @@ export FTS_LAUNCHER=bash
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$WORK_DIR" || exit 1
 ORIG_ARGS=("$@")        # 自动更新后原地重启用
-export FTS_APP_VERSION="1.8.5"
+export FTS_APP_VERSION="1.8.6"
 mkdir -p logs
 # Windows 上用记事本把 json 存成 "UTF-8 带 BOM" 时，JSON.parse 会直接抛错、
 # 整份配置被静默忽略。启动时统一把 BOM 去掉，一劳永逸。
@@ -60,7 +60,7 @@ usage() {
   AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [10] 显式开启）
   UPDATE_CHECK_MS    自动更新检查间隔，默认 1200000（20 分钟，仅在空闲窗口替换）
   MINER_ENABLED      是否自动组矿机；MINER_MODE=old/new/both
-  外联域名          BSC RPC/WSS、fatris.fans、api.github.com、国内npm镜像(npmmirror/华为云/腾讯云)、1rpc.io
+  外联域名          BSC RPC/WSS、fatris.fans、api.github.com、国内npm镜像(npmmirror/华为云/腾讯云)
 HELP
   exit 0
 }
@@ -370,8 +370,8 @@ const MODE = process.argv[2] || 'run';
 const DRY_RUN = MODE === 'dry-run';
 const SELFTEST = MODE === 'selftest';
 // v1.7.1: 引擎日志版本与发行包版本统一，不再出现两套互不相同的版本号。
-// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.8.5。
-const APP_VERSION = process.env.FTS_APP_VERSION || '1.8.5';
+// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.8.6。
+const APP_VERSION = process.env.FTS_APP_VERSION || '1.8.6';
 const VERSION = APP_VERSION;
 // 提示文案里的启动命令: Windows 上应显示 .ps1 的写法
 const LAUNCH = process.env.FTS_LAUNCHER === 'ps1'
@@ -445,22 +445,45 @@ const CFG = {
   HTTP_POOL: process.env.FTS_HTTP_POOL
     ? process.env.FTS_HTTP_POOL.split(',').map(s => s.trim()).filter(Boolean)
     : cfgArr(userCfg.HTTP_POOL, [
-      // 2026-11-28 实测: 官方 dataseed 系列 eth_call 全部超时(8~13s)，已从默认池移除。
-      // 下列节点均实测 eth_call 连续 2 次正常(0.8~2.2s)，按延迟排序。
-      'https://bsc-mainnet.public.blastapi.io', // ~1.1s
-      'https://bsc-rpc.publicnode.com',         // ~1.4s
-      'https://rpc-bsc.48.club',                // ~1.5s
-      'https://bsc.rpc.sentio.xyz',             // ~1.6s
-      'https://bsc.publicnode.com'              // ~1.7s
-      // 官方 dataseed/0/1/2/3/4、binance.org、binance.technical.io、bnbchain.world
-      // 实测 eth_call 超时或极不稳定(0.5s~TIMEOUT 反复)，全部剔除。
-      // meowrpc.com: 读 USDT 能过但读队列合约报 "The method eth_call is not supported."，剔除。
-      // pocket.network 高并发频繁 429，剔除。
+      // 2026-11-29 真实链全量基准测试(test/real/bench.js) + 100 账号压测后定稿,
+      // 15 节点(9 官方 + 6 公共)。入池标准: ①三项加严探测(getBlockNumber + USDT
+      // decimals + 队列 roomCount eth_call); ②并发 4~20 压测 p95 稳定零错误;
+      // ③4 路并发脆弱筛查; ④revert data 完整性(不剥离 revert data)。
+      // 官方 dataseed 系全部并发 20 无拐点(p95 200~350ms)。
+      'https://bsc-dataseed3.bnbchain.org',      // c20 平台期 p95~215ms
+      'https://bsc-dataseed4.bnbchain.org',      // c20 平台期 p95~215ms
+      'https://bsc-dataseed.bnbchain.org',       // c20 平台期 p95~220ms(偶发尖刺)
+      'https://bsc-dataseed1.bnbchain.org',      // c20 平台期 p95~210ms
+      'https://bsc-dataseed2.bnbchain.org',      // c20 平台期 p95~220ms
+      'https://bsc-dataseed2.defibit.io',        // c14 全过 p95~1.15s
+      'https://bsc-dataseed3.defibit.io',        // c8 全过 p95~1.4s
+      'https://bsc-dataseed3.ninicoin.io',       // c14 全过 p95~1.1s
+      'https://bsc-dataseed2.ninicoin.io',       // c8 全过 p95~1.2s
+      'https://bsc-rpc.publicnode.com',          // 无429 p95 230~900ms 波动
+      'https://bsc.publicnode.com',              // 无429 p95 250~900ms 波动
+      'https://rpc-bsc.48.club',                 // 拐点16 -> 慢档12 安全
+      'https://bsc-mainnet.public.blastapi.io',  // c20 平台期 p95~400ms
+      'https://bsc.rpc.blxrbdn.com',             // c20 内稳定 p95~400ms
+      'https://56.rpc.thirdweb.com'              // 拐点14 -> 慢档12 安全(批量请求会 413, 已全局禁用合批)
+      // 实测剔除(2026-11-29 基准测试 + 100 账号真实链压测):
+      // bsc.blockrazor.xyz: 串行最快(180ms)但负载下会把 revert 的 data 剥掉
+      //   ("missing revert data" 50/420 次), 破坏领取终态/瞬态分类 -> 一票否决;
+      //   持续风暴下另有高错误率(e16~e43/60)。启动探测已加"revert data 完整性筛查"。
+      // bsc.drpc.org(HTTP): 串行正常, 但并发>=2 时 100% 返回 "400 Bad Request"(c4/c8 全灭)。
+      //   启动探测已加"并发脆弱筛查"(4 路并发)自动拦这类节点; WSS 正常, 保留在 WSS_POOL。
+      // bsc.rpc.sentio.xyz: 连接失败(AggregateError), 多网络复测不通。
+      // bsc.meowrpc.com: 读 USDT 能过但读队列合约报 "The method eth_call is not supported."。
+      // bsc-dataseed1.defibit.io / bsc-dataseed1.ninicoin.io: getBlockNumber 即超时。
+      // 1rpc.io/bnb: eth_call 14.6s 远超探测阈值; rpc.ankr.com/bsc、bscrpc.com(401)、
+      // tenderly 系(404)、bsc-pokt.nodies.app(403)、omniatech/gateway.fm/llamarpc(超时或DNS)均不可用。
+      // pocket.network 高并发频繁 429, 维持剔除。
     ], 'HTTP_POOL').map(s => String(s).trim()).filter(Boolean),
   WSS_POOL: process.env.FTS_WSS_POOL
     ? process.env.FTS_WSS_POOL.split(',').map(s => s.trim()).filter(Boolean)
     : cfgArr(userCfg.WSS_POOL, [
-      // 2026-11 实测可用；meowrpc/blastapi/blockrazor 的 WSS 不可用(405/403/非ws)，移除。
+      // 2026-11-29 复测: 以下 3 个 WSS 握手 + eth_subscribe(newHeads) 全部正常。
+      // drpc 的 WSS 正常(HTTP 并发脆弱不影响 WS), 保留。
+      // meowrpc/blastapi(403)/blockrazor(非ws)/48.club(400) 的 WSS 仍不可用，维持移除。
       'wss://bsc-rpc.publicnode.com',
       'wss://bsc.publicnode.com',
       'wss://bsc.drpc.org'
@@ -620,8 +643,10 @@ const CFG = {
   TRADE_SELL_MAX_ORDERS: cfgNum(process.env.FTS_SELL_MAX_ORDERS ?? userCfg.TRADE_SELL_MAX_ORDERS, 1, 'TRADE_SELL_MAX_ORDERS'),
   // 买单每日累计花费落盘，重启不再清零（"今日已花费"日志才与事实相符）
   TRADE_STATE_FILE: cfgStr(process.env.FTS_TRADE_STATE_FILE ?? userCfg.TRADE_STATE_FILE, 'trade-state.json', 'TRADE_STATE_FILE'),
-  // 市场合约地址(留空则从网页 VITE_MARKET_ESCROW 自动探测)
-  MARKET_ADDR: cfgStr(process.env.FTS_MARKET_ADDR ?? userCfg.MARKET_ADDR, '', 'MARKET_ADDR'),
+  // 市场合约地址。v1.8.6: 默认值对齐官网 MarketPage 的 VITE_MARKET_ESCROW，
+  // 并已链上核验 fts()/usdt()/pair() 返回值与官网 VITE_P2_TOKEN/USDT/PAIR 完全一致、
+  // orders(uint256) 六字段 getter 可读(nextOrderId=750 实测)。留空可禁用买卖模块。
+  MARKET_ADDR: cfgStr(process.env.FTS_MARKET_ADDR ?? userCfg.MARKET_ADDR, '0xC9D3812ed8860c9A9B282626C52E1f93Db1F8075', 'MARKET_ADDR'),
   // ---- 灵活资金决策(多账号互相匀 gas / 凑 USDT) ----
   // 总开关，默认关闭：关闭时所有资金判断维持"单账号独立、不足即跳过"的原行为，零开销。
   FLEX_ENABLED: (() => {
@@ -914,7 +939,10 @@ function isNetworkErr(e) {
   if (!e) return false;
   if (['NETWORK_ERROR', 'TIMEOUT', 'SERVER_ERROR'].includes(e.code)) return true;
   const s = rpcDetail(e);
-  return /ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|socket hang up|could not coalesce|429|too many requests|rate limit/i.test(s);
+  // v1.8.6: 429 必须带词边界。错误详情里嵌着交易 calldata/随机地址等十六进制串，
+  // 裸 /429/ 会命中 "0x…a429b…" 这种纯巧合子串 —— 真实链压测实测: 业务 revert
+  // (missing revert data) 因 from 地址恰好含 "429" 被误判成网络故障，触发无辜节点冷却。
+  return /ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|fetch failed|socket hang up|could not coalesce|\b429\b|too many requests|rate limit/i.test(s);
 }
 // console.log 写管道是异步的，直接 process.exit 可能在 flush 前退出、把最后几行截掉
 // (重定向到文件时尤其明显)。这里等 stdout 排空再退，exitCode 先设好兜底。
@@ -948,6 +976,10 @@ const QUEUE_ABI = [
   'function pendingQuotaUsd(address) view returns (uint256)',
   'function quotaMigrated(address) view returns (bool)',
   'function roomCount() view returns (uint8)',
+  // v1.8.6: 补上链上实际存在的 referrerOfV2 —— 此前 ABI 缺失导致 resolveReferrer
+  // 每次都抛 "not a function" 被静默吞掉，推荐人自动识别从未生效(README 承诺的功能)。
+  // 已对照官网 bundle ABI 与链上 eth_call 双重核验(随机地址返回零地址，不 revert)。
+  'function referrerOfV2(address) view returns (address)',
   'function allowance(address owner, address spender) view returns (uint256)' // 仅用于兼容性探测
 ];
 // 矿机金库: 新版(v8)按档位释放，pendingOf 为当前可领总额
@@ -1003,14 +1035,21 @@ const rpcGate = new Semaphore(CFG.RPC_MAX_CONCURRENT);
 // 每个节点一个独立闸门(按档位定阈值)，账号平摊到节点；节点闸门满/冷却时溢出到负载最低的健康节点。
 // 这样 100 个账号的请求分散到 N 个节点并行，而不是全挤在单一节点/单一闸门。
 function nodeTier(url) {
-  // bnbchain 官方域名 = 快档(闸门14)，其余公共节点 = 慢档(闸门12)
-  return /bnbchain\.org/.test(url) ? 'fast' : 'slow';
+  // BSC 官方 dataseed 域名(bnbchain.org 及其两个官方社区镜像 defibit.io/ninicoin.io)
+  // = 快档(闸门14)，其余公共节点 = 慢档(闸门12)
+  return /(bnbchain\.org|defibit\.io|ninicoin\.io)/.test(url) ? 'fast' : 'slow';
 }
+// v1.8.6: 禁用 ethers 的请求批处理(batchMaxCount:1)。真实链 100 账号压测发现两类
+// 批量专属故障: ①官方 dataseed 对批量 eth_call 直接限流(-32005 "method eth_call
+// in batch triggered rate limit" -> BAD_DATA 风暴, 单次压测 140 次); ②thirdweb 对
+// 批量请求体返回 413 Payload Too Large(70 次)。引擎自有"每节点闸门 + 40ms 最小间隔"
+// 限流体系, 不依赖 ethers 合批; 关闭后每个请求独立走闸门, 节点负载可预测, 两类故障归零。
+const PROVIDER_OPTS = { staticNetwork: true, batchMaxCount: 1 };
 class NodeConn {
   constructor(url, max) {
     this.url = url;
     this.gate = new Semaphore(max);
-    this.provider = new ethers.JsonRpcProvider(url, CFG.CHAIN_ID, { staticNetwork: true });
+    this.provider = new ethers.JsonRpcProvider(url, CFG.CHAIN_ID, PROVIDER_OPTS);
     this.cooldownUntil = 0;
     this.latency = 0;
     this.ok = true;
@@ -1068,6 +1107,7 @@ class NodePool {
       try {
         const r = await fn(node.provider, node);
         node.sent++;
+        node.failed = 0;   // v1.8.6: 成功即清零连续失败计数(分级冷却依赖"连续"语义)
         return r;
       } finally {
         node.inflight--;
@@ -1089,7 +1129,17 @@ const nodePool = new NodePool(CFG.HTTP_POOL);
 // ---------------- 429 / 限流识别 ----------------
 function isRateLimited(e) {
   const s = (e.shortMessage || e.message || '') + (e.info && e.info.error && e.info.error.message || '');
-  return e.code === 'SERVER_ERROR' && /429|too many requests|rate limit|over rate|exceed/i.test(s);
+  // v1.8.6: 429 加词边界(\b)，防止错误详情里的十六进制串(calldata/地址/哈希)巧合命中
+  if (e.code === 'SERVER_ERROR' && /\b429\b|too many requests|rate limit|over rate|exceed/i.test(s)) return true;
+  // v1.8.6: ethers v6 会把多数非标准 JSON-RPC 错误(含节点限流)包成
+  // UNKNOWN_ERROR("could not coalesce error")或 BAD_DATA("missing response for request")，
+  // 原始限流文案嵌在 message/嵌套 error 里(实测官方 dataseed 对批量 eth_call 返回
+  // -32005 "method eth_call in batch triggered rate limit" 就是 BAD_DATA 形态)。
+  // 不补这些形态，429 专用路径(30s 冷却+计数)永远不触发，全靠通用网络错误路径兜底。
+  // 注意: 这里只认明确的限流文案，不认裸 "429"(可能误伤 revert 数据里的哈希/地址子串)，
+  // 也不认 "exceed"(业务 revert "transfer amount exceeds balance" 会命中，绝不能当成限流)。
+  if ((e.code === 'UNKNOWN_ERROR' || e.code === 'BAD_DATA') && /too many requests|rate limit/i.test(rpcDetail(e))) return true;
+  return false;
 }
 // v1.8.5: 有些公共节点只允许 eth_blockNumber/eth_getBalance，读合约时返回
 // "The method eth_call is not supported." —— 这是节点能力问题(不是业务 revert)，
@@ -1116,7 +1166,7 @@ class RpcManager {
   }
   onRotate(fn) { this.listeners.push(fn); }
   makeProvider(url) {
-    return new ethers.JsonRpcProvider(url, CFG.CHAIN_ID, { staticNetwork: true });
+    return new ethers.JsonRpcProvider(url, CFG.CHAIN_ID, PROVIDER_OPTS);
   }
   async probe(url) {
     const t0 = Date.now();
@@ -1133,10 +1183,58 @@ class RpcManager {
       // 必须在探测阶段就筛掉这种半残节点。用 roomCount 而非 currentRound，后者在无轮次时会 revert。
       const qret = await withTimeout(p.call({ to: CFG.QUEUE_ADDR, data: '0xdf93a4e3' }), CFG.PROBE_TIMEOUT_MS, 'eth_call(queue)');
       if (!qret || qret === '0x') throw new Error('队列合约 eth_call 返回空');
+      // v1.8.6: 并发脆弱筛查。实测 bsc.drpc.org 串行全过、并发>=2 却 100% 返回
+      // "400 Bad Request" —— 三项串行探测拦不住这类节点，进池后会在多账号负载下
+      // 持续报错刷冷却。这里发 4 路并发 getBlockNumber，失败 >=2 判为并发脆弱剔除。
+      const burst = await Promise.allSettled(Array.from({ length: 4 }, () =>
+        withTimeout(p.getBlockNumber(), CFG.PROBE_TIMEOUT_MS, 'burst')));
+      const burstFail = burst.filter(r => r.status === 'rejected').length;
+      if (burstFail >= 2) throw new Error(`并发脆弱: 4 路并发请求 ${burstFail} 路失败(串行正常, 高并发下不可用)`);
+      // v1.8.6: revert data 完整性筛查。实测 blockrazor 在负载下会把合约 revert 的 data
+      // 剥掉(变成 "missing revert data")——引擎靠 revert 文本区分"终态/瞬态"领取分类，
+      // data 被剥会把"已领取"当网络故障无限重试(白烧请求)或把可领的误标永久跳过(漏领)。
+      // 用一笔必然业务 revert 的调用(领取不存在的轮次 999999999)验证节点回传 data。
+      try {
+        await withTimeout(p.call({
+          to: CFG.QUEUE_ADDR,
+          // claimRefundAndAirdrop(0, 999999999): selector + uint8(0) + uint256(999999999)
+          data: '0xd526ec6c' + '0'.repeat(64) + '0'.repeat(56) + '3b9ac9ff'
+        }), CFG.PROBE_TIMEOUT_MS, 'revert-probe');
+        // 竟然没 revert: 该节点对无效调用返回空成功，同样不可信
+        throw new Error('revert 探测未按预期失败，节点返回不可信');
+      } catch (e2) {
+        if (/revert 探测未按预期失败/.test(e2.message)) throw e2;
+        const hasData = !!(e2.data || (e2.info && e2.info.error && e2.info.error.data));
+        const isRevert = e2.code === 'CALL_EXCEPTION' || /revert/i.test(String(e2.shortMessage || e2.message || ''));
+        if (isRevert && !hasData) throw new Error('节点剥离 revert data(missing revert data)，会破坏领取终态/瞬态分类');
+        if (!isRevert) throw e2;   // 其它异常(超时/网络)按原样抛出
+      }
       return { url, latency: Date.now() - t0, height: h, ok: true };
     } catch (e) {
       return { url, ok: false, error: e };
     }
+  }
+  // v1.8.6: 把一轮探测结果同步进 nodePool(pickBest 与 _rotate 共用同一口径):
+  // 探测通过的节点恢复可用并刷新延迟(解除启动期/故障期打的池层冷却)，
+  // 探测失败的节点冷却 5 分钟。本轮没被探测的节点(如 rotate 第一轮跳过冷却节点)保持原状。
+  // 修复: 旧实现只有 pickBest 做同步，运行期 rotate 换节点后，
+  // 启动时被剔除的节点即使恢复也永远不会复活，坏节点也不进池层冷却。
+  syncPool(rs) {
+    if (!nodePool.enabled || !Array.isArray(rs) || !rs.length) return;
+    let changed = false;
+    for (const n of nodePool.nodes) {
+      const r = rs.find(x => x.url === n.url);
+      if (!r) continue;                        // 本轮未探测，不动
+      if (r.ok) {
+        if (!n.ok || n.cooldownUntil > Date.now()) changed = true;
+        n.latency = r.latency; n.ok = true; n.cooldownUntil = 0;
+      } else {
+        if (n.ok) changed = true;
+        n.ok = false; n.cooldownUntil = Date.now() + 300000;
+      }
+    }
+    if (changed) nodePool.nodes.sort((a, b) => (a.latency || 99999) - (b.latency || 99999));
+    return changed;
   }
   async pickBest() {
     const rs = await Promise.all(this.urls.map(u => this.probe(u)));
@@ -1147,13 +1245,8 @@ class RpcManager {
     }
     good.forEach(r => info('SYS', `节点可用: ${r.url} 延迟=${r.latency}ms 高度=${r.height}`));
     // 把探测结果同步到 nodePool: 不可用节点标记冷却，可用的记录延迟
+    this.syncPool(rs);
     if (nodePool.enabled) {
-      const goodUrls = new Set(good.map(r => r.url));
-      for (const n of nodePool.nodes) {
-        const gr = good.find(r => r.url === n.url);
-        if (gr) { n.latency = gr.latency; n.ok = true; }
-        else { n.ok = false; n.cooldownUntil = Date.now() + 300000; }
-      }
       nodePool.nodes.sort((a, b) => (a.latency || 99999) - (b.latency || 99999));
       ok('SYS', `节点分层池已就绪: ${nodePool.nodes.filter(n => n.ok).length}/${nodePool.nodes.length} 个节点，每节点独立闸门(${CFG.NODE_TIER_CONCURRENCY.fast}/${CFG.NODE_TIER_CONCURRENCY.slow})`);
     }
@@ -1187,6 +1280,8 @@ class RpcManager {
       const good = rs.filter(r => r.ok).sort((a, b) => a.latency - b.latency);
       if (good.length) {
         const best = good[0];
+        // v1.8.6: 同步池健康状态(恢复的节点复活、失败的节点冷却)，再切主节点并通知监听者
+        this.syncPool(rs);
         this.index = best.idx;
         this.provider = this.makeProvider(best.url);
         this.failStreak = 0;
@@ -1233,7 +1328,20 @@ class RpcManager {
       const nodeBroken = isNodeCallUnsupported(lastErr) || isNetworkErr(lastErr);
       const transient = ['NETWORK_ERROR', 'SERVER_ERROR', 'TIMEOUT', 'BAD_DATA'].includes(lastErr.code) || !lastErr.code || nodeBroken;
       if (transient) {
-        if (usedNode) { usedNode.failed++; nodePool.cooldown(usedNode, nodeBroken ? 300000 : (this.failStreak >= 2 ? 15000 : 3000)); }
+        if (usedNode) {
+          usedNode.failed++;
+          // v1.8.6: 分级冷却(100 账号真实链压测结论)。
+          // 旧逻辑把网络类错误(TIMEOUT/重置)一次性冷却 5 分钟 —— 领取扫描首轮风暴
+          // (100 账号 × 回看20轮 × 2次staticCall ≈ 数千次 eth_call)会让偶发变慢的健康节点
+          // 被成批打入 5 分钟冷却，实测节点池从 15/16 掉到 4/16，剩余节点被压垮形成连锁。
+          // 现在: 能力型故障(eth_call 不支持)是确定性的，维持 5 分钟；网络类抖动从 5s 起
+          // 按连续失败次数指数升级(5s→10s→…→300s 封顶)，成功一次即清零。
+          // 真死节点仍会被 rotate 探测失败 + syncPool 标记 300s 冷却，不会漏杀。
+          const cool = isNodeCallUnsupported(lastErr)
+            ? 300000
+            : Math.min(300000, 5000 * Math.pow(2, Math.max(0, usedNode.failed - 1)));
+          nodePool.cooldown(usedNode, cool);
+        }
         if (nodeBroken || this.failStreak >= 2) {
           warnOnce('SYS', `节点不可用(${formatError(lastErr).slice(0, 70)})，冷却并切换: ${usedNode ? usedNode.url : ''}`, 60000);
           await this.rotate();
@@ -1271,7 +1379,7 @@ function bind(inst, provider, node) {
 async function resolveReferrer(inst) {
   if (inst.referrer && inst.referrer.toLowerCase() !== ZERO_ADDR) return inst.referrer;
   try {
-    const r = await mgr.rpc(p => inst.queue.referrerOfV2(inst.address));
+    const r = await mgr.rpc(p => queueOf(p).referrerOfV2(inst.address), null, inst.node);
     if (r && r.toLowerCase() !== ZERO_ADDR) {
       inst.referrer = r;
       info(inst.address, `推荐人自动识别成功: ${r}（来自链上绑定关系）`);
@@ -1566,8 +1674,8 @@ async function pickFlexDonor(inst, asset, shortWei) {
     if (!d || String(d.address).toLowerCase() === String(inst.address).toLowerCase()) continue;
     try {
       const bal = asset === 'bnb'
-        ? await mgr.rpc(p => d.provider.getBalance(d.address))
-        : await mgr.rpc(p => d.usdt.balanceOf(d.address));
+        ? await mgr.rpc(p => p.getBalance(d.address), null, d.node)
+        : await mgr.rpc(p => usdtOf(p).balanceOf(d.address), null, d.node);
       const reserved = flexReserved.get(String(d.address).toLowerCase()) || 0n;
       // 可用 = 余额 - 保留额 - 已预留 - 本次缺口(保证 donor 自己还留得下 keep)
       const slack = bal - keep - reserved;
@@ -1615,8 +1723,8 @@ async function tryFlexTopUp(inst, needUsdtWei, needGasWei) {
   let bnbBal = 0n, usdtBal = 0n;
   try {
     [bnbBal, usdtBal] = await Promise.all([
-      mgr.rpc(p => inst.provider.getBalance(inst.address)),
-      needUsdt > 0n ? mgr.rpc(p => inst.usdt.balanceOf(inst.address)) : Promise.resolve(0n)
+      mgr.rpc(p => p.getBalance(inst.address), null, inst.node),
+      needUsdt > 0n ? mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node) : Promise.resolve(0n)
     ]);
   } catch (e) { return; }
   // 1) gas 匀开: 本账号 BNB 不足以发交易 -> 找 BNB 富余的 donor 转入差额
@@ -1633,7 +1741,7 @@ async function tryFlexTopUp(inst, needUsdtWei, needGasWei) {
       if (okSend) {
         // 验证到账: 转完重读，没到账就明确报错(不静默继续)
         try {
-          const after = await mgr.rpc(p => inst.provider.getBalance(inst.address));
+          const after = await mgr.rpc(p => p.getBalance(inst.address), null, inst.node);
           if (after <= bnbBal) warnOnce(inst.address, `[灵活决策] BNB 转账后余额未增加(可能还在确认)，本轮继续但下轮会重试`, 60000);
           else inst.bnbCache = { at: Date.now(), v: after };
         } catch (e) { }
@@ -1695,7 +1803,7 @@ async function ensureFunds(inst, ticketPrice, room) {
   // 1) USDT 余额
   let bal = 0n;
   try {
-    bal = await mgr.rpc(p => inst.usdt.balanceOf(inst.address));
+    bal = await mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node);
   } catch (e) {
     err(inst.address, `[${tag}] 读取 USDT 余额失败: ${formatError(e)}`);
     err(inst.address, `[${tag}] 排查: 检查 USDT 合约地址是否正确(FTS_USDT_ADDR)、该节点是否 ban 了 eth_call、换节点重试`);
@@ -1705,7 +1813,7 @@ async function ensureFunds(inst, ticketPrice, room) {
     // 仅"报资金不足"时才触发灵活决策(默认关闭=no-op): 尝试从富余账号凑 USDT，补后重读
     if (CFG.FLEX_ENABLED) {
       await tryFlexTopUp(inst, ticketPrice, 0n);
-      try { bal = await mgr.rpc(p => inst.usdt.balanceOf(inst.address)); } catch (e) { }
+      try { bal = await mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node); } catch (e) { }
     }
     if (bal < ticketPrice) {
       errOnce(inst.address, `[${tag}] USDT 余额不足: 本轮需要 ${ethers.formatUnits(ticketPrice, 18)}，钱包当前 ${ethers.formatUnits(bal, 18)} -> 跳过本轮，不会发交易(已节流，60s 内不重复打印)`);
@@ -1716,14 +1824,14 @@ async function ensureFunds(inst, ticketPrice, room) {
   try {
     const nowTs = Date.now();
     if (!inst.bnbCache || nowTs - inst.bnbCache.at > 60000) {
-      inst.bnbCache = { at: nowTs, v: await mgr.rpc(p => inst.provider.getBalance(inst.address)) };
+      inst.bnbCache = { at: nowTs, v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
     }
     const gasNeed = ethers.parseEther(String(CFG.MIN_BNB_GAS));
     if (inst.bnbCache.v < gasNeed) {
       // 仅 BNB(gas) 不足时才触发灵活决策(默认关闭=no-op): 从富余账号匀一笔，补后重读
       if (CFG.FLEX_ENABLED) {
         await tryFlexTopUp(inst, 0n, gasNeed);
-        inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => inst.provider.getBalance(inst.address)) };
+        inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
       }
     }
     const bnb = inst.bnbCache.v;
@@ -1735,7 +1843,7 @@ async function ensureFunds(inst, ticketPrice, room) {
   // 3) 授权：必须以 USDT 合约为准（原版误用 QUEUE 合约，导致抢单静默失败）
   let allowance = 0n;
   try {
-    allowance = await mgr.rpc(p => inst.usdt.allowance(inst.address, CFG.QUEUE_ADDR));
+    allowance = await mgr.rpc(p => usdtOf(p).allowance(inst.address, CFG.QUEUE_ADDR), null, inst.node);
   } catch (e) {
     err(inst.address, `[${tag}] 读取 USDT 授权额度失败: ${formatError(e)}`);
     err(inst.address, `[${tag}] 排查: 确认 USDT 合约支持 allowance(view)；若该节点异常请换节点`);
@@ -2132,10 +2240,22 @@ async function sendTx(inst, opt) {
 }
 
 // ---------------- 共享只读合约 ----------------
-// 所有账号共用同一个 provider 合约读轮次状态，避免 N 个账号重复发同样的查询
-let readQueue = null;
-function bindRead(p) { try { readQueue = new ethers.Contract(CFG.QUEUE_ADDR, QUEUE_ABI, p); } catch (e) { } }
-mgr.onRotate(bindRead);
+// v1.8.6: 按 provider 缓存只读合约。mgr.rpc 的回调必须使用"被节点池选中的那个
+// provider"发请求 —— 旧实现里 readQueue/inst.queue 固化绑定在主节点/账号节点上，
+// 回调拿到 p 却不用，导致: ①共享读全部打向主节点，多节点分摊失效；②闸门记在
+// 被选中节点头上、请求却落在别的节点，每节点并发保护形同虚设。
+// contractFor 让"闸门、重试、冷却、实际请求"四者始终指向同一个节点。
+// 写交易(sendTx)不走这里，仍用账号钱包绑定的合约(账号专属节点)，保持原设计。
+const __roContracts = new WeakMap();
+function contractFor(p, addr, abi) {
+  let m = __roContracts.get(p);
+  if (!m) { m = new Map(); __roContracts.set(p, m); }
+  let c = m.get(addr);
+  if (!c) { c = new ethers.Contract(addr, abi, p); m.set(addr, c); }
+  return c;
+}
+const queueOf = p => contractFor(p, CFG.QUEUE_ADDR, QUEUE_ABI);
+const usdtOf = p => contractFor(p, CFG.USDT_ADDR, USDT_ABI);
 // selftest 的合约对象也必须跟随主节点轮换重建，否则会一直打已失效的旧节点(实测超时主因)。
 let selftestQueue = null, selftestUsdt = null;
 function bindSelftest(p) {
@@ -2154,22 +2274,21 @@ const roomCfgCache = new Map();
 async function getRoomCfg(room) {
   const c = roomCfgCache.get(room);
   if (c && Date.now() - c.at < 60000) return c.cfg;
-  const cfg = await mgr.rpc(p => readQueue.roomConfigs(room)).catch(() => null);
+  const cfg = await mgr.rpc(p => queueOf(p).roomConfigs(room)).catch(() => null);
   if (cfg) roomCfgCache.set(room, { at: Date.now(), cfg });
   return cfg;
 }
 async function getSharedState(height) {
   if (sharedCache.rooms && sharedCache.height === height && Date.now() - sharedCache.at < 3000) return sharedCache.rooms;
-  if (!readQueue) bindRead(mgr.provider);
   // 房间之间并行查(串行 3 房间 = 6 个 RTT，BSC 0.75s 出块根本来不及)
   const pairs = await Promise.all(CFG.ROOMS.map(async room => {
     try {
-      const rId = Number(await mgr.rpc(p => readQueue.currentRound(room)));
+      const rId = Number(await mgr.rpc(p => queueOf(p).currentRound(room)));
       // currentRound=0 说明该房间还没开过任何一轮，查 roundInfo(room,0) 必然 revert，
       // 这是正常状态，不要当成错误刷告警
       if (rId === 0) return null;
       const [info2, cfg] = await Promise.all([
-        mgr.rpc(p => readQueue.roundInfo(room, rId)).catch(() => null),
+        mgr.rpc(p => queueOf(p).roundInfo(room, rId)).catch(() => null),
         getRoomCfg(room)
       ]);
       if (!info2) {
@@ -2342,7 +2461,7 @@ async function getRoundInfo(inst, room, r) {
   const hit = roundInfoCache.get(key);
   // 已结算(state!=0) -> 永久复用；进行中 -> 10 秒内复用
   if (hit && (hit.settled || Date.now() - hit.at < 10000)) return hit;
-  const info2 = await mgr.rpc(p => inst.queue.roundInfo(room, r));
+  const info2 = await mgr.rpc(p => queueOf(p).roundInfo(room, r), null, inst && inst.node);
   const state = Number(info2.state);
   const rec = {
     at: Date.now(),
@@ -2383,7 +2502,7 @@ async function claimLoop(inst) {
       for (const room of CFG.ROOMS) {
         let rId = NaN;
         try {
-          rId = Number(await mgr.rpc(p => inst.queue.currentRound(room)));
+          rId = Number(await mgr.rpc(p => queueOf(p).currentRound(room), null, inst.node));
         } catch (e) {
           // 读当前轮次失败(多半是 DNS/网络抖动)不能让整个领取流程中断，
           // 否则一个房间失败会把其他房间该领的钱也一起拖没。
@@ -2391,8 +2510,11 @@ async function claimLoop(inst) {
           else err(inst.address, `[房间${room}] 读取当前轮次失败: ${formatError(e)}`);
           continue;
         }
-        if (!Number.isFinite(rId)) continue;
-        const start = Math.max(0, rId - CFG.CLAIM_LOOKBACK);
+        // v1.8.6: 轮次编号从 1 开始(currentRound=0 = 还没开过任何轮)。
+        // 旧写法 rId=0 时仍会扫 round 0，roundInfo(room,0) 必然 revert，
+        // 每 20 秒白打一次 RPC 还刷一条错误日志。
+        if (!Number.isFinite(rId) || rId <= 0) continue;
+        const start = Math.max(1, rId - CFG.CLAIM_LOOKBACK);
         // 重要: 不再用 state === 2 过滤。进行中(state 0)的轮次同样可能允许退款，
         // 只按 "本轮有人(count>0) 且 我不是中奖者" 粗筛，能不能领一律交给
         // staticCall 预检决定 —— 这样才不会漏掉任何一笔退款。
@@ -2427,7 +2549,7 @@ async function claimLoop(inst) {
             }
             let canWin = true;
             try {
-              await mgr.rpc(p => inst.queue.claimWin.staticCall(room, r, 0, { from: inst.address }));
+              await mgr.rpc(p => queueOf(p).claimWin.staticCall(room, r, 0, { from: inst.address }), null, inst.node);
             } catch (e) {
               canWin = false;
               const hardFail = e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null;
@@ -2454,16 +2576,24 @@ async function claimLoop(inst) {
           let claimable = true;
           let method = 'claimRefundAndAirdrop';
           try {
-            await mgr.rpc(p => inst.queue.claimRefundAndAirdrop.staticCall(room, r, { from: inst.address }));
+            await mgr.rpc(p => queueOf(p).claimRefundAndAirdrop.staticCall(room, r, { from: inst.address }), null, inst.node);
           } catch (e) {
             const hardFail = e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null;
             if (!hardFail) {
               claimable = false;
               warnOnce(inst.address, `[房间${room}] 轮次${r} 预检遇到网络问题，稍后重试(不标记已领): ${formatError(e).slice(0, 120)}`, 60000);
+            } else if (rec.state !== 0 && isTerminalClaimSkipReason(e)) {
+              // v1.8.6: 终态短路。第一个方法的 revert 已是终态(not in round / already claimed /
+              // not eligible…)，claimRefundOnly 必然同样失败 —— 旧逻辑仍会再打一次 staticCall，
+              // 100 账号首轮扫描风暴里这类注定失败的调用占一半(真实链压测 ≈4000 次冗余请求，
+              // 是公共节点限流的直接诱因)。终态判定与下方 claimRefundOnly 分支完全同一套正则，
+              // 语义不变: 可恢复 revert(如超时轮的 "not refunding")仍会走 claimRefundOnly。
+              claimable = false;
+              inst.claimed.add(ck);
             } else {
               // "退款+空投"不可用时，可能是超时全员退款轮次(只能退本金) -> 再试 claimRefundOnly
               try {
-                await mgr.rpc(p => inst.queue.claimRefundOnly.staticCall(room, r, { from: inst.address }));
+                await mgr.rpc(p => queueOf(p).claimRefundOnly.staticCall(room, r, { from: inst.address }), null, inst.node);
                 method = 'claimRefundOnly';
               } catch (e2) {
                 claimable = false;
@@ -2545,8 +2675,8 @@ async function minerLoop(inst) {
       if (t.done) continue;
       try {
         const [rc, quota] = await Promise.all([
-          mgr.rpc(p => t.contract.roomConfigs(room)),
-          mgr.rpc(p => t.contract.pendingQuotaUsd(inst.address))
+          mgr.rpc(p => contractFor(p, t.addr, QUEUE_ABI).roomConfigs(room), null, inst.node),
+          mgr.rpc(p => contractFor(p, t.addr, QUEUE_ABI).pendingQuotaUsd(inst.address), null, inst.node)
         ]);
         const threshold = BigInt(rc.quotaThreshold);
         if (BigInt(quota) < threshold) {
@@ -2559,17 +2689,17 @@ async function minerLoop(inst) {
         // 老系统固定 MINER_USD；新版按当前额度实额支付
         const pay = t.fixed ? fixedUsd : BigInt(quota);
         let [usdtBal, allowance, bnb] = await Promise.all([
-          mgr.rpc(p => inst.usdt.balanceOf(inst.address)),
-          mgr.rpc(p => inst.usdt.allowance(inst.address, t.addr)),
-          mgr.rpc(p => inst.provider.getBalance(inst.address))
+          mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node),
+          mgr.rpc(p => usdtOf(p).allowance(inst.address, t.addr), null, inst.node),
+          mgr.rpc(p => p.getBalance(inst.address), null, inst.node)
         ]);
         // 仅资金不足时才触发灵活决策(默认关闭=no-op): 凑 USDT / 匀 BNB，补后重读
         if ((usdtBal < pay || bnb < minBnb) && CFG.FLEX_ENABLED) {
           await tryFlexTopUp(inst, usdtBal < pay ? pay : 0n, bnb < minBnb ? minBnb : 0n);
           [usdtBal, allowance, bnb] = await Promise.all([
-            mgr.rpc(p => inst.usdt.balanceOf(inst.address)),
-            mgr.rpc(p => inst.usdt.allowance(inst.address, t.addr)),
-            mgr.rpc(p => inst.provider.getBalance(inst.address))
+            mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node),
+            mgr.rpc(p => usdtOf(p).allowance(inst.address, t.addr), null, inst.node),
+            mgr.rpc(p => p.getBalance(inst.address), null, inst.node)
           ]);
         }
         if (usdtBal < pay) {
@@ -2615,7 +2745,7 @@ async function minerLoop(inst) {
 
 async function readMiningPending(inst, v) {
   try {
-    return BigInt(await mgr.rpc(p => v.c[v.fn](inst.address)));
+    return BigInt(await mgr.rpc(p => contractFor(p, v.addr, v.abi)[v.fn](inst.address), null, inst.node));
   } catch (e) {
     // 没矿机时老版合约会直接 revert(无 revert data)，属正常状态，按 0 处理
     if (e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null) return 0n;
@@ -2628,9 +2758,11 @@ async function readMiningPending(inst, v) {
 // 规则随时可能调整、私钥可能丢、gas 可能涨——早领早落袋。
 async function miningClaimLoop(inst) {
   if (!CFG.MINING_CLAIM) return;
+  // v1.8.6: 存地址+ABI 而不是固化的合约对象，读取时绑定到节点池选中的 provider，
+  // 换节点/冷却切换后请求真正落到健康节点(写交易 claim 仍走账号钱包)。
   const vaults = [
-    { key: 'v8', label: '新版矿机', c: inst.mining, fn: 'pendingOf' },
-    { key: 'legacy', label: '老版矿机', c: inst.legacyMining, fn: 'pendingReward' }
+    { key: 'v8', label: '新版矿机', addr: CFG.MINING_VAULT_ADDR, abi: MINING_V8_ABI, fn: 'pendingOf', w: inst.mining },
+    { key: 'legacy', label: '老版矿机', addr: CFG.LEGACY_MINING_ADDR, abi: MINING_LEGACY_ABI, fn: 'pendingReward', w: inst.legacyMining }
   ];
   const lastAt = { v8: 0, legacy: 0 };
   const minBnb = ethers.parseEther(String(CFG.MIN_BNB_GAS));
@@ -2642,7 +2774,7 @@ async function miningClaimLoop(inst) {
         const now = Date.now();
         // 同一笔产出 90 秒内不重复提交(交易未上链时 pendingOf 仍是旧值)
         if (now - lastAt[v.key] < 90000) continue;
-        const bnb = await mgr.rpc(p => inst.provider.getBalance(inst.address));
+        const bnb = await mgr.rpc(p => p.getBalance(inst.address), null, inst.node);
         if (bnb < minBnb) {
           warnOnce(inst.address, `[${v.label}] 可领 ${ethers.formatUnits(pending, 18)} FTS，但 BNB 不足付 gas，跳过`, 600000);
           continue;
@@ -2650,7 +2782,7 @@ async function miningClaimLoop(inst) {
         info(inst.address, `[${v.label}] 检测到可领取 ${ethers.formatUnits(pending, 18)} FTS，立即领取`);
         const okTx = await sendTx(inst, {
           label: `[${v.label}] 领取矿机产出 ${ethers.formatUnits(pending, 18)} FTS`,
-          contract: v.c,
+          contract: v.w,
           method: 'claim',
           args: [],
           noWait: true
@@ -2795,7 +2927,9 @@ async function selftest() {
       `ticketPrice=${ethers.formatUnits(c.ticketPrice, 18)} max=${c.maxCapacity} winners=${c.winnerCount} enabled=${c.enabled} daily=${c.dailyRoundLimit}/已开${c.todayRounds}`));
     let cfg = null, lastCfgErr = null;
     for (let a = 0; a < 3 && !cfg; a++) {
-      try { cfg = await selftestQueue.roomConfigs(room); } catch (e) { lastCfgErr = e; await sleep(600); }
+      // v1.8.6: 走 mgr.rpc + 选中节点的 provider(原来是固化在 selftestQueue 上的直连，
+      // 主节点失效时重试 3 次打的还是同一个坏节点)
+      try { cfg = await mgr.rpc(p => contractFor(p, CFG.QUEUE_ADDR, QUEUE_ABI).roomConfigs(room)); } catch (e) { lastCfgErr = e; await sleep(600); }
     }
     if (cfg && cfg.ticketPrice !== undefined && cfg.ticketPrice !== null) {
       const enabled = cfg.enabled;
@@ -2805,7 +2939,7 @@ async function selftest() {
       if (expect && price !== expect) console.log(`  ⚠️ 房间${room} 链上票价 ${price}U 与预设 ${expect}U 不符，以链上为准`);
       if (!enabled) console.log(`  ⚠️ 房间${room} 链上标记为停用(enabled=false)，脚本会自动跳过`);
       await probe(`QUEUE.currentRound(${room})`, () => selftestQueue.currentRound(room));
-      const rid = await selftestQueue.currentRound(room).catch(() => null);
+      const rid = await mgr.rpc(p => contractFor(p, CFG.QUEUE_ADDR, QUEUE_ABI).currentRound(room)).catch(() => null);
       // currentRound 为 0 表示这个房间还没开过任何一轮，此时查 roundInfo(room,0)
       // 会 revert(ARRAY_RANGE_ERROR)，那是正常的，不该报成 ❌
       if (rid !== null && BigInt(rid) > 0n) {
@@ -2827,7 +2961,7 @@ async function selftest() {
   }
   // 队列合约没有 allowance，这是"兼容性探测"，失败才是预期结果，不该报 ❌
   try {
-    await mgr.rpc(p => selftestQueue.allowance(CFG.QUEUE_ADDR, CFG.QUEUE_ADDR));
+    await mgr.rpc(p => queueOf(p).allowance(CFG.QUEUE_ADDR, CFG.QUEUE_ADDR));
     console.log('  ✅ QUEUE.allowance 可调用(意外: 该合约本不该有 allowance)');
   } catch (e) {
     console.log('  ○ QUEUE.allowance 不可调用(符合预期: 授权额度以 USDT 合约为准)');
@@ -2845,7 +2979,7 @@ async function selftest() {
   const roomCfgs = {};
   for (const room of CFG.ROOMS) {
     if (!roomOk[room]) continue;
-    roomCfgs[room] = await selftestQueue.roomConfigs(room).catch(() => null);
+    roomCfgs[room] = await mgr.rpc(p => contractFor(p, CFG.QUEUE_ADDR, QUEUE_ABI).roomConfigs(room)).catch(() => null);
   }
   const minBnb = ethers.parseEther(String(CFG.MIN_BNB_GAS));
   console.log(`  （${wallets.length} 个账号：全部做本地校验，仅第 1 个做链上余额体检，避免几百次 RPC 拖慢自检）`);
@@ -2886,11 +3020,9 @@ async function selftest() {
       if (allow === 0n) lines.push('   ⚠️ 授权为 0，首次入场会自动发起"单轮票价"授权交易');
       if (CFG.MINING_CLAIM) {
         try {
-          const mv = new ethers.Contract(CFG.MINING_VAULT_ADDR, MINING_V8_ABI, mgr.provider);
-          const lm = new ethers.Contract(CFG.LEGACY_MINING_ADDR, MINING_LEGACY_ABI, mgr.provider);
           const [pv, pl] = await Promise.all([
-            mv.pendingOf(w.ADDRESS),
-            lm.pendingReward(w.ADDRESS).catch(e => {
+            mgr.rpc(p => contractFor(p, CFG.MINING_VAULT_ADDR, MINING_V8_ABI).pendingOf(w.ADDRESS)),
+            mgr.rpc(p => contractFor(p, CFG.LEGACY_MINING_ADDR, MINING_LEGACY_ABI).pendingReward(w.ADDRESS)).catch(e => {
               if (e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null) return 0n;
               throw e;
             })
@@ -2902,8 +3034,10 @@ async function selftest() {
       if (CFG.MINER_ENABLED) {
         for (const t of minerTargets()) {
           try {
-            const c = new ethers.Contract(t.addr, QUEUE_ABI, mgr.provider);
-            const [q, rc] = await Promise.all([c.pendingQuotaUsd(w.ADDRESS), c.roomConfigs(CFG.MINER_ROOM)]);
+            const [q, rc] = await Promise.all([
+              mgr.rpc(p => contractFor(p, t.addr, QUEUE_ABI).pendingQuotaUsd(w.ADDRESS)),
+              mgr.rpc(p => contractFor(p, t.addr, QUEUE_ABI).roomConfigs(CFG.MINER_ROOM))
+            ]);
             const canForm = BigInt(q) >= BigInt(rc.quotaThreshold);
             const payDesc = t.fixed ? `固定 ${CFG.MINER_USD}U` : `按额度 ${ethers.formatUnits(q, 18)}U`;
             lines.push(`   矿机组装[${t.label}]: 额度 ${ethers.formatUnits(q, 18)}U / 阈值 ${ethers.formatUnits(rc.quotaThreshold, 18)}U -> ` +
@@ -2957,7 +3091,7 @@ async function selftest() {
     for (const room of CFG.ROOMS) {
       if (roomOk[room] === false) continue;
       try {
-        const rId = Number(await mgr.rpc(p => selftestQueue.currentRound(room)));
+        const rId = Number(await mgr.rpc(p => queueOf(p).currentRound(room)));
         if (rId <= 0) continue;
         const data = selftestQueue.interface.encodeFunctionData('claimRefundAndAirdrop', [room, rId - 1]);
         await mgr.rpc(p => withTimeout(p.call({ to: CFG.QUEUE_ADDR, from: w.ADDRESS, data }), 10000, 'claim.call'));
@@ -3426,9 +3560,12 @@ async function scanMyActiveOrders(market, addr, scanN) {
   return out.filter(x => x !== null);
 }
 // 买单循环: 单价低于阈值时吃单，总额不超上限
-async function tradeBuyLoop(inst, market) {
+// v1.8.6: market 合约每轮循环重建 —— 旧实现把 Contract 固化在启动时的 wallet 上，
+// 节点轮换(onRotate 重绑 inst.wallet)后交易循环仍打失效旧节点，且永不恢复。
+async function tradeBuyLoop(inst) {
   let spent = readDailySpent(CFG.TRADE_STATE_FILE, inst.address, fs);
   while (true) {
+    const market = new ethers.Contract(CFG.MARKET_ADDR, MARKET_ABI, inst.wallet);
     try {
       if (CFG.TRADE_BUY_MAX_PRICE === null || CFG.TRADE_BUY_MAX_TOTAL === null) {
         warnOnce(inst.address, '买单已开启但未配置阈值(TRADE_BUY_MAX_PRICE/TRADE_BUY_MAX_TOTAL)，跳过', 300000);
@@ -3462,10 +3599,11 @@ async function tradeBuyLoop(inst, market) {
   }
 }
 // 卖单循环: 读真实价，满足条件时挂单(createOrder)
-async function tradeSellLoop(inst, market) {
+async function tradeSellLoop(inst) {
   let listed = 0;
   let lastAt = 0;
   while (true) {
+    const market = new ethers.Contract(CFG.MARKET_ADDR, MARKET_ABI, inst.wallet);
     try {
       const spot = await getFtsSpotPrice(market);
       if (!spot) { warnOnce(inst.address, '卖单: 读不到 FTS 真实价格(pair 储备异常)，跳过', 300000); await sleep(CFG.TRADE_CHECK_MS); continue; }
@@ -3511,12 +3649,12 @@ function startTrading(inst) {
   if (!CFG.TRADE_BUY_ENABLED && !CFG.TRADE_SELL_ENABLED) return;
   const addr = CFG.MARKET_ADDR;
   if (!/^0x[a-fA-F0-9]{40}$/.test(addr || '')) {
-    warn(inst.address, 'FTS 买卖已开启但市场合约地址为空，请先运行 --sync-web 或配置 MARKET_ADDR');
+    // v1.8.6: --sync-web 命令自 v1.8.2 起已并入 --probe，提示不能再指向不存在的命令
+    warn(inst.address, 'FTS 买卖已开启但市场合约地址无效，请先运行 --probe 重新探测，或在 config.json 配置 MARKET_ADDR');
     return;
   }
-  const market = new ethers.Contract(addr, MARKET_ABI, inst.wallet);
-  if (CFG.TRADE_BUY_ENABLED) { info(inst.address, `买单循环启动(阈值≤${CFG.TRADE_BUY_MAX_PRICE}U, 上限${CFG.TRADE_BUY_MAX_TOTAL}U)`); tradeBuyLoop(inst, market); }
-  if (CFG.TRADE_SELL_ENABLED) { info(inst.address, `卖单循环启动(模式${CFG.TRADE_SELL_MODE}, 阈值${CFG.TRADE_SELL_PRICE})`); tradeSellLoop(inst, market); }
+  if (CFG.TRADE_BUY_ENABLED) { info(inst.address, `买单循环启动(阈值≤${CFG.TRADE_BUY_MAX_PRICE}U, 上限${CFG.TRADE_BUY_MAX_TOTAL}U)`); tradeBuyLoop(inst); }
+  if (CFG.TRADE_SELL_ENABLED) { info(inst.address, `卖单循环启动(模式${CFG.TRADE_SELL_MODE}, 阈值${CFG.TRADE_SELL_PRICE})`); tradeSellLoop(inst); }
 }
 
 // ---------------- 钱包加载 ----------------
@@ -3669,13 +3807,11 @@ async function main() {
   catch (e) { fatal('SYS', 'RPC 初始化失败: ' + formatError(e)); exitFlush(22); return; }
   // 网页合约同步: 默认关闭(WEB_AUTO_SYNC=false)。开启后也只在链上校验通过且非资金字段时写回。
   if (CFG.WEB_AUTO_SYNC && MODE === 'run') {
-    syncWebContracts(true, false)   // 启动用轻量扫描(不拖带宽)，--sync-web 手动时才是完整扫描
+    syncWebContracts(true, false)   // 启动用轻量扫描(不拖带宽)，--probe 开头的网页探测才是完整扫描
       .then(r => { if (r.changed) warn('SYS', `网页检测到 ${r.changed} 个合约地址变化，已写入 config.json，重启后生效`); })
       .catch(e => warnOnce('SYS', '网页合约同步失败(不影响本次运行): ' + formatError(e).slice(0, 120), 300000));
   }
-  bindRead(mgr.provider);
   await detectEip1559();
-
   let acctIdx = 0;
   for (const w of wallets) {
     const inst = {
@@ -3700,11 +3836,23 @@ async function main() {
   await Promise.all(instances.map(i => resolveReferrer(i)));
   await Promise.all(instances.map(i => drainPending(i)));
 
+  let loopIdx = 0;
   for (const inst of instances) {
     startGapFixer(inst);   // nonce 断档自愈
-    claimLoop(inst);
-    if (CFG.MINER_ENABLED) minerLoop(inst);
-    if (CFG.MINING_CLAIM) miningClaimLoop(inst);
+    // v1.8.6: 后台循环按账号错峰启动(间隔 ACCOUNT_STAGGER_MS)。真实链压测发现:
+    // 100 账号同时开扫时，首轮领取扫描会瞬间打出数千个 staticCall，把公共节点打出
+    // 偶发超时并触发连锁冷却。错峰把启动风暴摊平(100 账号约 12s 内陆续开扫)；
+    // 领取窗口是分钟~48小时级，秒级错峰对时效零影响；单账号用户 delay=0 行为不变。
+    const loopDelay = loopIdx++ * CFG.ACCOUNT_STAGGER_MS;
+    if (loopDelay > 0) {
+      setTimeout(() => claimLoop(inst), loopDelay);
+      if (CFG.MINER_ENABLED) setTimeout(() => minerLoop(inst), loopDelay);
+      if (CFG.MINING_CLAIM) setTimeout(() => miningClaimLoop(inst), loopDelay);
+    } else {
+      claimLoop(inst);
+      if (CFG.MINER_ENABLED) minerLoop(inst);
+      if (CFG.MINING_CLAIM) miningClaimLoop(inst);
+    }
   }
   // FTS 买卖只用第一个账号跑，避免多账号重复吃同一笔单/重复挂单
   if (CFG.TRADE_BUY_ENABLED || CFG.TRADE_SELL_ENABLED) startTrading(instances[0]);
@@ -3792,15 +3940,24 @@ const USDT_ADDR = process.env.FTS_USDT_ADDR || userCfg.USDT_ADDR || '0x55d398326
 const WATCH_ADDR = process.argv[3] || process.env.FTS_WATCH_ADDR || '';
 const CHAIN_ID = Number(process.env.FTS_CHAIN_ID || userCfg.CHAIN_ID || 56);
 const RPCS = (process.env.FTS_HTTP_POOL || (userCfg.HTTP_POOL || [
-  // 2026-11 实测可用，与 core 默认池保持一致
+  // v1.8.6: 与 core.js 默认池保持一致(2026-11-29 真实链基准测试 + 100 账号压测定稿:
+  // 三项加严探测 + 并发稳定性 + 并发脆弱筛查 + revert data 完整性)。
+  // bsc.drpc.org: 串行OK并发全400, bsc.blockrazor.xyz: 负载下剥离 revert data, 均剔除。
+  'https://bsc-dataseed3.bnbchain.org',
+  'https://bsc-dataseed4.bnbchain.org',
   'https://bsc-dataseed.bnbchain.org',
   'https://bsc-dataseed1.bnbchain.org',
+  'https://bsc-dataseed2.bnbchain.org',
   'https://bsc-dataseed2.defibit.io',
+  'https://bsc-dataseed3.defibit.io',
+  'https://bsc-dataseed3.ninicoin.io',
+  'https://bsc-dataseed2.ninicoin.io',
   'https://bsc-rpc.publicnode.com',
   'https://bsc.publicnode.com',
+  'https://rpc-bsc.48.club',
   'https://bsc-mainnet.public.blastapi.io',
-  'https://bsc.blockrazor.xyz',
-  'https://bsc.meowrpc.com'
+  'https://bsc.rpc.blxrbdn.com',
+  'https://56.rpc.thirdweb.com'
 ]).join(',')).split(',').map(s => s.trim()).filter(Boolean);
 
 const G = '\x1b[32m', R = '\x1b[31m', Y = '\x1b[33m', B = '\x1b[36m', D = '\x1b[0m';
@@ -3867,18 +4024,54 @@ function looseDecode(ret) {
   });
 }
 
+// v1.8.6: 节点连通性升级为三项加严探测(与 core 的选点口径一致):
+// getBlockNumber + USDT decimals eth_call + 队列合约 roomCount eth_call。
+// 只放行块高、屏蔽合约读取的半残节点(如 meowrpc 对队列合约报
+// "The method eth_call is not supported.")旧版能通过这里，--run 却每轮读轮次都失败。
+// 注意: roomCount 固定打默认队列合约(而不是命令行指定的 TARGET)——TARGET 可能是
+// 任意待验证地址，对它 revert 不代表节点坏了。
+const HEALTH_QUEUE_ADDR = process.env.FTS_QUEUE_ADDR || userCfg.QUEUE_ADDR || '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF';
 async function pickRpc() {
-  const out = [];
-  for (const u of RPCS) {
+  const probeOne = async (u) => {
     const t0 = Date.now();
+    let p;
     try {
-      const p = new ethers.JsonRpcProvider(u, CHAIN_ID, { staticNetwork: true });
-      const bn = await withTimeout(p.getBlockNumber(), 20000);
+      p = new ethers.JsonRpcProvider(u, CHAIN_ID, { staticNetwork: true });
+      const bn = await withTimeout(p.getBlockNumber(), 8000);
       const cid = await withTimeout(p.getNetwork().then(n => Number(n.chainId)), 8000).catch(() => null);
-      out.push({ u, ok: true, lat: Date.now() - t0, bn: Number(bn), cid });
-    } catch (e) { out.push({ u, ok: false, err: errText(e) }); }
-  }
-  return out;
+      const d = await withTimeout(p.call({ to: USDT_ADDR, data: '0x313ce567' }), 8000);
+      if (!d || d === '0x') throw new Error('USDT decimals eth_call 返回空');
+      const q = await withTimeout(p.call({ to: HEALTH_QUEUE_ADDR, data: '0xdf93a4e3' }), 8000);
+      if (!q || q === '0x') throw new Error('队列 roomCount eth_call 返回空');
+      // v1.8.6: 并发脆弱筛查(与 core 同口径): 串行正常但并发报错的节点(如 drpc HTTP)
+      // 在多账号负载下会持续失败，这里用 4 路并发 getBlockNumber 提前拦下。
+      const burst = await Promise.allSettled(Array.from({ length: 4 }, () => withTimeout(p.getBlockNumber(), 8000)));
+      const burstFail = burst.filter(x => x.status === 'rejected').length;
+      if (burstFail >= 2) throw new Error(`并发脆弱(4 路并发 ${burstFail} 路失败，串行正常)`);
+      // v1.8.6: revert data 完整性筛查(与 core 同口径): 负载下剥离 revert data 的节点
+      // (如 blockrazor)会让"已领取/未领取"分类失灵, 用必然 revert 的调用验证 data 回传。
+      try {
+        await withTimeout(p.call({ to: HEALTH_QUEUE_ADDR, data: '0xd526ec6c' + '0'.repeat(64) + '0'.repeat(56) + '3b9ac9ff' }), 8000);
+        throw new Error('revert 探测未按预期失败');
+      } catch (e2) {
+        if (/revert 探测未按预期失败/.test(String(e2.message))) throw e2;
+        const hasData = !!(e2.data || (e2.info && e2.info.error && e2.info.error.data));
+        const isRevert = e2.code === 'CALL_EXCEPTION' || /revert/i.test(String(e2.shortMessage || e2.message || ''));
+        if (isRevert && !hasData) throw new Error('节点剥离 revert data(会破坏领取分类)');
+        if (!isRevert) throw e2;
+      }
+      return { u, ok: true, lat: Date.now() - t0, bn: Number(bn), cid, roomCount: Number(BigInt(q)) };
+    } catch (e) {
+      return { u, ok: false, lat: Date.now() - t0, err: errText(e) };
+    } finally { try { p && p.destroy && p.destroy(); } catch (e) { } }
+  };
+  // 并行探测(并发5): 死节点的 8s 超时不再线性拖长整个 --probe
+  const out = [];
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(5, RPCS.length) }, async () => {
+    while (i < RPCS.length) { const idx = i++; out[idx] = await probeOne(RPCS[idx]); }
+  }));
+  return out.filter(Boolean);
 }
 
 (async () => {
@@ -3896,7 +4089,7 @@ async function pickRpc() {
     if (r.ok) {
       anyOk = true;
       const warn = (r.cid && r.cid !== CHAIN_ID) ? ` ${Y}⚠️ 链ID与目标(${CHAIN_ID})不符${D}` : '';
-      console.log(`  ${G}✅${D} ${r.u} 延迟=${r.lat}ms 高度=${r.bn} chainId=${r.cid}${warn}`);
+      console.log(`  ${G}✅${D} ${r.u} 延迟=${r.lat}ms 高度=${r.bn} chainId=${r.cid} roomCount=${r.roomCount}${warn}`);
     } else console.log(`  ${R}❌${D} ${r.u} -> ${r.err}`);
   }
   if (!anyOk) { console.log(R + '\n结论: 没有任何 RPC 可用。检查网络 / 换节点(FTS_HTTP_POOL) / 确认没被防火墙拦。' + D); exitFlush(22); return; }
@@ -4336,7 +4529,7 @@ fi
 # --update: 原地替换脚本（私有仓库需在 config.json 写 UPDATE_TOKEN）
 if [ "$MODE" = "update" ]; then
   echo ""
-  node update.js --apply --current="1.8.5" --asset=autofts.sh
+  node update.js --apply --current="1.8.6" --asset=autofts.sh
   exit $?
 fi
 
@@ -4894,7 +5087,7 @@ const { JsonRpcProvider, Contract } = require("ethers");
 (async () => {
   const addr = require("fs").readFileSync(0, "utf8").trim();
   const abi = ["function referrerOfV2(address) view returns (address)"];
-  for (const u of ["https://bsc-rpc.publicnode.com", "https://1rpc.io/bnb"]) {
+  for (const u of ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed3.bnbchain.org", "https://rpc-bsc.48.club"]) {
     try {
       const p = new JsonRpcProvider(u, 56, { staticNetwork: true });
       const c = new Contract("0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF", abi, p);

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * 发行一致性检查（v1.8.5）
+ * 发行一致性检查（v1.8.6）
  *
  * 保证"源代码、发行版、README"三者对得上：
- *   - VERSION / README / RELEASE_NOTES / core.js 的版本号都是 1.7.1
+ *   - VERSION / README / RELEASE_NOTES / core.js 的版本号一致
  *   - 模板占位符与构建产物一致，产物里没有残留占位符或旧引擎版本号
  *   - dist/ 6 个附件齐全，SHA256SUMS.txt 与实际文件哈希逐项一致
  *   - dist 内嵌的引擎/更新器与 src/ 一致
@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const ROOT = path.dirname(__dirname);
-const VER = '1.8.5';
+const VER = '1.8.6';
 
 let bad = 0;
 function check(name, cond, detail) {

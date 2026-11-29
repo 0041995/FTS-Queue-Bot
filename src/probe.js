@@ -35,15 +35,24 @@ const USDT_ADDR = process.env.FTS_USDT_ADDR || userCfg.USDT_ADDR || '0x55d398326
 const WATCH_ADDR = process.argv[3] || process.env.FTS_WATCH_ADDR || '';
 const CHAIN_ID = Number(process.env.FTS_CHAIN_ID || userCfg.CHAIN_ID || 56);
 const RPCS = (process.env.FTS_HTTP_POOL || (userCfg.HTTP_POOL || [
-  // 2026-11 实测可用，与 core 默认池保持一致
+  // v1.8.6: 与 core.js 默认池保持一致(2026-11-29 真实链基准测试 + 100 账号压测定稿:
+  // 三项加严探测 + 并发稳定性 + 并发脆弱筛查 + revert data 完整性)。
+  // bsc.drpc.org: 串行OK并发全400, bsc.blockrazor.xyz: 负载下剥离 revert data, 均剔除。
+  'https://bsc-dataseed3.bnbchain.org',
+  'https://bsc-dataseed4.bnbchain.org',
   'https://bsc-dataseed.bnbchain.org',
   'https://bsc-dataseed1.bnbchain.org',
+  'https://bsc-dataseed2.bnbchain.org',
   'https://bsc-dataseed2.defibit.io',
+  'https://bsc-dataseed3.defibit.io',
+  'https://bsc-dataseed3.ninicoin.io',
+  'https://bsc-dataseed2.ninicoin.io',
   'https://bsc-rpc.publicnode.com',
   'https://bsc.publicnode.com',
+  'https://rpc-bsc.48.club',
   'https://bsc-mainnet.public.blastapi.io',
-  'https://bsc.blockrazor.xyz',
-  'https://bsc.meowrpc.com'
+  'https://bsc.rpc.blxrbdn.com',
+  'https://56.rpc.thirdweb.com'
 ]).join(',')).split(',').map(s => s.trim()).filter(Boolean);
 
 const G = '\x1b[32m', R = '\x1b[31m', Y = '\x1b[33m', B = '\x1b[36m', D = '\x1b[0m';
@@ -110,18 +119,54 @@ function looseDecode(ret) {
   });
 }
 
+// v1.8.6: 节点连通性升级为三项加严探测(与 core 的选点口径一致):
+// getBlockNumber + USDT decimals eth_call + 队列合约 roomCount eth_call。
+// 只放行块高、屏蔽合约读取的半残节点(如 meowrpc 对队列合约报
+// "The method eth_call is not supported.")旧版能通过这里，--run 却每轮读轮次都失败。
+// 注意: roomCount 固定打默认队列合约(而不是命令行指定的 TARGET)——TARGET 可能是
+// 任意待验证地址，对它 revert 不代表节点坏了。
+const HEALTH_QUEUE_ADDR = process.env.FTS_QUEUE_ADDR || userCfg.QUEUE_ADDR || '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF';
 async function pickRpc() {
-  const out = [];
-  for (const u of RPCS) {
+  const probeOne = async (u) => {
     const t0 = Date.now();
+    let p;
     try {
-      const p = new ethers.JsonRpcProvider(u, CHAIN_ID, { staticNetwork: true });
-      const bn = await withTimeout(p.getBlockNumber(), 20000);
+      p = new ethers.JsonRpcProvider(u, CHAIN_ID, { staticNetwork: true });
+      const bn = await withTimeout(p.getBlockNumber(), 8000);
       const cid = await withTimeout(p.getNetwork().then(n => Number(n.chainId)), 8000).catch(() => null);
-      out.push({ u, ok: true, lat: Date.now() - t0, bn: Number(bn), cid });
-    } catch (e) { out.push({ u, ok: false, err: errText(e) }); }
-  }
-  return out;
+      const d = await withTimeout(p.call({ to: USDT_ADDR, data: '0x313ce567' }), 8000);
+      if (!d || d === '0x') throw new Error('USDT decimals eth_call 返回空');
+      const q = await withTimeout(p.call({ to: HEALTH_QUEUE_ADDR, data: '0xdf93a4e3' }), 8000);
+      if (!q || q === '0x') throw new Error('队列 roomCount eth_call 返回空');
+      // v1.8.6: 并发脆弱筛查(与 core 同口径): 串行正常但并发报错的节点(如 drpc HTTP)
+      // 在多账号负载下会持续失败，这里用 4 路并发 getBlockNumber 提前拦下。
+      const burst = await Promise.allSettled(Array.from({ length: 4 }, () => withTimeout(p.getBlockNumber(), 8000)));
+      const burstFail = burst.filter(x => x.status === 'rejected').length;
+      if (burstFail >= 2) throw new Error(`并发脆弱(4 路并发 ${burstFail} 路失败，串行正常)`);
+      // v1.8.6: revert data 完整性筛查(与 core 同口径): 负载下剥离 revert data 的节点
+      // (如 blockrazor)会让"已领取/未领取"分类失灵, 用必然 revert 的调用验证 data 回传。
+      try {
+        await withTimeout(p.call({ to: HEALTH_QUEUE_ADDR, data: '0xd526ec6c' + '0'.repeat(64) + '0'.repeat(56) + '3b9ac9ff' }), 8000);
+        throw new Error('revert 探测未按预期失败');
+      } catch (e2) {
+        if (/revert 探测未按预期失败/.test(String(e2.message))) throw e2;
+        const hasData = !!(e2.data || (e2.info && e2.info.error && e2.info.error.data));
+        const isRevert = e2.code === 'CALL_EXCEPTION' || /revert/i.test(String(e2.shortMessage || e2.message || ''));
+        if (isRevert && !hasData) throw new Error('节点剥离 revert data(会破坏领取分类)');
+        if (!isRevert) throw e2;
+      }
+      return { u, ok: true, lat: Date.now() - t0, bn: Number(bn), cid, roomCount: Number(BigInt(q)) };
+    } catch (e) {
+      return { u, ok: false, lat: Date.now() - t0, err: errText(e) };
+    } finally { try { p && p.destroy && p.destroy(); } catch (e) { } }
+  };
+  // 并行探测(并发5): 死节点的 8s 超时不再线性拖长整个 --probe
+  const out = [];
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(5, RPCS.length) }, async () => {
+    while (i < RPCS.length) { const idx = i++; out[idx] = await probeOne(RPCS[idx]); }
+  }));
+  return out.filter(Boolean);
 }
 
 (async () => {
@@ -139,7 +184,7 @@ async function pickRpc() {
     if (r.ok) {
       anyOk = true;
       const warn = (r.cid && r.cid !== CHAIN_ID) ? ` ${Y}⚠️ 链ID与目标(${CHAIN_ID})不符${D}` : '';
-      console.log(`  ${G}✅${D} ${r.u} 延迟=${r.lat}ms 高度=${r.bn} chainId=${r.cid}${warn}`);
+      console.log(`  ${G}✅${D} ${r.u} 延迟=${r.lat}ms 高度=${r.bn} chainId=${r.cid} roomCount=${r.roomCount}${warn}`);
     } else console.log(`  ${R}❌${D} ${r.u} -> ${r.err}`);
   }
   if (!anyOk) { console.log(R + '\n结论: 没有任何 RPC 可用。检查网络 / 换节点(FTS_HTTP_POOL) / 确认没被防火墙拦。' + D); exitFlush(22); return; }

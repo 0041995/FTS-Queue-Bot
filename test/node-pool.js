@@ -54,6 +54,10 @@ const ethers = { JsonRpcProvider: class { constructor(url) { this.url = url; } }
   // 1) 档位判定
   assert(nodeTier('https://bsc-dataseed.bnbchain.org') === 'fast', 'bnbchain 应判为 fast');
   assert(nodeTier('https://bsc-rpc.publicnode.com') === 'slow', 'publicnode 应判为 slow');
+  // v1.8.6: 官方社区镜像(defibit/ninicoin)与 bnbchain.org 同为 BSC 官方 dataseed，判 fast
+  assert(nodeTier('https://bsc-dataseed2.defibit.io') === 'fast', 'defibit 官方镜像应判为 fast');
+  assert(nodeTier('https://bsc-dataseed3.ninicoin.io') === 'fast', 'ninicoin 官方镜像应判为 fast');
+  assert(nodeTier('https://bsc.blockrazor.xyz') === 'slow', 'blockrazor 应判为 slow');
   console.log('✅ 节点档位判定');
 
   // 2) 建池 + 闸门值

@@ -60,7 +60,7 @@ usage() {
   AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [10] 显式开启）
   UPDATE_CHECK_MS    自动更新检查间隔，默认 1200000（20 分钟，仅在空闲窗口替换）
   MINER_ENABLED      是否自动组矿机；MINER_MODE=old/new/both
-  外联域名          BSC RPC/WSS、fatris.fans、api.github.com、国内npm镜像(npmmirror/华为云/腾讯云)、1rpc.io
+  外联域名          BSC RPC/WSS、fatris.fans、api.github.com、国内npm镜像(npmmirror/华为云/腾讯云)
 HELP
   exit 0
 }
@@ -926,7 +926,7 @@ const { JsonRpcProvider, Contract } = require("ethers");
 (async () => {
   const addr = require("fs").readFileSync(0, "utf8").trim();
   const abi = ["function referrerOfV2(address) view returns (address)"];
-  for (const u of ["https://bsc-rpc.publicnode.com", "https://1rpc.io/bnb"]) {
+  for (const u of ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed3.bnbchain.org", "https://rpc-bsc.48.club"]) {
     try {
       const p = new JsonRpcProvider(u, 56, { staticNetwork: true });
       const c = new Contract("0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF", abi, p);

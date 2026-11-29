@@ -5,14 +5,29 @@
 > 帮你自动排队、自动领退款和 FTS 空投、自动处理中奖额度的本地小工具。
 > 不托管资金、不抽成、不联网上传私钥。
 >
-> **当前版本：v1.8.5**（修复半残节点不支持 eth_call 导致的读轮次失败：探测加严+运行时自动冷却换节点，详见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
+> **当前版本：v1.8.6**（对照 fatris.fans 线上合约全面校准：补回缺失的 `referrerOfV2` ABI、内置已核验的市场合约地址、节点池按真实链基准测试重排为 16 个、修复多节点闸门与实际请求不一致，详见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/0041995/FTS-Queue-Bot)](https://github.com/0041995/FTS-Queue-Bot/releases/latest)
 
 ---
 
-## v1.8.0 更新要点
+## v1.8.6 更新要点
+
+这一版是**对齐修复**：把脚本与 [fatris.fans](https://fatris.fans/dapp/game) 线上前端 bundle 里的合约地址、ABI 逐项核对，并修复多节点分层的实际生效性。**没有改动任何抢单/领取/授权/轮询时序与关键数据**（`POLL_INTERVAL_MS` 仍 1500ms、`TRADE_BUY_SCAN_N` 仍 200、`currentRound` 仍实时读链）。
+
+- **推荐人自动识别修好了**：链上和官网 ABI 都有 `referrerOfV2(address)`，但脚本 `QUEUE_ABI` 一直漏写它，导致「回车自动识别已绑定推荐人」从未生效（每次都静默回落到零地址）。已补上并链上核验。
+- **市场合约地址内置**：`MARKET_ADDR` 默认值对齐官网 MarketPage 的 `VITE_MARKET_ESCROW`（`0xC9D3812e…8075`），并已链上核验 `fts()/usdt()/pair()` 与官网一致、`orders(uint256)` 六字段 getter 可读。FTS 自动买卖不再需要先跑网页探测才有地址。
+- **多节点分层真正生效**：旧实现里 `mgr.rpc` 回调忽略节点池选中的 provider，共享读全部打向主节点、闸门却记在别的节点头上——「每节点独立并发闸门」形同虚设。现在所有只读调用都绑定到被选中节点（`contractFor(p,…)` 按 provider 缓存合约），账号级读取优先走账号专属节点；买卖循环每轮重建合约对象，节点轮换后不再打失效旧节点。
+- **节点池按 2026-11-29 真实链基准测试重排为 15 个**（9 官方 + 6 公共）：入池要过四重实测——三项加严探测（块高 + USDT decimals + 队列 `roomCount()` eth_call）、并发 4~20 压测看拐点、4 路并发脆弱筛查、revert data 完整性筛查。官方 dataseed 系全部并发 20 无拐点（p95 200~350ms，重新入池承担 fast 档，慢网络由 5s 探测超时自动筛除）；新增 blxrbdn / thirdweb / defibit×2 / ninicoin×2。**真实链实测揪出两类新故障形态并加入启动探测自动拦截**：`bsc.drpc.org` HTTP 串行全过、并发 ≥2 却 100% 返回 400（剔除 HTTP，WSS 保留）；`bsc.blockrazor.xyz` 负载下剥离 revert data、会破坏领取终态/瞬态分类（剔除）。另剔除已失联的 sentio 与仍然半残的 meowrpc。`probe.js` 默认清单与 core 同步并采用同样的加严探测。
+- **真实链压测催生的稳定性修复**：①禁用 ethers 请求合批——官方 dataseed 对批量 eth_call 限流、thirdweb 对批量请求体 413，合批是纯负收益（引擎自有闸门+间隔限流）；②网络错误识别的裸 "429" 加词边界——错误详情里的地址/哈希十六进制串巧合含 "429" 会把业务 revert 误判成节点故障（实测 50/420 次误判）；③节点冷却分级（网络抖动 5s 起指数升级、成功即清零，能力型故障维持 5 分钟）+ 后台循环按账号错峰启动——修复前 100 账号首轮领取风暴能把节点池打到 4/15 连锁塌方，修复后全程 ≥11/15、零 429；④领取预检终态短路——已领取/未参与轮次不再多发一次注定失败的 `claimRefundOnly` 预检，首轮扫描请求量减半（超时轮回落 `claimRefundOnly` 的原语义不变）。
+- **领取循环不再空扫轮次 0**：链上轮次从 1 开始，旧写法 `rId≤20` 时每 20 秒对 `roundInfo(room,0)` 白打一次必 revert 的请求。
+- 修正失效提示：`--sync-web` 命令自 v1.8.2 已并入 `--probe`，相关文案同步更新；向导推荐人探测的兜底节点从慢到不可用的 `1rpc.io`（实测 eth_call 14.6s）换成 `bsc-dataseed3.bnbchain.org` / `rpc-bsc.48.club`。
+- 新增 `test/alignment-fatris.js`（官网对齐回归），并更新 `node-and-install` / `node-pool` / `perf-guards` / `claims-flex` / `approve-guard` / `release-consistency` 与新结构同步。
+
+---
+
+## v1.8.0 更新要点（历史）
 
 **这一版没有动任何抢单、领取、授权、轮询的时序与关键数据**，`POLL_INTERVAL_MS` 仍是 1500ms、`TRADE_BUY_SCAN_N` 仍是 200、`currentRound` 仍实时读链、启动器仍每次重写引擎文件。改动只落在「日志落盘、告警节流表、超时定时器、节点选择」这四处不改变业务结果的地方。
 
@@ -199,7 +214,7 @@ bash autofts.sh --init
 | 手续费 / Gas | 固定 0.05 gwei | 也可改成"跟链上价 + 上限保护" |
 | 领取间隔 | 20 秒 | 多久扫一次可领取的轮次 |
 | 最低 BNB | 0.005 | 低于这个值只提醒，不中断 |
-| **多账号并发** | 多节点分层 | 账号自动平摊到 11 个优质节点并行跑，可稳定支持 100 个账号 |
+| **多账号并发** | 多节点分层 | 账号自动平摊到 15 个优质节点并行跑，可稳定支持 100 个账号 |
 | **中奖处理** | 自动领取 | 中奖后 48 小时内自动领额度；也可以选"不领取"（放弃该奖励） |
 | **组矿机** | 关 | 开启后选模式：只用老额度 / 只用新版额度 / 两者都组 |
 | **老系统固定支付** | 100 USDT | 仅老系统模式用；额度再高也只扣这个数 |
@@ -248,7 +263,7 @@ bash autofts.sh --init
 - **授权按轮、有硬上限**：默认每轮只授权一轮票价；按场数最多 3 场、按 U 数最多 100 U；**不做无限授权**，`approve` 也不会锁定你的资金。v1.7.1 起「填 0 = 全部余额」已废弃。注意：减小额度减小的是 **spender 可划走的上限**，不是「资金占用」；已授权但尚未消耗的额度会一直留在链上，直到被消耗或撤销。
 - **只读模式可验证**：`--probe` / `--selftest` 不需要私钥、不花一分钱。
 - **完全开源**：代码在 `src/`，产物由 `build/build.py` 生成，`dist/` 也随仓库入库，可自行构建比对。
-- **外联域名（可枚举）**：BSC RPC / WSS 节点、`fatris.fans`（网页合约探测）、`api.github.com` 与 `github.com`（检查更新、下载附件）、`registry.npmmirror.com` / `mirrors.huaweicloud.com` / `mirrors.cloud.tencent.com`（安装依赖，三个国内镜像）、`1rpc.io` 与 `bsc-rpc.publicnode.com`（推荐人自动识别）、文档里提到的 `nodejs.org`。**没有后台服务，也没有把私钥或 `wallets.json` 主动外传的代码**；但「只跟 BSC 节点和游戏合约通信」是不准确的旧说法。
+- **外联域名（可枚举）**：BSC RPC / WSS 节点、`fatris.fans`（网页合约探测）、`api.github.com` 与 `github.com`（检查更新、下载附件）、`registry.npmmirror.com` / `mirrors.huaweicloud.com` / `mirrors.cloud.tencent.com`（安装依赖，三个国内镜像）、`bsc-rpc.publicnode.com` / `bsc-dataseed3.bnbchain.org` / `rpc-bsc.48.club`（向导里的推荐人自动识别）、文档里提到的 `nodejs.org`。**没有后台服务，也没有把私钥或 `wallets.json` 主动外传的代码**；但「只跟 BSC 节点和游戏合约通信」是不准确的旧说法。
 - **转账能力（默认关）**：`FLEX_DECISION` 开启后会转 BNB / USDT 给自有账号，`startGapFixer()` 会发 0 值自转，FTS 买卖会 `fillOrder` / `createOrder`。所以「完全没有转账能力」是不准确的旧说法 —— 这些路径默认关闭，且只面向你自己的账号。
 - **依赖供应链**：`ethers` / `ws` 固定精确版本、带 `--ignore-scripts`，装完校验版本。**只用国内公开镜像**（npmmirror → 华为云 → 腾讯云，依次自动切换），官方源已禁用；可用环境变量 `FTS_NPM_REGISTRIES` 自定义镜像列表。npm 自身会校验 registry 返回的包完整性，但没有随仓库附带 lockfile，这是已知边界。
 
@@ -274,7 +289,7 @@ bash autofts.sh --init
 奖励作废，额度不补。脚本默认会自动领取；如果你手动关了，记得自己盯着。
 
 **Q：推荐人地址怎么填？**
-直接回车即可，脚本会读链上的 `referrerOfV2` 自动识别你已绑定的推荐人（会访问 `1rpc.io` / `bsc-rpc.publicnode.com`）；查不到就自动用零地址（无推荐人），不影响入场。
+直接回车即可，脚本会读链上的 `referrerOfV2` 自动识别你已绑定的推荐人（向导走 `bsc-rpc.publicnode.com` / `bsc-dataseed3.bnbchain.org` / `rpc-bsc.48.club`，运行时走节点池）；查不到就自动用零地址（无推荐人），不影响入场。
 
 **Q：真的能赚钱吗？**
 它保证"不漏领"，不保证"一定赚"。收益取决于你中奖的运气和 FTS 的价格。
@@ -286,7 +301,7 @@ bash autofts.sh --init
 示例配置有意只启用房间 0，避免复制配置后意外在 3 个房间同时入场（代码默认值是 `[0,1,2]`，向导「恢复默认」也是 `"0,1,2"`）。房间数直接决定状态读取与入场请求量，按实际参与的房间配置最省资源。
 
 **Q：多开账号会冲突吗？**
-不会，每个账号独立计数、独立领取。脚本用**多节点分层**：账号自动平摊到 11 个优质 BSC 节点（5 个官方 + 6 个公共），每个节点有独立并发闸门，某节点忙不过来或被限流时，请求自动落到其它节点并行处理。**实测 100 个账号同时跑：400 次请求分散到 11 个节点，零限流、零失败、约 4 秒完成**。
+不会，每个账号独立计数、独立领取。脚本用**多节点分层**：账号自动平摊到 15 个优质 BSC 节点（9 个官方 + 6 个公共，2026-11-29 真实链基准测试通过才入池），每个节点有独立并发闸门，某节点忙不过来或被限流时，请求自动落到其它节点并行处理。**v1.8.6 起闸门与实际请求严格一致**：每次读请求真正发往被选中（并记账）的那个节点，账号级读取优先走账号专属节点。**100 账号真实链压测**（`test/real/stress-real.js`）：零 429、零崩溃、内存峰值 ~155MB、selftest 14s 完成。
 
 闸门值也是实测定的：官方节点并发 16 是延迟拐点、取 14；公共节点并发 14 是拐点、取 12——都是取拐点前一位留余量，不是拍脑袋。账号数没有硬上限，想加更多就在向导里继续添加。进阶用户可在 `config.json` 里调 `NODE_TIER_CONCURRENCY`（`{"fast":14,"slow":12}`）、`RPC_MIN_SPACING_MS`（≥20ms）、`ACCOUNT_STAGGER_MS`（≥50ms），或设 `NODE_POOL_ENABLED: false` 退回单节点模式。
 
@@ -317,17 +332,31 @@ node --check src/core.js && node --check src/probe.js && node --check src/update
 npm install ethers@6.15.0 --no-audit --no-fund --ignore-scripts --no-save
 node test/sendtx-nonce.js           # nonce 重发回归测试
 node test/approve-guard.js          # 授权额度边界（需 ethers）
-node test/claims-flex.js            # 领取健壮性 / 灵活资金决策 32 项（需 ethers）
+node test/claims-flex.js            # 领取健壮性 / 灵活资金决策（需 ethers）
 node test/semaphore-concurrency.js  # 并发闸门不顶穿
 node test/rate-limits.js            # 并发/吞吐参数保护
 node test/node-pool.js              # 多节点分层/溢出
+node test/node-and-install.js       # 节点池清单/探测加严/依赖安装无交互
+node test/alignment-fatris.js       # 与 fatris.fans 官网合约/ABI 对齐回归
 node test/wallet-crypto.js          # 钱包加密（AES-GCM）
+node test/auto-encrypt.js           # FTS_WALLET_PASSWORD 自动加密
 node test/web-sync.js               # 网页合约探测
 node test/trade.js                  # FTS 自动买卖逻辑
+node test/daily-limit.js            # 每日场次限制
 node test/safety-guards.js          # 授权上限 / 同步白名单 / 现货价 / ABI 兜底
 node test/update-vercmp.js          # 版本比较 / 校验和 / 限流分类
+node test/dep-install.js            # 依赖安装镜像切换
 node test/release-consistency.js    # 版本号与发行产物一致性
-node test/perf-guards.js           # v1.8.0 资源占用护栏（定时器/节流表/节点选择等价性）
+node test/perf-guards.js            # v1.8.0 资源占用护栏（定时器/节流表/节点选择等价性）
+
+# 模拟链端到端测试（本地仿真 BSC 节点 + 仿真官网，不联网、不花钱，共约 5 分钟）
+node test/sim/scenarios.js          # 21 个运行场景：正常/中奖/超时/限流/半残节点/断线/极限…
+node test/sim/modes.js              # 发行脚本 8 个命令全模式 + 崩溃自愈
+npm test                            # 一键跑全部单元测试（等价 test/run-all.js）
+
+# 真实链测试（只读、不需要私钥、不花钱；需要外网可达 BSC 节点）
+node test/real/bench.js             # 节点并发-延迟曲线 / 429 触发点 / 出块间隔 / revert 文本核对
+node test/real/stress-real.js       # 100 账号 × 真实主网 selftest/dry-run/run 压测
 ```
 
 关键配置：`QUEUE_ADDR`（新队列）、`MINER_MODE`（old/new/both）、`MINER_USD`、`CLAIM_WIN`、`FLEX_DECISION`（灵活资金决策，默认 false）、`GAME_URL` / `WEB_AUTO_SYNC`（默认 false）/ `WEB_SYNC_ALLOW_FUNDS_KEYS`（默认 false）、`TRADE_BUY_ENABLED` / `TRADE_SELL_ENABLED`（默认 false）、`AUTO_UPDATE`（默认 false）。完整字段见 `config.example.json`。

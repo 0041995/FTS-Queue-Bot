@@ -119,10 +119,36 @@ const mkRevert = (msg) => ({
   // ============ 3. 灵活资金决策 ============
   console.log('\n--- 3. 灵活资金决策 ---');
   const U = (s) => ethers.parseUnits(s, 18);
+  // v1.8.6: 核心引擎的读请求改为"落到节点池选中的 provider"(p.getBalance / usdtOf(p))，
+  // 不再直接打账号固化合约。桩同步升级: 按地址路由回各账号桩，动态余额语义保持不变。
+  const mkReadStubs = (instances) => {
+    const reg = new Map(instances.filter(Boolean).map(a => [String(a.address).toLowerCase(), a]));
+    const pStub = {
+      getTransactionCount: async () => 0,
+      getBalance: async (addr) => {
+        const a = reg.get(String(addr).toLowerCase());
+        return a ? a.provider.getBalance(addr) : 0n;
+      }
+    };
+    return {
+      mgr: { rpc: async (fn) => fn(pStub) },
+      usdtOf: () => ({
+        balanceOf: async (addr) => {
+          const a = reg.get(String(addr).toLowerCase());
+          return a && a.usdt ? a.usdt.balanceOf(addr) : 0n;
+        },
+        allowance: async (owner, spender) => {
+          const a = reg.get(String(owner).toLowerCase());
+          return a && a.usdt && a.usdt.allowance ? a.usdt.allowance(owner, spender) : 0n;
+        }
+      }),
+      queueOf: () => ({})
+    };
+  };
   const mkFlex = (cfg, accA, accB) => {
     const sends = [];
     const instances = [accA, accB];
-    const stubs = {
+    const stubs = Object.assign({
       CFG: Object.assign({
         FLEX_ENABLED: false, FLEX_GAS_POOLING: false, FLEX_FUND_AGGREGATION: false,
         FLEX_DONOR_KEEP_USDT: 20, FLEX_DONOR_KEEP_BNB: 0.01, MIN_BNB_GAS: 0.005, TX_WAIT_MS: 1000
@@ -130,12 +156,11 @@ const mkRevert = (msg) => ({
       DRY_RUN: false,
       ethers,
       instances,
-      mgr: { rpc: async (fn) => fn({ getTransactionCount: async () => 0, getBalance: async () => 0n }) },
       info: () => { }, warnOnce: () => { }, formatError: (e) => String(e && e.message || e),
       buildFeeParams: async () => ({ tx: {}, gasPrice: 0n, desc: 'x', type: 0 }),
       withTimeout: (p) => p,
       sendTx: async (from, opt) => { sends.push({ from: from.address, opt }); return true; }
-    };
+    }, mkReadStubs(instances));
     const flexStart = text.indexOf('const flexReserved');
     const flexEnd = text.indexOf('async function ensureFunds', flexStart);
     if (flexStart < 0 || flexEnd < 0) throw new Error('FLEX 代码段结构变了');
@@ -191,14 +216,13 @@ const mkRevert = (msg) => ({
   const mkEnsureFlex = (cfg, accA, accB) => {
     const sends = [];
     const instances = [accA, accB];
-    const stubs = {
+    const stubs = Object.assign({
       CFG: Object.assign({
         FLEX_ENABLED: false, FLEX_GAS_POOLING: false, FLEX_FUND_AGGREGATION: false,
         FLEX_DONOR_KEEP_USDT: 20, FLEX_DONOR_KEEP_BNB: 0.01, MIN_BNB_GAS: 0.005,
         TX_WAIT_MS: 1000, QUEUE_ADDR: '0x0000000000000000000000000000000000000042', APPROVE_USD: null, APPROVE_ROUNDS: 1
       }, cfg),
       DRY_RUN: false, ethers, instances,
-      mgr: { rpc: async (fn) => fn({ getTransactionCount: async () => 0, getBalance: async () => 0n }) },
       info: () => { }, warnOnce: () => { }, err: () => { }, errOnce: () => { }, formatError: (e) => String(e && e.message || e),
       roomLabel: () => '房间0',
       buildFeeParams: async () => ({ tx: {}, gasPrice: 0n, desc: 'x', type: 0 }),
@@ -211,7 +235,7 @@ const mkRevert = (msg) => ({
         }
         return true;
       }
-    };
+    }, mkReadStubs(instances));
     // FLEX 辅助定义(预留表/节流/选donor/转账/凑单)是一整段，直接按起止标记抽取，
     // 避免只抽函数而漏掉 const 声明导致 ReferenceError。
     const flexStart = text.indexOf('const flexReserved');

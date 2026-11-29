@@ -1,3 +1,87 @@
+# v1.8.6 — 与 fatris.fans 线上合约全面对齐 + 多节点分层真正生效
+
+基于 v1.8.5。这一版把脚本与官网（fatris.fans）前端 bundle 里的合约地址、ABI、市场逻辑逐项核对并修复不一致，同时修复多节点分层池"闸门记账节点 ≠ 实际请求节点"的结构性问题。**没有改动任何抢单/领取/授权/轮询时序与关键数据**（`POLL_INTERVAL_MS` 仍 1500ms、`TRADE_BUY_SCAN_N` 仍 200、`currentRound` 仍实时读链、启动器仍每次重写引擎文件）。
+
+## 1. 官网对齐核验（2026-11-28/29，双通道：官网 JS bundle + 链上 eth_call）
+
+| 项目 | 官网值 | 脚本值 | 结论 |
+|---|---|---|---|
+| 队列合约 | `VITE_P2_QUEUE = 0xe2E751cF…96bF` | 相同 | ✅ 一致 |
+| USDT | `VITE_P2_USDT = 0x55d39832…7955` | 相同 | ✅ 一致 |
+| 老队列(组矿机) | `VITE_P2_LEGACY_QUEUE = 0x94DbcCFC…277d` | 相同 | ✅ 一致 |
+| 新版矿机金库 | `VITE_P2_MINING = 0xeC388916…9EC5` | 相同 | ✅ 一致 |
+| 老版矿机金库 | `VITE_P2_LEGACY_MINING = 0xa710e7e8…d868` | 相同 | ✅ 一致 |
+| 市场合约 | `VITE_MARKET_ESCROW = 0xC9D3812e…8075`（MarketPage 懒加载 chunk） | **旧版默认为空** | ⚠️ 已内置为默认值 |
+| `roomCount()` | 4（房间 0/1/2 + 隐藏房 3，`VITE_P2_HIDDEN_ROOMS="3"`） | 链上实测 4 | ✅ 脚本默认只跑 0~2，正确排除隐藏房 |
+| 房间参数 | 10U 新手房 / 50U 普通房 / 100U，各 100 席 2 中奖 | `ROOM_NAMES` 相同 | ✅ 一致（链上实测票价 10/50/100） |
+| `orders(uint256)` | 六字段 `(seller, ftsAmount, totalPriceU, createdAt, status, feeBps)` | 相同 | ✅ 一致（链上实测可读，nextOrderId=750） |
+| 挂单扫描 | 官网扫最近 200 单、只取 status=1 | `TRADE_BUY_SCAN_N=200`、status=1 | ✅ 一致 |
+| `claimWin` 滑点 | 官网写交易传 `minFtsOut=0` | 相同 | ✅ 一致 |
+| 市场 `fts()/usdt()/pair()` | `VITE_P2_TOKEN/USDT/PAIR` | 链上实测相同 | ✅ 一致 |
+| **`referrerOfV2(address)`** | **官网 ABI 有、链上可调** | **旧版 QUEUE_ABI 漏写** | ❌ **Bug，已修** |
+
+## 2. 修复明细
+
+1. **补回 `referrerOfV2` ABI**（功能性 bug）：`resolveReferrer()` 调 `inst.queue.referrerOfV2(…)`，但 `QUEUE_ABI` 里没有这个函数，ethers 直接抛 "not a function" 被 catch 吞掉——README 承诺的"推荐人自动识别"**从未生效过**，所有账号都静默回落到零地址。已补上 `function referrerOfV2(address) view returns (address)` 并链上核验（随机地址返回零地址、不 revert）。
+2. **`MARKET_ADDR` 内置已核验默认值** `0xC9D3812ed8860c9A9B282626C52E1f93Db1F8075`：旧版默认空串，不跑网页探测则 FTS 买卖模块直接拒绝启动。该地址来自官网 MarketPage 的 `VITE_MARKET_ESCROW`，且链上核验 `fts()/usdt()/pair()` 与官网 `VITE_P2_*` 完全一致。买卖仍默认关闭（`TRADE_BUY_ENABLED/TRADE_SELL_ENABLED=false`），安全边界不变；`WEB_SYNC_ALLOW_FUNDS_KEYS=false` 时网页同步依然不能改写它。
+3. **多节点分层"闸门与请求不一致"修复**（结构性 bug）：旧实现里所有 `mgr.rpc(p => …)` 回调都忽略节点池选中的 provider `p`，用固化绑定在主节点（`readQueue`）或账号节点（`inst.queue/inst.usdt`）上的合约对象发请求。后果：①出块共享读（currentRound/roundInfo/roomConfigs）全部打向主节点，"请求分散到 N 个节点"不成立；②闸门名额记在被选中的节点头上、流量却落在别的节点，**每节点并发保护形同虚设**，主节点可能承受所有节点闸门之和的并发。现在新增 `contractFor(p, addr, abi)`（WeakMap 按 provider 缓存合约），所有只读调用（共享状态、领取预检/staticCall、余额/授权、矿机额度、矿机产出、selftest、灵活资金决策）都真正落到被选中节点；账号级读取传 `preferred=inst.node` 保持"账号专属节点优先、满了溢出"的原设计。写交易（sendTx/wallet）仍走账号专属节点，不变。
+   **连带修复**：`rotate()` 现在也把探测结果同步进节点池（`syncPool()`，与 `pickBest` 共用）——旧实现只有启动时的 `pickBest` 做同步，运行期换节点后，启动时被剔除的节点即使恢复也永远不会复活，坏节点也不进池层冷却。模拟链故障注入实测：半残节点恢复后能被复活并承接流量。
+4. **买卖循环合约跟随节点轮换**：`startTrading` 旧版把 market Contract 固化在启动时的 `inst.wallet` 上，节点轮换（onRotate 重绑 wallet）后交易循环仍打失效旧节点且永不恢复。现在 `tradeBuyLoop/tradeSellLoop` 每轮循环用当前 `inst.wallet` 重建合约。
+5. **领取循环不再空扫轮次 0**：链上轮次从 1 开始（`currentRound=0` 表示还没开过轮），旧写法 `start=Math.max(0, rId-20)` 在 `rId≤20` 时每 20 秒对 `roundInfo(room,0)` 白打一次必 revert 的 RPC。改为 `rId<=0` 直接跳过、`start=Math.max(1, …)`。
+6. **节点池按真实链基准测试重排（15 个：9 官方 + 6 公共）**：每个候选过四重实测——①三项加严探测（`getBlockNumber` + USDT decimals + 队列 `roomCount()` eth_call）；②并发 4~20 压测看 p95 拐点与错误率（`test/real/bench.js`，真实 BSC 主网）；③4 路并发脆弱筛查；④revert data 完整性筛查。
+   - 官方 dataseed 系全部并发 20 无拐点（p95 200~350ms），重新入池承担 fast 档（v1.8.4 剔除它们是因当时实测 8~13s 超时；不同网络/时期差异大，现由 5s 探测超时 + 运行期分级冷却自动适配当地网络）。新增 defibit×2 / ninicoin×2 官方社区镜像（并发 8~14 全过）、blxrbdn、thirdweb。
+   - **剔除 `bsc.drpc.org`（HTTP）**：真实链实测发现"串行全过、并发 ≥2 时 100% 返回 400 Bad Request"的并发脆弱形态——三项串行探测拦不住它，进池后会在多账号负载下持续报错。其 WSS 正常，保留在 WSS_POOL。**启动探测同步新增"4 路并发脆弱筛查"**，今后同类节点会被自动拦下。
+   - **剔除 `bsc.blockrazor.xyz`**：100 账号真实链压测发现它在负载下会把合约 revert 的 data 剥掉（420 次采样中 50 次 "missing revert data"）——引擎靠 revert 文本区分"终态/瞬态"领取分类，data 被剥会把"已领取"当网络故障无限重试、或把可领的误标永久跳过。**启动探测同步新增"revert data 完整性筛查"**（发一笔必然业务 revert 的调用验证 data 回传）。
+   - 剔除：`bsc.rpc.sentio.xyz`（连接失败）、`bsc-dataseed1.defibit.io` / `bsc-dataseed1.ninicoin.io`（getBlockNumber 即超时）、`1rpc.io/bnb`（eth_call 14.6s）。meowrpc 维持剔除（队列 eth_call 半残复现）。
+   - 实测拐点：48.club=16、thirdweb=14、其余 ≥20 或未触顶 → slow 档闸门 12、fast 档 14 维持"拐点前一位留余量"原则，数值不变但这次有了当天真实数据支撑。
+   - 429 触发点实测：publicnode / blastapi 在可持续速率下零 429 → `RPC_MIN_SPACING_MS=40` 维持。
+   - 出块间隔实测：客户端见块 p50≈0.6s、链上 timestamp p50≈1s → `POLL_INTERVAL_MS=1500` 最多落后 1~2 块，维持不变（与 v1.8.0 的结论一致）。
+   - WSS 池复测：publicnode×2 + drpc 握手 + `eth_subscribe(newHeads)` 全部正常，维持不变。
+7. **probe.js 与 core 对齐**：默认节点清单同步为同一份；连通性检查从"只看块高"升级为同样的三项加严探测（旧版会放行 meowrpc 这类半残节点，`--probe` 说节点好、`--run` 却读不了轮次）；探测改并发 5，死节点 8s 超时不再线性拖长；roomCount 固定打默认队列合约（命令行自定义 TARGET 时不误判节点好坏）。
+8. **失效文案修正**：`startTrading` 提示的 `--sync-web` 命令自 v1.8.2 已并入 `--probe`；向导推荐人探测的兜底节点 `1rpc.io`（实测 14.6s，超过 12s 单次超时，兜底形同虚设）换成 `bsc.drpc.org` / `rpc-bsc.48.club`。
+9. **selftest 残留的固化直连改走节点池**：roomConfigs 三次重试、currentRound 复读、roomCfgs 预读、矿机产出/组机额度检查，原来都固化在 `selftestQueue`/`mgr.provider` 上直连主节点，现已统一经 `mgr.rpc + contractFor` 走健康节点（v1.8.4 只修了 probe() 那一处，这次修完剩余的）。
+10. **429 限流识别补上 ethers v6 实际错误形态**：ethers v6 会把节点限流包成 `UNKNOWN_ERROR("could not coalesce error")`（原始文案嵌在 message 里），旧 `isRateLimited` 只认 `SERVER_ERROR`，导致 429 专用路径（30s 冷却 + `stats429` 计数 + 明确日志）从未触发，全靠通用网络错误路径（300s 冷却）兜底。已补识别；UNKNOWN_ERROR 分支只认明确限流文案（`too many requests` / `rate limit`），不认裸 "429" 和 "exceed"，避免把业务 revert（如 `transfer amount exceeds balance`）误判成限流。模拟链实测：限流日志、30s 冷却、切换、业务恢复全部按设计发生。另实测确认：HTTP 状态码 429 会被 ethers 内部静默重试直到核心超时，走 `TIMEOUT→isNetworkErr` 冷却路径，同样能自愈。
+11. **节点冷却改分级（100 账号真实链压测发现的连锁塌方问题）**：旧逻辑把网络类错误（TIMEOUT/连接重置）一次性冷却 5 分钟。压测首轮领取扫描风暴（100 账号 × 回看 20 轮 × 2 次 staticCall ≈ 数千次真实 eth_call）会把偶发变慢的健康节点成批打入 5 分钟冷却，实测节点池从 15/16 塌到 **4/16**，剩余节点被压垮形成连锁。现在：能力型故障（`eth_call is not supported`）是确定性的，维持 5 分钟；网络类抖动从 5s 起按**连续**失败次数指数升级（5s→10s→…→300s 封顶），任一次成功即清零计数。真死节点仍会被 rotate 探测失败 + `syncPool` 标记 300s，不会漏杀。
+12. **后台循环按账号错峰启动**：100 账号同时开扫是上述风暴的源头。现在 `claimLoop` / `minerLoop` / `miningClaimLoop` 按账号序号 × `ACCOUNT_STAGGER_MS`（默认 120ms）错峰启动，100 账号约 12s 内陆续开扫；领取窗口是分钟~48 小时级，秒级错峰对时效零影响；单账号用户 delay=0，行为与旧版完全一致。
+13. **禁用 ethers 请求合批（`batchMaxCount: 1`）**：100 账号压测在真实链上抓到两类**批量请求专属故障**——①官方 dataseed 对批量 eth_call 直接限流（`-32005 "method eth_call in batch triggered rate limit"`，被 ethers 包成 BAD_DATA，单次压测 140 次）；②thirdweb 对批量请求体返回 `413 Payload Too Large`（70 次）。引擎自有"每节点闸门 + 40ms 最小间隔"限流体系，不需要 ethers 合批；关闭后每个请求独立走闸门，节点负载可预测，两类故障归零。
+14. **`isNetworkErr`/`isRateLimited` 的裸 "429" 匹配加词边界（`\b429\b`）**：错误详情里嵌着交易 calldata、随机地址、哈希等十六进制串，裸 `/429/` 会把 `0x…a429b…` 这种纯巧合子串当成 HTTP 429——真实链压测实证：地址恰好含 "429" 的账号，其**业务 revert** 被误判为网络故障，触发无辜节点冷却切换（50/420 次采样误判）。加词边界后十六进制串不再误命中，真实的 "server response 429" 仍能识别。
+15. **`isRateLimited` 覆盖 BAD_DATA 批量限流形态**：dataseed 的批量限流以 `BAD_DATA("missing response for request")` 外层 + 嵌套 `-32005 rate limit` 内层出现，旧识别完全漏掉；现在 BAD_DATA/UNKNOWN_ERROR 的嵌套文案命中 `rate limit` / `too many requests` 时也走 429 专用路径（30s 冷却 + 计数 + 切换）。
+16. **领取预检终态短路（压测数据驱动的效率优化，语义不变）**：旧逻辑对每个不可领轮次都连打 `claimRefundAndAirdrop` + `claimRefundOnly` 两次 staticCall——但第一次 revert 已是终态（`not in round` / `already claimed` / `not eligible`）时，第二次注定同样失败。100 账号首轮扫描里这类冗余调用占一半（≈4200 次真实请求），是公共节点限流的直接诱因。现在终态直接标记跳过第二次；**可恢复 revert（如超时轮的 `not refunding`）仍照旧回落到 `claimRefundOnly`**，终态/瞬态判定用的是与原有分支完全相同的正则，模拟链 S3/S5/S22 场景回归全部通过。
+
+## 3. 测试
+
+- 新增 `test/alignment-fatris.js`：官网对齐回归（合约地址/ABI/房间常量/市场默认值/节点池口径）。
+- `test/node-and-install.js` 重写节点池断言（失效清单/可用清单/容量≥10/全 https），新增 4c 节"闸门与请求一致"断言组、并发脆弱筛查与分级冷却断言。
+- `test/node-pool.js` 增加 defibit/ninicoin 快档、blockrazor 慢档断言。
+- `test/perf-guards.js`、`test/claims-flex.js`、`test/approve-guard.js` 桩随 provider 直通重构同步升级，断言意图不变（currentRound 仍必须实时读链、灵活资金决策语义不变、授权边界不变）。
+- 全量 19 个单元测试文件通过；`python3 build/build.py` 重建 dist 并校验 SHA256SUMS。
+- **模拟链端到端**（`test/sim/`，本地仿真 BSC + 仿真官网，零联网零成本）：21 个运行场景 89 项断言全过（入场/中奖/超时退款/瞬态与终态 revert/灵活凑单/授权上限/每日限制/半残节点/429/矿机/组机/买卖闸门/多账号分摊/块风暴/nonce 断档自愈/WS 断线重连/全节点宕机/钱包加密）；发行脚本 9 个模式 39 项断言全过（--help/--init/--install/--probe/--selftest/--dry-run/--run/--update/崩溃自愈）。
+- **真实链基准**（`test/real/bench.js`，只读）：15+ 候选节点并发 4~20 延迟曲线、429 触发点、45s 出块间隔采样、真实合约 revert 文本 vs 脚本分类正则逐项核对（`Queue: not in round` / `Queue: not winner` 命中终态正则，`referrerOfV2` 真实链返回零地址验证 ABI 修复）。
+- **100 账号真实链压测**（`test/real/stress-real.js`，只读负载零交易）：selftest / dry-run / run 三模式各跑一轮，结果见下表。
+
+### 100 账号 × 真实 BSC 主网压测结果（2026-11-29，只读负载，零交易零资金）
+
+| 指标 | 修复前 | 修复后（最终版） |
+|---|---|---|
+| selftest 100 账号 | 14.6s 完成，本地校验 100/100 | 同左（exit 1 = 空钱包被正确拦截） |
+| 账号加载(含 100× 真实 `referrerOfV2`) | 3.7s，识别零失败 | 同左 |
+| dry-run 60s / run 150s | 存活，但节点池 15/16 → **4/16** 连锁塌方 | 全程存活，池健康最低 ≥11/15 |
+| 429/限流事件 | 36 次（且旧版识别不到批量限流形态） | **0 次** |
+| 冷却切换 | 29~36 次（含业务 revert 误判） | **1~2 次**（偶发抖动，秒级自愈） |
+| 内存 RSS(100 账号) | 峰值 155MB | 峰值 154MB，长稳无增长 |
+| 首轮领取扫描风暴 | ≈8400 次 eth_call | ≈4200 次（终态短路减半），revert 分类全部正确 |
+| WebSocket | 真实 WSS 连接成功并推块 | 同左 |
+
+> 压测直接催生了第 11~15 条修复与"终态短路"优化（分级冷却、错峰启动、禁用合批、`\b429\b` 词边界、BAD_DATA 限流识别）；每一项都可在 `test/real/stress-real.js` 里复跑验证（`node test/real/stress-real.js`，只读、不需要私钥、不花钱）。
+
+## 4. 升级注意
+
+- `config.json` 无需改动。显式配置过 `MARKET_ADDR` 的用户不受影响（配置优先于默认值）；想禁用买卖模块保持两个 TRADE 开关为 false 即可（默认就是关）。
+- 节点池变化只影响默认值；用 `HTTP_POOL`/`FTS_HTTP_POOL` 自定义过节点的用户维持自己的配置。
+- 升级后仍建议按 `--probe → --init → --selftest → --dry-run → --run` 走一遍。
+
+---
+
 # v1.8.5 — 修复半残节点 eth_call 不支持导致的读轮次失败
 
 基于 v1.8.4。修复"房间读取当前轮次失败: missing revert data | The method eth_call is not supported."

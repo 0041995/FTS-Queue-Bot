@@ -9,10 +9,13 @@
 /wallets.json
 /config.json
 /trade-state.json
+/entry-counter.json
 /.update-cache.json
 /node_modules/
 /package.json
 /package-lock.json
+/logs-sim-*.log
+/logs-modes-*.log
 
 # 编辑器
 .vscode/

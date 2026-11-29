@@ -62,9 +62,9 @@ jobs:
           node --check dist/update.js
           echo "引擎语法 OK"
 
-      - name: 回归测试（全部 14 项）
+      - name: 回归测试（全部 19 项）
         run: |
-          npm install ethers@6.15.0 --no-audit --no-fund --ignore-scripts --no-save
+          npm install ethers@6.15.0 ws@8.18.0 --no-audit --no-fund --ignore-scripts --no-save
           node test/sendtx-nonce.js
           node test/approve-guard.js
           node test/claims-flex.js
@@ -72,11 +72,16 @@ jobs:
           node test/semaphore-concurrency.js 16
           node test/rate-limits.js
           node test/node-pool.js
+          node test/node-and-install.js
+          node test/alignment-fatris.js
           node test/wallet-crypto.js
+          node test/auto-encrypt.js
           node test/web-sync.js
           node test/trade.js
+          node test/daily-limit.js
           node test/safety-guards.js
           node test/update-vercmp.js
+          node test/dep-install.js
           node test/release-consistency.js
           node test/perf-guards.js
 
