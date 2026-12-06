@@ -5,10 +5,22 @@
 > 帮你自动排队、自动领退款和 FTS 空投、自动处理中奖额度的本地小工具。
 > 不托管资金、不抽成、不联网上传私钥。
 >
-> **当前版本：v1.8.6**（对照 fatris.fans 线上合约全面校准：补回缺失的 `referrerOfV2` ABI、内置已核验的市场合约地址、节点池按真实链基准测试重排为 16 个、修复多节点闸门与实际请求不一致，详见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
+> **当前版本：v1.8.6**（对照 fatris.fans 线上合约全面校准：补回缺失的 `referrerOfV2` ABI、内置已核验的市场合约地址、节点池按真实链基准测试重排为 15 个、修复多节点闸门与实际请求不一致，详见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/0041995/FTS-Queue-Bot)](https://github.com/0041995/FTS-Queue-Bot/releases/latest)
+
+---
+
+## 📢 V9 前瞻公告（2026-12-06）
+
+fatris.fans 前端已出现 **V9 版本代码**（路由 `/dapp/v9`「FTS V9 仓位中心」），包含三大板块：**中奖额度集市**（额度可挂单整单交易，卖方押金按面值 3%）、**独立矿机仓位**（按台领取 / 撤出 / 赠与）、**V8→V9 分批迁移**（每批最多 2 台，快照哈希 + USDT/FTS 双腿预算）。运营后台同步出现「V9 只读对账」面板。
+
+**但 V9 目前尚未开放**：线上构建里 V9 开关（`VITE_P2_V9`）未置 1，五个 V9 合约地址（QUEUE / POSITION_VAULT / QUOTA_MARKET / MIGRATION_HELPER / READ_ADAPTER）均未公布，官网页面提示「合约部署和公开配置完成后开放，当前请继续使用 V8 原有领取和整仓撤出路径」。
+
+- 当前脚本仍完整对准 V8 链路，**不受影响、无需任何改动**；
+- V9 合约的前端 ABI 与业务规则已存档到独立仓库：[FTS-V9-Contracts](https://github.com/0041995/FTS-V9-Contracts)；
+- **后续计划**：待官方开放 V9 并公布合约地址后，本脚本将做链上核验（地址 + ABI + revert 文本）并适配 V9 新玩法（额度集市监控、独立仓位自动领取/撤仓、V8→V9 迁移协助），随后发布新版本。
 
 ---
 
