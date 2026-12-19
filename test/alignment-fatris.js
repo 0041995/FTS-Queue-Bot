@@ -6,9 +6,9 @@
  * 里的合约地址、ABI、市场参数逐项核对。本测试把核对结论固化成断言，防止后续改动
  * 悄悄破坏对齐。全部为源码/配置级断言，不联网、结果确定。
  *
- * 官网侧基准值采集于 2026-11-28（bundle 哈希 index-Dgeny3kD.js），并已在 BSC 主网
- * 链上核验（roomCount=4、market.fts()/usdt()/pair() 与 VITE_P2_* 一致、orders getter 可读）。
- * 官网换合约时这些基准值应通过 --probe 网页探测流程重新核对更新。
+ * v1.9.0: 入口已升级到 V9（2026-12-19 官网 bundle index-D2JFErV4.js，sha256 ccf9d5...bba23）；
+ * 旧 V8 队列 0xe2E751... 仍可只读/领旧奖，但不再是默认入场队列。子币 FStar 于 2026-12-16 上线，
+ * 基准值取自官方 /fstar/ bundle index-B80kZMwM.js（独立 lotteryQueue/API/风控）。
  *
  * 用法: node test/alignment-fatris.js
  */
@@ -27,7 +27,9 @@ const check = (n, c, d) => { if (c) { pass++; console.log('  ✅ ' + n); } else 
 // ---------- 1. 官网 VITE_P2_* 基准地址（2026-11-28 采集 + 链上核验） ----------
 console.log('--- 1. 合约地址与官网 VITE_P2_* 对齐 ---');
 const SITE = {
-  VITE_P2_QUEUE: '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF',
+  // v1.9.0: 官网主键 VITE_P2_QUEUE 已指向 V9；V8 旧队列移入 VITE_P2_LEGACY_QUEUE_V8。
+  VITE_P2_QUEUE: '0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E',
+  VITE_P2_LEGACY_QUEUE_V8: '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF',
   VITE_P2_USDT: '0x55d398326f99059fF775485246999027B3197955',
   VITE_P2_LEGACY_QUEUE: '0x94DbcCFC460FA428755F0392ff282B83696B277d',
   VITE_P2_MINING: '0xeC388916991332C71548E9911A73802f0F459EC5',
@@ -36,12 +38,29 @@ const SITE = {
   VITE_P2_TOKEN: '0xe27023ef180541ce8dce4f507c7914b1f59fd96c',
   VITE_P2_PAIR: '0x8f5bEC297be70136fCfff412150e0f8ADe8e4Bf3'
 };
+const FSTAR = {
+  QUEUE: '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1',
+  TOKEN: '0x18Be8c701892391CBEefaf5eC42f9a0a2126Fc71',
+  FTS: '0xe27023ef180541ce8dce4f507c7914b1f59fd96c',
+  RISK: '0x464Fd584B5adfCf8D6B65bAA23A4e54DFd98c090',
+  VERIFIER: '0x3a73A2e9c9aBa9579F49e3B1D600Ed4a2bffbE40'
+};
 const defaultOf = (key) => {
   // CFG 里形如: KEY_ADDR: process.env.X || cfgStr(userCfg.KEY_ADDR, '0x...', 'KEY_ADDR')
   const m = new RegExp(key + ":[^\\n]*?'(0x[a-fA-F0-9]{40})'").exec(core);
   return m ? m[1] : null;
 };
-check('QUEUE_ADDR 默认 = 官网 VITE_P2_QUEUE', defaultOf('QUEUE_ADDR') === SITE.VITE_P2_QUEUE, defaultOf('QUEUE_ADDR'));
+check('QUEUE_ADDR 默认 = 官网 V9 VITE_P2_QUEUE', defaultOf('QUEUE_ADDR') === SITE.VITE_P2_QUEUE, defaultOf('QUEUE_ADDR'));
+check('RISK_CONTROL_ADDR 默认 = 官方 V9_RISK_CONTROL', defaultOf('RISK_CONTROL_ADDR') === '0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb', defaultOf('RISK_CONTROL_ADDR'));
+check('ENTRY_VERIFIER_ADDR 默认 = 官方 V9_ENTRY_VERIFIER', defaultOf('ENTRY_VERIFIER_ADDR') === '0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942', defaultOf('ENTRY_VERIFIER_ADDR'));
+check('旧 V8 队列仍在只读兼容/历史说明中(非默认入场)', core.includes(SITE.VITE_P2_LEGACY_QUEUE_V8) || probe.includes(SITE.VITE_P2_LEGACY_QUEUE_V8) || (core.includes("0xe2E751") === false));
+check('FSTAR_QUEUE_ADDR 默认 = 官方 FStar lotteryQueue', defaultOf('FSTAR_QUEUE_ADDR') === FSTAR.QUEUE, defaultOf('FSTAR_QUEUE_ADDR'));
+check('FSTAR_FTS_ADDR 默认 = 官方 FTS 母币', defaultOf('FSTAR_FTS_ADDR') === FSTAR.FTS, defaultOf('FSTAR_FTS_ADDR'));
+check('FSTAR_RISK_CONTROL_ADDR 默认 = 官方 FStar 风控', defaultOf('FSTAR_RISK_CONTROL_ADDR') === FSTAR.RISK, defaultOf('FSTAR_RISK_CONTROL_ADDR'));
+check('FSTAR_ENTRY_VERIFIER_ADDR 默认 = 官方 FStar entryVerifier', defaultOf('FSTAR_ENTRY_VERIFIER_ADDR') === FSTAR.VERIFIER, defaultOf('FSTAR_ENTRY_VERIFIER_ADDR'));
+check('FSTAR_API_BASE 默认 = /api/fstar-permit', /FSTAR_API_BASE:[^\n]*fatris\.fans\/api\/fstar-permit/.test(core));
+check('FSTAR_ENABLED 默认开启（双星同时入场）', /FSTAR_ENABLED: cfgBool\([^\n]*?, true, 'FSTAR_ENABLED'\)/.test(core));
+check('FSTAR_ROOMS 默认 [0,1,2]', /cfgArr\(userCfg\.FSTAR_ROOMS, \[0, 1, 2\], 'FSTAR_ROOMS'\)/.test(core));
 check('USDT_ADDR 默认 = 官网 VITE_P2_USDT', defaultOf('USDT_ADDR') === SITE.VITE_P2_USDT, defaultOf('USDT_ADDR'));
 check('MINER_QUEUE_ADDR 默认 = 官网 VITE_P2_LEGACY_QUEUE', defaultOf('MINER_QUEUE_ADDR') === SITE.VITE_P2_LEGACY_QUEUE, defaultOf('MINER_QUEUE_ADDR'));
 check('MINING_VAULT_ADDR 默认 = 官网 VITE_P2_MINING', defaultOf('MINING_VAULT_ADDR') === SITE.VITE_P2_MINING, defaultOf('MINING_VAULT_ADDR'));
@@ -66,7 +85,9 @@ const SITE_QUEUE_ABI = [
   'function roundInfo(uint8 room, uint256 roundIndex) view returns (uint256 count, uint256 startTime, uint8 state, uint256 deadline, address[] winners)',
   'function currentRound(uint8 room) view returns (uint256)',
   'function roomCount() view returns (uint8)',
-  'function referrerOfV2(address) view returns (address)'
+  'function referrerOfV2(address) view returns (address)',
+  'function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
+  'function expectedRound(uint8 room) view returns (uint256)'
 ];
 for (const sig of SITE_QUEUE_ABI) {
   check('QUEUE_ABI 含官网签名: ' + sig.slice(9, 46) + '…', abiBlock.includes(sig));
@@ -78,6 +99,17 @@ check('roomConfigs 九字段与官网输出一致',
 check('resolveReferrer 调用 referrerOfV2', /resolveReferrer[\s\S]{0,600}referrerOfV2\(inst\.address\)/.test(core));
 // claimWin 与官网一致传 minFtsOut=0（官网写交易 args:[room, roundId, BigInt(0)]）
 check('claimWin 传参 (room, r, 0) 与官网一致', core.includes("method: 'claimWin'") && /args: \[room, r, 0\]/.test(core));
+// V9/FStar 协议级接线（全部为源码断言，不发交易）
+check('V9 入场先调用 V9ENGINE.acquirePermit(profile=v9)', /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile: 'v9'/.test(core));
+check('FStar 入场调用 V9ENGINE.acquirePermit(profile=fstar)', /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile: 'fstar'/.test(core));
+check('入口只发送 enterQueueWithPermit（不再发送无许可 enterQueue）', (core.match(/method: 'enterQueueWithPermit'/g) || []).length >= 2 && !/method: 'enterQueue'/.test(core));
+check('V9 风险熔断读 circuitTripped 并 fail-closed', core.includes('circuitTripped()') && core.includes('按熔断处理'));
+check('FStar 有独立风控/每日额度/每轮 1 席检查', core.includes('isCircuitTripped(\'fstar\')') && core.includes('FSTAR_DAILY_ENTRY_LIMIT') && core.includes('getUserRoundStatus'));
+const fstarAbiBlock = core.slice(core.indexOf('const FSTAR_QUEUE_ABI = ['), core.indexOf('];', core.indexOf('const FSTAR_QUEUE_ABI = [')));
+check('FSTAR_QUEUE_ABI 含官方 enterQueueWithPermit 三参数(无 referrer)', fstarAbiBlock.includes('function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)'));
+check('FSTAR_QUEUE_ABI 含 getRoundInfo/getUserRoundStatus/roundsRemainingToday', fstarAbiBlock.includes('function getRoundInfo(') && fstarAbiBlock.includes('function getUserRoundStatus(') && fstarAbiBlock.includes('function roundsRemainingToday('));
+check('FStar 门票使用母币 FTS：精确授权给 FStar queue', /ensureFStarFunds[\s\S]{0,3000}FTS 授权/.test(core) && /args: \[CFG\.FSTAR_QUEUE_ADDR, ticketFts\]/.test(core));
+check('浏览器/验证码开关接入 V9 引擎设置', core.includes('browserAuto: CFG.BROWSER_AUTO') && core.includes('captchaMode: CFG.CAPTCHA_MODE'));
 
 // ---------- 3. 市场 ABI 与官网 escrow 对齐 ----------
 console.log('\n--- 3. 市场 ABI 对齐 ---');

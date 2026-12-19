@@ -1,3 +1,81 @@
+# v1.9.0 — V9 入场许可链接入 + FStar（星辰计划）子币入场 + 受管浏览器 / 验证码兜底
+
+发布日期：2026-12-19。基于 v1.8.6。**这是原仓库的原地升级，不是新项目**：仍然是 `src/core.js` + 新增 `src/v9.js`、`templates/`、`build/build.py`、单个 `autofts.sh` / `autofts.ps1` 管理全部浏览器；旧命令、旧向导 1–17 项、`wallets.json` 格式与加密方式都保留。
+
+## 1. V9 入场许可链（这次升级的主线）
+
+- 入场从 V8 `enterQueue` 升级为官方 V9 许可链：`POST /api/entry-permit/challenge` → 本地钱包 `personal_sign`（EIP-191）→ `POST .../session` → `POST .../permit` → `enterQueueWithPermit(uint8 room, address referrer, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)`。许可由官方接口签发，绑定玩家 / 房间 / 轮次 / 过期时间 / nonce；脚本不伪造、不绕过，也不再提交不带许可的旧 `enterQueue` 交易。
+- 默认值更新：V9 队列 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`；entryVerifier `0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942`；风控 `0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb`；许可 API `https://fatris.fans/api/entry-permit`；USDT `0x55d398326f99059fF775485246999027B3197955`。
+- 风控：入场前读取 V9 `circuitTripped()`；为 `true` 时暂停新入场；**读取失败也按熔断处理（fail-closed）**；不绕过。读取结果缓存 4 秒。
+- 流程接入：原 `snipeWithState` 的入场分支改为「风控 → `ensureFunds` → 每日限制 → 读取 `expectedRound(room)` → `V9ENGINE.acquirePermit('v9')` → `sendTx` 调 `enterQueueWithPermit`」；许可申请失败或响应不完整只跳过本轮，不发旧交易。`--run` 会真实发送入场交易；`--dry-run` 也走真实许可申请（真实 HTTP）但不广播交易；`--selftest` 不申请许可、不启动浏览器。
+- 2026-12-19 只读时点快照（**会变化，不是实时状态**）：`roomCount=3`；room0 为 10U 房、`todayRounds=40/40`、`currentRound=839`、`expectedRound=840`、`circuitTripped=false`；room1 / room2 停用。快照当时 room0 当日额度已用完，不能据此认为真实入场成功。线上 `/dapp/game` bundle 抓取时 sha256 `ccf9d549df3741c2007b41277f8bbda482748429b53a8f515d1b4e538efbba23`（`/assets/index-D2JFErV4.js`）。
+
+## 2. FStar / FTS STAR（星辰计划）子币入场
+
+- 官方已上线独立门户 `https://fatris.fans/fstar/`（`portal-live.json`：`{"live":true,"launchedAt":"2026-12-16T23:11:11+08:00"}`，2026-12-19 抓取）；旧 README 的「未公布 / 预留」观察作废。抓取时门户 bundle `/fstar/assets/index-B80kZMwM.js`：1,113,381 字节，sha256 `6b4aaf0cfdb4ca987aeb00c9535fdadd10349d6538fc2eda67c9a00a951bd2ef`。
+- 从官方 bundle 提取的默认地址：FStar lotteryQueue `0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1`（`FSTAR_QUEUE_ADDR`）；FStar token `0x18Be8c701892391CBEefaf5eC42f9a0a2126Fc71`；FTS `0xe27023ef180541ce8dce4f507c7914b1f59fd96c`（`FSTAR_FTS_ADDR`）；FTS/FStar pair `0x15aec9d0803be8205585B072E2cE5026730753D8`；FStar entryVerifier `0x3A73A2e9c9aBa9579F49e3B1D600Ed4a2bffbE40`；FStar riskControl `0x464Fd584B5adfCf8D6B65bAA23A4e54DFd98c090`；FStar miningVault `0x1690449c616d6cB66dbcA558553551d020572A4b`；positionVault `0x747988547359E82e1D4F4c1800625f52F1bFa999`；dividendVault `0x238e919685Bc206B1347cc0b51F995FD3FF20BF8`；deploy block `139259173`；RPC 代理 `/api/fstar-rpc`，stats `/api/fstar-stats`。
+- FStar 流程：`/api/fstar-permit` 的 `challenge`（`{wallet}`）→ `personal_sign` → `session`（`{wallet,signature}`，24h token）→ `permit`（`{room}`，Bearer；403 `CAPTCHA_REQUIRED` / `CAPTCHA_FAILED` 时 `/captcha/refresh` `{room}`）→ 校验链上 `expectedRound(room)`（不一致重取一次）→ FStar lotteryQueue 的 `enterQueueWithPermit(uint8 room, (player,room,round,expiry,nonce), bytes signature)`（**无 referrer 参数**）。门票用母币 FTS 支付，先把**本轮精确票价**的 FTS 授权给 FStar 队列（不做无限授权）。
+- 房间（官方前端 2026-12-19 声明，实际启用 / 每日场次以链上 `roomConfigs` / `roundsRemainingToday` 为准）：0 微光启星厅 3 FTS、1 星辉初耀厅 10 FTS、2 流星聚能厅 30 FTS（各 100 席 / 2 名赢家，每天 09:30 / 15:30 / 20:30 分波次）；3 / 4 / 5 为暂未开放高阶房（50 / 100 / 300 FTS）。
+- FStar 链上只读时点快照（2026-12-19 约 20:57，BSC block 约 140261504，**会变化**）：`circuitTripped=false`；FStar token symbol `FStar`/18 位小数，FTS symbol `FTS`/18 位小数；room0 3 FTS、maxCapacity 100、winners 2、enabled、dailyLimit 100、todayRounds 100/100、remaining 0、expectedRound 200；room1 10 FTS、60/60、remaining 0、expectedRound 120；room2 30 FTS、30/30、remaining 0、expectedRound 60；room3–5 enabled=false、expectedRound 0。该时点三个开放房今日场次均已跑满，不发交易是正确的；新轮次需等次日/官方开放。`getRoundInfo(expectedRound)` 在未开轮/今日已满时可能 revert，脚本拿不到数据时只跳过，不视为链故障。
+- 设置：`FSTAR_ENABLED=true` 默认开启，与 V9 在同一个单文件脚本、同一个受管浏览器中同时工作；`FSTAR_ROOMS` 默认 `[0,1,2]`（与 V9 的 `ROOMS` 独立）；`FSTAR_DAILY_ENTRY_LIMIT=0`（不额外限制；每日计数写入独立的 `fstar-entry-counter.json`，不占 V9 的 `DAILY_ENTRY_LIMIT`）；`FSTAR_QUEUE_ADDR` / `FSTAR_API_BASE` 为高级项（默认官方值 `https://fatris.fans/api/fstar-permit`）。共用 `BROWSER_*`、`CAPTCHA_*`、`SNIPE_MIN_COUNT/MAX_COUNT/DELAY_MS` 与账号错峰。
+- 跳过条件：FTS 不足、FTS 授权失败、FStar 熔断（读取失败也按熔断）、未开场、今日场次用完、房间停用、名额已满、本轮已参加、许可失败 → 只跳过 FStar，不影响 V9 母币。`--dry-run` 不广播交易、不计入每日场次。
+- 范围：**只自动处理 FStar 入场**；FStar 的矿机、分红、claim、推荐绑定等不在脚本自动范围，不承诺支持。真实 FStar 入场交易与真实 FStar 许可 POST 未验证。
+
+## 3. 受管浏览器自动化与环境差异化
+
+- 新源码（原仓库新增）：`src/v9/entry.mjs`、`src/v9/browser/*`（安装器 / 启动器 / 页面 / CDP）、`src/v9/environment/profiles.mjs`、`src/v9/network/proxy.mjs` 等，经 `build/build-v9.mjs` 打包为 `src/v9.js` 并在 `build/build.py` 中先于 `core.js` 内嵌。运行时仍是**一个系统脚本管理全部浏览器**，不是新 CLI / 新管理面板 / 独立服务。
+- 默认 `BROWSER_AUTO=true`：优先 `BROWSER_PATH` 或系统 Chrome / Edge / Chromium → `browser-cache/` 缓存 →（找不到且 `BROWSER_AUTO_INSTALL=true`）Windows / Linux x64 自动下载 Chrome for Testing 到脚本目录 `browser-cache/` 并解压；Termux 尝试 `pkg install -y chromium`。`fflate` 已打包进 `src/v9.js`，运行时不需要新 npm 依赖。
+- 失败降级：自动安装 / 启动 / 页面初始化失败，或 `BROWSER_AUTO=false` 时，明确告警并降级为 **Node 最小请求头**继续核心流程（不绕过官方校验）；`BROWSER_AUTO=false` 即完全不使用浏览器。浏览器失败后会停用受管浏览器 5 分钟再重试。
+- `BROWSER_HEADLESS=true` 默认无头（Termux 恒无头）。`BROWSER_PROXY` 只作用于受管浏览器（`--proxy-server`）；失败时告警、停用浏览器并走 Node 最小请求头直连。**没有单独的代理 strict 配置项**，不需要设置未实现的键。
+- `BROWSER_ENV_VARY=true`：按账号（seed = `autofts-v9:<address>`）确定性生成自洽环境画像（UA 与真实浏览器主版本/OS 绑定，语言、时区、视口、DPR、触摸、硬件、WebGL 相互自洽；同一账号可复现）。`BROWSER_STAGGER_MS=1200` 按 `通道|地址|房间|轮次` 确定性错峰 0～该值毫秒。Canvas 未做人工噪声，同一实际浏览器构建共享真实 UA。
+- 高级项：`BROWSER_PAGE_TIMEOUT_MS=20000`、`BROWSER_LAUNCH_TIMEOUT_MS=45000`。
+
+## 4. 可选 MV3 扩展
+
+- 新增 `extension/` 源码（页面状态感知 + 白名单同源页面上下文请求）与 `build/build-extension.mjs`；产物在 `dist/extension/`、`dist/autofts-extension-1.9.0.zip`、`dist/autofts-extension-1.9.0.crx`、`dist/extension-id.{txt,json}`、`dist/extension-public-key.pem`。固定扩展 ID `ngpbbjlfpnheagpianioeohabfhgheld`；签名私钥 `build/extension-key.pem` 仅本地、不入库。
+- `EXTENSION_MODE=auto`（默认）：尝试加载扩展，扩展文件缺失 / manifest 无效 / 浏览器未加载时**明确降级为 CDP-only**；`on`：要求加载成功，失败会告警并停用本进程受管浏览器后降级为 Node 最小请求头，不假装成功；`off`：禁用。`EXTENSION_DIR` 可指定扩展目录。**Termux 无论配置如何强制禁用**。
+- 扩展不持私钥、不签名、不广播、不管理代理 / profile；页面上下文请求由真实浏览器自然产生 `Origin` / `Referer` / `User-Agent` / `Sec-Fetch-*`，只显式设置 `content-type: application/json` 与必要的 `authorization: Bearer ...`。
+- 构建：`node build/build-extension.mjs`（需要本地签名私钥与本机 `fflate@0.8.2`）；校验：`node build/build-extension.mjs --verify`（不需要私钥）。
+
+## 5. 验证码有界兜底
+
+- `CAPTCHA_MODE=manual`（默认）：TTY 下把临时图片写到 `logs/captcha/` 并交互提示输入（`r` 换图、`q` 取消）；**无 TTY 时**把临时图片路径和答案文件路径写进告警（`logs/captcha-answer-<通道>-<地址前 6 位>.txt`，如 `captcha-answer-v9-a1b2c3.txt`），轮询最多 180 秒（`CAPTCHA_MANUAL_TIMEOUT_MS`），超时 / 取消则暂停该账号 `CAPTCHA_PAUSE_MS`，不卡死。答案文件读取后即删，临时图片用完删除，答案不写日志 / 状态。
+- `local-command`：`CAPTCHA_COMMAND` 的临时图片路径作为参数传入，stdout 最后一行作为答案；不内置 OCR，需你自备可信识别命令。
+- `external`：仅当 `CAPTCHA_MODE=external` **且** `CAPTCHA_EXTERNAL_URL` 为 http(s) 时启用（高级项，默认关闭）；可经 `CAPTCHA_EXTERNAL_KEY_ENV`（默认 `FTS_CAPTCHA_API_KEY`）提供 Bearer key。
+- `disabled`：立即暂停该账号。`CAPTCHA_MAX_ATTEMPTS=3`（1–10）、`CAPTCHA_PAUSE_MS=300000`、`CAPTCHA_BACKOFF_MS=1500`（退避指数增长、封顶 15 秒）；达到上限暂停该账号而不无限重试，不影响其他账号 / 另一通道。
+- 验证码按「通道 + 账号」隔离（FStar 的刷新请求体带 `{room}`，V9 为空对象）；只通过官方接口提交答案与刷新，不绕过。
+
+## 6. 向导、配置与迁移
+
+- 原 `--init` 的 1–17 项、编号、流程与文案风格不变；**菜单末尾追加** `[18] 浏览器自动化`、`[19] 验证码兜底`、`[20] 子币 / FStar（星辰计划）`。新设置默认值：`BROWSER_AUTO=true`、`BROWSER_AUTO_INSTALL=true`、`BROWSER_HEADLESS=true`、`BROWSER_PATH=""`、`BROWSER_PROXY=""`、`BROWSER_ENV_VARY=true`、`BROWSER_STAGGER_MS=1200`、`EXTENSION_MODE="auto"`、`EXTENSION_DIR=""`、`CAPTCHA_MODE="manual"`、`CAPTCHA_MAX_ATTEMPTS=3`、`CAPTCHA_PAUSE_MS=300000`、`CAPTCHA_COMMAND=""`；FStar：`FSTAR_ENABLED=true`、`FSTAR_ROOMS=[0,1,2]`、`FSTAR_DAILY_ENTRY_LIMIT=0`（所有账号合计的本地每日总上限，0=不额外限制）、`FSTAR_QUEUE_ADDR=0x2DC7…D700D1`、`FSTAR_API_BASE="https://fatris.fans/api/fstar-permit"`；高级项 `PERMIT_API_BASE`、`RISK_CONTROL_ADDR`、`ENTRY_VERIFIER_ADDR`、`CAPTCHA_BACKOFF_MS`、`CAPTCHA_EXTERNAL_URL`、`CAPTCHA_EXTERNAL_KEY_ENV`、`CAPTCHA_MANUAL_TIMEOUT_MS`、`BROWSER_PAGE_TIMEOUT_MS`、`BROWSER_LAUNCH_TIMEOUT_MS`、`FSTAR_FTS_ADDR`、`FSTAR_RISK_CONTROL_ADDR`、`FSTAR_ENTRY_VERIFIER_ADDR`、`FSTAR_GAME_URL`。`config.example.json` 保留 v1.8.6 全部 45 个旧字段并追加 24 个新字段（`FSTAR_FTS_ADDR`、`FSTAR_RISK_CONTROL_ADDR` 也在示例中）。
+- **旧 `config.json` 里如果显式写了旧 V8 `QUEUE_ADDR`，不会被自动覆盖**：删除该字段或改成 V9 地址（环境变量 `FTS_QUEUE_ADDR` 同理）。`wallets.json` 格式 / 加密方式不变。旧 V8 地址不再是入场默认。
+- 旧的 `CHILD_*` 预留键取消（FStar 已上线）；v1.8.6 的观察「FStar 合约/接口未公布」作废。
+- 旧 V8 模块（领奖 / 退票 / 组矿机 / 矿机领取 / FTS 自动买卖 / 灵活资金决策）保留原样，**未在 V9 上验证**，不声称 V9 兼容；旧 `MINER_*` / `MARKET_ADDR` 等默认值未改。
+- 升级步骤与清单见 [docs/MIGRATION.md](docs/MIGRATION.md)；新增的 `browser-cache/`、`browser-profiles/` 由运行时在脚本目录生成，`--update` 不动它们，也不随 Release 分发。
+
+## 7. 构建与发行
+
+- 源码：`src/core.js`（旧核心，已接入 V9/FStar 入场）、`src/v9.js`（构建入库，由 `src/v9/**` 打包）、`src/v9/**`（新增源码）、`src/probe.js`、`src/update.js`、`templates/`、`build/build.py`、`build/build-v9.mjs`、`build/build-extension.mjs`、`extension/`。
+- `python build/build.py` 仍生成 `dist/autofts.sh`、`dist/autofts.ps1`、`dist/update.sh`、`dist/update.ps1`、`dist/update.js`、`dist/SHA256SUMS.txt`；`src/v9.js` 会被先内嵌进两个系统脚本。`SHA256SUMS.txt` 现在汇总旧 5 个产物 + `dist/` 中齐全的扩展附件（`autofts-extension-1.9.0.crx` / `.zip`、`extension-id.txt` / `.json`、`extension-public-key.pem`；解压目录 `dist/extension/**` 不在清单）。生成后请用 `sha256sum -c SHA256SUMS.txt` 与 `bash -n dist/autofts.sh` 校验。
+- 扩展产物：`dist/autofts-extension-1.9.0.zip` / `.crx`、`dist/extension/`、`dist/extension-id.txt` / `.json`、`dist/extension-public-key.pem`（固定 ID 如上）。扩展重新构建需本地签名私钥；只校验已有产物用 `node build/build-extension.mjs --verify`。
+- 维护者仅需在修改 `src/v9/**` 后运行 `node build/build-v9.mjs`（esbuild 0.25.12）；普通用户和 `build/build.py` 都不需要 esbuild。
+
+## 8. 测试与文档（最终结果已回填）
+
+- 最终验证（lead，2026-12-19 约 21:37 最终构建后；详见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）：`node test/run-all.js` **20/20 项全部 PASS**（含旧 19 项 + 新增 `v9-engine.test.mjs`、`release-consistency`）；`node --test test/v9-engine.test.mjs` **6 tests / 6 pass / 0 fail / 0 skipped**（约 3.6 秒，含真实系统受管浏览器完成 V9 + FStar 页面上下文许可）；`node build/build-v9.mjs`、`python build/build.py` 成功；`node build/build-extension.mjs --verify` **OK**（v1.9.0、固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`、zip 38,084 B、crx 38,677 B）；扩展自身测试 37/37（ext-migrate 报告）；`node --check src/core.js src/v9.js`、PowerShell Parser errors=0、Git Bash `bash -n dist/autofts.sh` 均通过；最终 `dist/SHA256SUMS.txt` 10/10 条经文档代理 21:39:45 重算匹配。
+- **未运行 / 未验证（不要当成通过）**：`test/sim/*` 旧模拟链、`test/real/bench.js` / `stress-real.js` 旧基准、真实 live V9/FStar 入场、真实许可 POST、真实 Termux 设备、真实 TokenPocket、真实 Chrome for Testing 网络下载、真实浏览器加载扩展、真实验证码 / OCR。旧 V8 模块（领奖 / 退票 / 组矿机 / FTS 买卖等）未在 V9 上验证。
+- 新增文档：[docs/REUSE-MATRIX.md](docs/REUSE-MATRIX.md)、[docs/MIGRATION.md](docs/MIGRATION.md)、[docs/TEST-REPORT.md](docs/TEST-REPORT.md)、[docs/UNVERIFIED.md](docs/UNVERIFIED.md)、[docs/TOKENPOCKET-BASELINE.md](docs/TOKENPOCKET-BASELINE.md)。
+- 文档代理实际完成的文档层校验：`config.example.json` JSON 可解析、原 45 个字段无缺失；FStar `/fstar/portal-live.json` 与 `/fstar/assets/index-B80kZMwM.js` 实际 GET 复核（见 TEST-REPORT 第 4 节）。这不等于代码/live 测试通过。
+
+## 9. 已知限制（务必读 docs/UNVERIFIED.md）
+
+- **没有发送真实 live 入场交易**（V9、FStar 都没有）；**没有直接调用真实 V9/FStar 许可 POST**；真实链只做了只读核对（若运行了的话）。
+- 真实 TokenPocket 原生行为未采集（本脚本不通过 TP 签名）；真实 Termux 设备未验证；真实验证码图片 / OCR 未验证；Chrome for Testing 真实网络下载与真实官网页面上的扩展加载未验证。
+- V9 只读快照与 FStar 官方 bundle 地址 / 房间信息均为 2026-12-19 时点值；官网与官方接口可能随时更新、限流、加验证码或熔断。
+- 旧 V8 模块在 V9 上未验证；FStar 仅自动入场，不承诺矿机 / 分红 / claim / 推荐等其它功能。
+
+---
+
 # v1.8.6 — 与 fatris.fans 线上合约全面对齐 + 多节点分层真正生效
 
 基于 v1.8.5。这一版把脚本与官网（fatris.fans）前端 bundle 里的合约地址、ABI、市场逻辑逐项核对并修复不一致，同时修复多节点分层池"闸门记账节点 ≠ 实际请求节点"的结构性问题。**没有改动任何抢单/领取/授权/轮询时序与关键数据**（`POLL_INTERVAL_MS` 仍 1500ms、`TRADE_BUY_SCAN_N` 仍 200、`currentRound` 仍实时读链、启动器仍每次重写引擎文件）。

@@ -26,13 +26,18 @@ try {
 const fs = require('fs');
 const path = require('path');
 const { execFile } = require('child_process');
+// v1.9.0: V9/FStar 许可与受管浏览器引擎。构建产物把 src/v9.js 内嵌在同一次注入中并先执行；
+// 源码直接运行时则从同目录 require。缺失时核心仍可做只读体检，但会拒绝真实入场。
+const V9ENGINE = globalThis.__FTSV9 || (() => {
+  try { return require('./v9.js'); } catch (e) { return null; }
+})();
 
 const MODE = process.argv[2] || 'run';
 const DRY_RUN = MODE === 'dry-run';
 const SELFTEST = MODE === 'selftest';
 // v1.7.1: 引擎日志版本与发行包版本统一，不再出现两套互不相同的版本号。
-// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.8.6。
-const APP_VERSION = process.env.FTS_APP_VERSION || '1.8.6';
+// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.9.0。
+const APP_VERSION = process.env.FTS_APP_VERSION || '1.9.0';
 const VERSION = APP_VERSION;
 // 提示文案里的启动命令: Windows 上应显示 .ps1 的写法
 const LAUNCH = process.env.FTS_LAUNCHER === 'ps1'
@@ -86,12 +91,28 @@ function cfgStr(v, dflt, name) {
   cfgProblems.push(`config.json 的 ${name} 应该是字符串，当前是 ${typeof v}，已用默认值`);
   return dflt;
 }
+function cfgBool(v, dflt, name) {
+  if (v === undefined || v === null || v === '') return dflt;
+  if (typeof v === 'boolean') return v;
+  if (typeof v === 'number') return v !== 0;
+  if (typeof v === 'string') {
+    const s = v.trim().toLowerCase();
+    if (['1', 'true', 'yes', 'y', 'on'].includes(s)) return true;
+    if (['0', 'false', 'no', 'n', 'off'].includes(s)) return false;
+  }
+  cfgProblems.push(`config.json 的 ${name} 应为布尔(true/false)，当前值无法识别，已用默认值 ${dflt}`);
+  return dflt;
+}
 
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 
 const CFG = {
-  // v8 队列(2026-11 网站改版后的正式队列)。旧地址 0x88E6... 已降级为 legacyQueueV7，房间全部停用。
-  QUEUE_ADDR: process.env.FTS_QUEUE_ADDR || cfgStr(userCfg.QUEUE_ADDR, '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF', 'QUEUE_ADDR'),
+  // v1.9.0: 官网主队列已切到 V9；旧 V8 地址 0xe2E7... 仍可只读，但不再是入场默认。
+  // 如果旧 config.json 显式存了旧 QUEUE_ADDR，不会自动覆盖（迁移时请删除该字段或改成 V9 地址）。
+  QUEUE_ADDR: process.env.FTS_QUEUE_ADDR || cfgStr(userCfg.QUEUE_ADDR, '0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E', 'QUEUE_ADDR'),
+  RISK_CONTROL_ADDR: process.env.FTS_RISK_CONTROL_ADDR || cfgStr(userCfg.RISK_CONTROL_ADDR, '0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb', 'RISK_CONTROL_ADDR'),
+  ENTRY_VERIFIER_ADDR: process.env.FTS_ENTRY_VERIFIER_ADDR || cfgStr(userCfg.ENTRY_VERIFIER_ADDR, '0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942', 'ENTRY_VERIFIER_ADDR'),
+  PERMIT_API_BASE: (process.env.FTS_PERMIT_API_BASE || cfgStr(userCfg.PERMIT_API_BASE, 'https://fatris.fans/api/entry-permit', 'PERMIT_API_BASE')).replace(/\/+$/, ''),
   USDT_ADDR: process.env.FTS_USDT_ADDR || cfgStr(userCfg.USDT_ADDR, '0x55d398326f99059fF775485246999027B3197955', 'USDT_ADDR'),
   // 老系统队列: 老额度 >= 阈值后在这里 formLP 组矿机，固定 100U(与额度多少无关)
   MINER_QUEUE_ADDR: process.env.FTS_MINER_QUEUE || cfgStr(userCfg.MINER_QUEUE_ADDR, '0x94DbcCFC460FA428755F0392ff282B83696B277d', 'MINER_QUEUE_ADDR'),
@@ -339,7 +360,43 @@ const CFG = {
   })(),
   // donor 账号转入后自身至少保留的 USDT / BNB，避免把富余账号抽干
   FLEX_DONOR_KEEP_USDT: cfgNum(process.env.FTS_FLEX_KEEP_USDT ?? userCfg.FLEX_DONOR_KEEP_USDT, 20, 'FLEX_DONOR_KEEP_USDT'),
-  FLEX_DONOR_KEEP_BNB: cfgNum(process.env.FTS_FLEX_KEEP_BNB ?? userCfg.FLEX_DONOR_KEEP_BNB, 0.01, 'FLEX_DONOR_KEEP_BNB')
+  FLEX_DONOR_KEEP_BNB: cfgNum(process.env.FTS_FLEX_KEEP_BNB ?? userCfg.FLEX_DONOR_KEEP_BNB, 0.01, 'FLEX_DONOR_KEEP_BNB'),
+
+  // ---- v1.9.0: 受管浏览器自动化（全部由同一份系统脚本管理，不再需要另装 Playwright/CLI） ----
+  BROWSER_AUTO: cfgBool(process.env.FTS_BROWSER_AUTO ?? userCfg.BROWSER_AUTO, true, 'BROWSER_AUTO'),
+  BROWSER_AUTO_INSTALL: cfgBool(process.env.FTS_BROWSER_AUTO_INSTALL ?? userCfg.BROWSER_AUTO_INSTALL, true, 'BROWSER_AUTO_INSTALL'),
+  BROWSER_HEADLESS: cfgBool(process.env.FTS_BROWSER_HEADLESS ?? userCfg.BROWSER_HEADLESS, true, 'BROWSER_HEADLESS'),
+  BROWSER_PATH: cfgStr(process.env.FTS_BROWSER_PATH ?? userCfg.BROWSER_PATH, '', 'BROWSER_PATH'),
+  BROWSER_PROXY: cfgStr(process.env.FTS_BROWSER_PROXY ?? userCfg.BROWSER_PROXY, '', 'BROWSER_PROXY'),
+  BROWSER_ENV_VARY: cfgBool(process.env.FTS_BROWSER_ENV_VARY ?? userCfg.BROWSER_ENV_VARY, true, 'BROWSER_ENV_VARY'),
+  BROWSER_STAGGER_MS: cfgNum(process.env.FTS_BROWSER_STAGGER_MS ?? userCfg.BROWSER_STAGGER_MS, 1200, 'BROWSER_STAGGER_MS'),
+  BROWSER_PAGE_TIMEOUT_MS: cfgNum(process.env.FTS_BROWSER_PAGE_TIMEOUT_MS ?? userCfg.BROWSER_PAGE_TIMEOUT_MS, 20000, 'BROWSER_PAGE_TIMEOUT_MS'),
+  BROWSER_LAUNCH_TIMEOUT_MS: cfgNum(process.env.FTS_BROWSER_LAUNCH_TIMEOUT_MS ?? userCfg.BROWSER_LAUNCH_TIMEOUT_MS, 45000, 'BROWSER_LAUNCH_TIMEOUT_MS'),
+  EXTENSION_MODE: String(process.env.FTS_EXTENSION_MODE ?? userCfg.EXTENSION_MODE ?? 'auto').toLowerCase(),
+  EXTENSION_DIR: cfgStr(process.env.FTS_EXTENSION_DIR ?? userCfg.EXTENSION_DIR, '', 'EXTENSION_DIR'),
+  // ---- 验证码有界兜底（默认人工；答案只在内存/临时文件中，不写日志） ----
+  CAPTCHA_MODE: String(process.env.FTS_CAPTCHA_MODE ?? userCfg.CAPTCHA_MODE ?? 'manual').toLowerCase(),
+  CAPTCHA_MAX_ATTEMPTS: cfgNum(process.env.FTS_CAPTCHA_MAX_ATTEMPTS ?? userCfg.CAPTCHA_MAX_ATTEMPTS, 3, 'CAPTCHA_MAX_ATTEMPTS'),
+  CAPTCHA_PAUSE_MS: cfgNum(process.env.FTS_CAPTCHA_PAUSE_MS ?? userCfg.CAPTCHA_PAUSE_MS, 300000, 'CAPTCHA_PAUSE_MS'),
+  CAPTCHA_BACKOFF_MS: cfgNum(process.env.FTS_CAPTCHA_BACKOFF_MS ?? userCfg.CAPTCHA_BACKOFF_MS, 1500, 'CAPTCHA_BACKOFF_MS'),
+  CAPTCHA_COMMAND: cfgStr(process.env.FTS_CAPTCHA_COMMAND ?? userCfg.CAPTCHA_COMMAND, '', 'CAPTCHA_COMMAND'),
+  CAPTCHA_EXTERNAL_URL: cfgStr(process.env.FTS_CAPTCHA_EXTERNAL_URL ?? userCfg.CAPTCHA_EXTERNAL_URL, '', 'CAPTCHA_EXTERNAL_URL'),
+  CAPTCHA_EXTERNAL_KEY_ENV: cfgStr(process.env.FTS_CAPTCHA_EXTERNAL_KEY_ENV ?? userCfg.CAPTCHA_EXTERNAL_KEY_ENV, 'FTS_CAPTCHA_API_KEY', 'CAPTCHA_EXTERNAL_KEY_ENV'),
+  CAPTCHA_MANUAL_TIMEOUT_MS: cfgNum(process.env.FTS_CAPTCHA_MANUAL_TIMEOUT_MS ?? userCfg.CAPTCHA_MANUAL_TIMEOUT_MS, 180000, 'CAPTCHA_MANUAL_TIMEOUT_MS'),
+
+  // ---- v1.9.0: 子币 FStar（FTS STAR 星辰计划，2026-12-16 已上线） ----
+  // 与 V9 共用浏览器/环境/错峰/验证码/抢位区间和延迟；房间、许可 API 与队列地址独立。
+  FSTAR_ENABLED: cfgBool(process.env.FTS_FSTAR_ENABLED ?? userCfg.FSTAR_ENABLED, true, 'FSTAR_ENABLED'),
+  FSTAR_ROOMS: (process.env.FTS_FSTAR_ROOMS
+    ? process.env.FTS_FSTAR_ROOMS.split(',').map(s => Number(s.trim()))
+    : cfgArr(userCfg.FSTAR_ROOMS, [0, 1, 2], 'FSTAR_ROOMS').map(Number)).filter((n, i, a) => Number.isInteger(n) && n >= 0 && n <= 5 && a.indexOf(n) === i),
+  FSTAR_QUEUE_ADDR: process.env.FTS_FSTAR_QUEUE_ADDR || cfgStr(userCfg.FSTAR_QUEUE_ADDR, '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1', 'FSTAR_QUEUE_ADDR'),
+  FSTAR_FTS_ADDR: process.env.FTS_FSTAR_FTS_ADDR || cfgStr(userCfg.FSTAR_FTS_ADDR, '0xe27023ef180541ce8dce4f507c7914b1f59fd96c', 'FSTAR_FTS_ADDR'),
+  FSTAR_RISK_CONTROL_ADDR: process.env.FTS_FSTAR_RISK_CONTROL_ADDR || cfgStr(userCfg.FSTAR_RISK_CONTROL_ADDR, '0x464Fd584B5adfCf8D6B65bAA23A4e54DFd98c090', 'FSTAR_RISK_CONTROL_ADDR'),
+  FSTAR_ENTRY_VERIFIER_ADDR: process.env.FTS_FSTAR_ENTRY_VERIFIER_ADDR || cfgStr(userCfg.FSTAR_ENTRY_VERIFIER_ADDR, '0x3a73A2e9c9aBa9579F49e3B1D600Ed4a2bffbE40', 'FSTAR_ENTRY_VERIFIER_ADDR'),
+  FSTAR_API_BASE: (process.env.FTS_FSTAR_API_BASE || cfgStr(userCfg.FSTAR_API_BASE, 'https://fatris.fans/api/fstar-permit', 'FSTAR_API_BASE')).replace(/\/+$/, ''),
+  FSTAR_GAME_URL: process.env.FTS_FSTAR_GAME_URL || cfgStr(userCfg.FSTAR_GAME_URL, 'https://fatris.fans/fstar/', 'FSTAR_GAME_URL'),
+  FSTAR_DAILY_ENTRY_LIMIT: cfgNum(process.env.FTS_FSTAR_DAILY_ENTRY_LIMIT ?? userCfg.FSTAR_DAILY_ENTRY_LIMIT, 0, 'FSTAR_DAILY_ENTRY_LIMIT')
 };
 
 // ---------------- 配置自检 ----------------
@@ -454,6 +511,48 @@ function validateCfg() {
     const fixed = Number.isFinite(CFG.ACCOUNT_STAGGER_MS) ? 50 : 120;
     p.push(`ACCOUNT_STAGGER_MS(${CFG.ACCOUNT_STAGGER_MS}) 过小(<50ms 账号会同时打节点)，已改为 ${fixed}`);
     CFG.ACCOUNT_STAGGER_MS = fixed;
+  }
+  // ---- v1.9.0 浏览器 / 验证码 / FStar 设置边界 ----
+  if (CFG.EXTENSION_MODE === undefined) CFG.EXTENSION_MODE = 'auto';
+  else if (!['auto', 'on', 'off'].includes(CFG.EXTENSION_MODE)) {
+    p.push(`EXTENSION_MODE 只能是 auto/on/off，当前 "${CFG.EXTENSION_MODE}"，已改为 auto`);
+    CFG.EXTENSION_MODE = 'auto';
+  }
+  if (CFG.CAPTCHA_MODE === undefined) CFG.CAPTCHA_MODE = 'manual';
+  else if (!['manual', 'local-command', 'external', 'disabled'].includes(CFG.CAPTCHA_MODE)) {
+    p.push(`CAPTCHA_MODE 只能是 manual/local-command/external/disabled，当前 "${CFG.CAPTCHA_MODE}"，已改为 manual`);
+    CFG.CAPTCHA_MODE = 'manual';
+  }
+  if (CFG.CAPTCHA_MAX_ATTEMPTS === undefined) CFG.CAPTCHA_MAX_ATTEMPTS = 3;
+  else if (!Number.isInteger(CFG.CAPTCHA_MAX_ATTEMPTS) || CFG.CAPTCHA_MAX_ATTEMPTS < 1 || CFG.CAPTCHA_MAX_ATTEMPTS > 10) {
+    const fixed = Number.isFinite(CFG.CAPTCHA_MAX_ATTEMPTS) ? Math.min(10, Math.max(1, Math.floor(CFG.CAPTCHA_MAX_ATTEMPTS))) : 3;
+    p.push(`CAPTCHA_MAX_ATTEMPTS(${CFG.CAPTCHA_MAX_ATTEMPTS}) 应为 1~10 的整数，已改为 ${fixed}`);
+    CFG.CAPTCHA_MAX_ATTEMPTS = fixed;
+  }
+  if (CFG.CAPTCHA_PAUSE_MS === undefined) CFG.CAPTCHA_PAUSE_MS = 300000;
+  else if (!Number.isFinite(CFG.CAPTCHA_PAUSE_MS) || CFG.CAPTCHA_PAUSE_MS < 1000) {
+    p.push(`CAPTCHA_PAUSE_MS(${CFG.CAPTCHA_PAUSE_MS}) 过小，已改为 300000`);
+    CFG.CAPTCHA_PAUSE_MS = 300000;
+  }
+  if (CFG.BROWSER_STAGGER_MS === undefined) CFG.BROWSER_STAGGER_MS = 1200;
+  else if (!Number.isFinite(CFG.BROWSER_STAGGER_MS) || CFG.BROWSER_STAGGER_MS < 0) {
+    p.push(`BROWSER_STAGGER_MS(${CFG.BROWSER_STAGGER_MS}) 无效，已改为 1200`);
+    CFG.BROWSER_STAGGER_MS = 1200;
+  } else if (CFG.BROWSER_STAGGER_MS > 30000) {
+    p.push('BROWSER_STAGGER_MS 超过 30000，已截到 30000');
+    CFG.BROWSER_STAGGER_MS = 30000;
+  }
+  if (CFG.FSTAR_ENABLED === undefined) CFG.FSTAR_ENABLED = false;
+  if (!Array.isArray(CFG.FSTAR_ROOMS)) CFG.FSTAR_ROOMS = [];
+  if (CFG.FSTAR_ENABLED && !CFG.FSTAR_ROOMS.length) {
+    p.push('FSTAR_ROOMS 为空，已恢复为 [0,1,2]');
+    CFG.FSTAR_ROOMS = [0, 1, 2];
+  }
+  if (CFG.FSTAR_DAILY_ENTRY_LIMIT === undefined) CFG.FSTAR_DAILY_ENTRY_LIMIT = 0;
+  else if (!Number.isInteger(CFG.FSTAR_DAILY_ENTRY_LIMIT) || CFG.FSTAR_DAILY_ENTRY_LIMIT < 0) {
+    const fixed = Number.isFinite(CFG.FSTAR_DAILY_ENTRY_LIMIT) ? Math.max(0, Math.floor(CFG.FSTAR_DAILY_ENTRY_LIMIT)) : 0;
+    p.push(`FSTAR_DAILY_ENTRY_LIMIT(${CFG.FSTAR_DAILY_ENTRY_LIMIT}) 应为非负整数，已改为 ${fixed}`);
+    CFG.FSTAR_DAILY_ENTRY_LIMIT = fixed;
   }
   return p.concat(cfgProblems);
 }
@@ -630,6 +729,9 @@ const QUEUE_ABI = [
   'function roundInfo(uint8 room, uint256 roundIndex) view returns (uint256 count, uint256 startTime, uint8 state, uint256 deadline, address[] winners)',
   'function roomConfigs(uint8 room) view returns (uint256 ticketPrice, uint256 maxCapacity, uint256 winnerCount, uint256 loserAirdropUsd, uint256 quotaThreshold, bool enabled, uint16 dailyRoundLimit, uint16 todayRounds, uint32 todayRoundsDay)',
   'function enterQueue(uint8 room, address referrer)',
+  // v1.9.0: V9 入场必须使用官方许可；round 绑定当前链上 expectedRound(room)。
+  'function expectedRound(uint8 room) view returns (uint256)',
+  'function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
   'function claimRefundAndAirdrop(uint8 room, uint256 roundIndex)',
   'function claimRefundOnly(uint8 room, uint256 roundIndex)',
   'function claimWin(uint8 room, uint256 roundId, uint256 minFtsOut)',
@@ -642,6 +744,32 @@ const QUEUE_ABI = [
   // 已对照官网 bundle ABI 与链上 eth_call 双重核验(随机地址返回零地址，不 revert)。
   'function referrerOfV2(address) view returns (address)',
   'function allowance(address owner, address spender) view returns (uint256)' // 仅用于兼容性探测
+];
+// V9 全局风控熔断：true 时不得发起新的入场（官方允许领取/退款，脚本仍按官方规则处理）。
+const V9_RISK_ABI = [
+  'function circuitTripped() view returns (bool)'
+];
+// v1.9.0: 子币 FStar（FTS STAR 星辰计划，官方门户 /fstar/）独立队列 ABI。
+// 取自 2026-12-19 官方 bundle index-B80kZMwM.js 的 ABI 声明（只列入场/只读所需）。
+const FSTAR_QUEUE_ABI = [
+  'function expectedRound(uint8 room) view returns (uint256)',
+  'function roomConfigs(uint8 room) view returns (uint256 ticketFts, uint256 maxCapacity, uint8 winnerCount, uint256 loserAirdropUsd, uint256 winQuotaFts, uint256 activateQuotaFts, bool enabled, uint16 dailyRoundLimit, uint16 todayRounds, uint32 todayRoundsDay)',
+  'function getRoundInfo(uint8 room, uint256 roundId) view returns (uint8 state, uint256 entryCount, uint256 startTime, uint256 vrfRequestId, uint256 winnerClaimDeadline, address[] winners)',
+  'function roundsRemainingToday(uint8 room) view returns (uint16)',
+  'function effectiveDailyRoundLimit(uint8 room) view returns (uint16)',
+  'function getUserRoundStatus(uint8 room, uint256 roundId, address user) view returns (bool joined, bool isWinner, bool refundClaimed, bool winClaimed)',
+  'function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
+  'function claimRefundOnly(uint8 room, uint256 roundId)',
+  'function claimRefundAndAirdrop(uint8 room, uint256 roundId)',
+  'function claimWin(uint8 room, uint256 roundId, uint256 minFstarBought)',
+  'function roundCount(uint8 room) view returns (uint256)'
+];
+const FSTAR_RISK_ABI = ['function circuitTripped() view returns (bool)'];
+const FSTAR_ERC20_ABI = [
+  'function balanceOf(address) view returns (uint256)',
+  'function allowance(address owner, address spender) view returns (uint256)',
+  'function approve(address spender, uint256 amount) returns (bool)',
+  'function decimals() view returns (uint8)'
 ];
 // 矿机金库: 新版(v8)按档位释放，pendingOf 为当前可领总额
 const MINING_V8_ABI = [
@@ -1031,6 +1159,8 @@ function bind(inst, provider, node) {
   inst.wallet = new ethers.Wallet(inst.pk, provider);
   inst.queue = new ethers.Contract(CFG.QUEUE_ADDR, QUEUE_ABI, inst.wallet);
   inst.usdt = new ethers.Contract(CFG.USDT_ADDR, USDT_ABI, inst.wallet);
+  inst.fstarQueue = new ethers.Contract(CFG.FSTAR_QUEUE_ADDR, FSTAR_QUEUE_ABI, inst.wallet);
+  inst.ftsToken = new ethers.Contract(CFG.FSTAR_FTS_ADDR, FSTAR_ERC20_ABI, inst.wallet);
   inst.miner = new ethers.Contract(CFG.MINER_QUEUE_ADDR, QUEUE_ABI, inst.wallet);
   inst.mining = new ethers.Contract(CFG.MINING_VAULT_ADDR, MINING_V8_ABI, inst.wallet);
   inst.legacyMining = new ethers.Contract(CFG.LEGACY_MINING_ADDR, MINING_LEGACY_ABI, inst.wallet);
@@ -1259,8 +1389,14 @@ class BlockStream {
         this.pendingBlocks.length = 0;
         this.tickCount++;
         let rooms;
+        let fstarRooms = null;
         try {
-          rooms = await getSharedState(h);
+          [rooms, fstarRooms] = await Promise.all([
+            getSharedState(h),
+            CFG.FSTAR_ENABLED
+              ? getFStarSharedState(h).catch(e => { warnOnce('SYS', '读取 FStar 状态失败(不影响 V9): ' + formatError(e).slice(0, 120), 30000); return null; })
+              : Promise.resolve(null)
+          ]);
         } catch (e) {
           // 关键: 不能把失败当成"这个块处理过了"。tick 里已经 seenBlocks.add(h)，
           // 如果这里直接 continue，WS 和轮询再送同一个块号都会被去重掉，
@@ -1289,7 +1425,7 @@ class BlockStream {
           if (!inst || inst.busy) continue;
           const delay = Math.min(idx * CFG.ACCOUNT_STAGGER_MS, 300);
           idx++;
-          const fire = () => snipeWithState(inst, rooms).catch(e => err(inst.address, '抢单异常: ' + formatError(e)));
+          const fire = () => snipeWithState(inst, rooms, fstarRooms).catch(e => err(inst.address, '抢单异常: ' + formatError(e)));
           if (delay > 0) setTimeout(fire, delay); else fire();
         }
       }
@@ -1917,6 +2053,10 @@ function contractFor(p, addr, abi) {
 }
 const queueOf = p => contractFor(p, CFG.QUEUE_ADDR, QUEUE_ABI);
 const usdtOf = p => contractFor(p, CFG.USDT_ADDR, USDT_ABI);
+const riskOf = p => contractFor(p, CFG.RISK_CONTROL_ADDR, V9_RISK_ABI);
+const fstarQueueOf = p => contractFor(p, CFG.FSTAR_QUEUE_ADDR, FSTAR_QUEUE_ABI);
+const fstarFtsOf = p => contractFor(p, CFG.FSTAR_FTS_ADDR, FSTAR_ERC20_ABI);
+const fstarRiskOf = p => contractFor(p, CFG.FSTAR_RISK_CONTROL_ADDR, FSTAR_RISK_ABI);
 // selftest 的合约对象也必须跟随主节点轮换重建，否则会一直打已失效的旧节点(实测超时主因)。
 let selftestQueue = null, selftestUsdt = null;
 function bindSelftest(p) {
@@ -1944,16 +2084,16 @@ async function getSharedState(height) {
   // 房间之间并行查(串行 3 房间 = 6 个 RTT，BSC 0.75s 出块根本来不及)
   const pairs = await Promise.all(CFG.ROOMS.map(async room => {
     try {
-      const rId = Number(await mgr.rpc(p => queueOf(p).currentRound(room)));
-      // currentRound=0 说明该房间还没开过任何一轮，查 roundInfo(room,0) 必然 revert，
-      // 这是正常状态，不要当成错误刷告警
+      // v1.9.0: V9 入场许可绑定 expectedRound(room)，不再是 currentRound。
+      // roundInfo(expectedRound) 才是本轮入场人数/状态/开始时间；expected=0 说明尚无开放轮次。
+      const rId = Number(await mgr.rpc(p => queueOf(p).expectedRound(room)));
       if (rId === 0) return null;
       const [info2, cfg] = await Promise.all([
         mgr.rpc(p => queueOf(p).roundInfo(room, rId)).catch(() => null),
         getRoomCfg(room)
       ]);
       if (!info2) {
-        warnOnce('SYS', `房间${room} roundInfo 返回空，本轮跳过该房间`, 30000);
+        warnOnce('SYS', `房间${room} expectedRound=${rId} 的 roundInfo 返回空，本轮跳过该房间`, 30000);
         return null;
       }
       return [room, {
@@ -1974,6 +2114,92 @@ async function getSharedState(height) {
   // 一个房间都没读出来就别写缓存，否则接下来 3 秒会一直返回"空状态"
   if (Object.keys(rooms).length) {
     sharedCache.height = height; sharedCache.at = Date.now(); sharedCache.rooms = rooms;
+  }
+  return rooms;
+}
+
+// ---------------- v1.9.0: V9/FStar 风控熔断 ----------------
+// 官方风控的 circuitTripped()=true 时禁止新入场。读取失败时按“已熔断”处理(fail-closed)，
+// 宁可错过一轮也不绕过官方风控。缓存 4 秒，避免每个账号每个房间重复读。
+const __riskCache = {
+  v9: { at: 0, tripped: null },
+  fstar: { at: 0, tripped: null }
+};
+async function isCircuitTripped(star = 'v9') {
+  const key = star === 'fstar' ? 'fstar' : 'v9';
+  const c = __riskCache[key];
+  if (c.at && Date.now() - c.at < 4000) return c.tripped;
+  try {
+    const tripped = Boolean(await mgr.rpc(p => (key === 'fstar' ? fstarRiskOf(p) : riskOf(p)).circuitTripped()));
+    c.at = Date.now(); c.tripped = tripped;
+    if (tripped) warnOnce('SYS', `${key === 'fstar' ? 'FStar' : 'V9'} 风控熔断(circuitTripped=true)，暂停新入场并等待官方恢复`, 60000);
+    return tripped;
+  } catch (e) {
+    c.at = Date.now(); c.tripped = true;
+    warnOnce('SYS', `${key === 'fstar' ? 'FStar' : 'V9'} 风控状态读取失败，按熔断处理(不入场): ${formatError(e).slice(0, 140)}`, 60000);
+    return true;
+  }
+}
+
+// ---------------- v1.9.0: FStar（FTS STAR 星辰计划）入场状态 ----------------
+// 与 V9 的 getSharedState 分开缓存：FStar 有自己的 expectedRound/getRoundInfo/roomConfigs。
+const FSTAR_ROOM_NAMES = { 0: '微光启星厅', 1: '星辉初耀厅', 2: '流星聚能厅', 3: '炽星熔炉厅', 4: '曜金恒星厅', 5: '永恒天星殿' };
+const fstarSharedCache = { height: -1, at: 0, rooms: null };
+const fstarRoomCfgCache = new Map();
+function fstarRoomLabel(room, ticketFts) {
+  const nm = FSTAR_ROOM_NAMES[room] ? `${FSTAR_ROOM_NAMES[room]}` : `房间${room}`;
+  if (ticketFts === null || ticketFts === undefined) return `FStar·${nm}`;
+  const fts = Number(ethers.formatUnits(ticketFts, 18));
+  return `FStar·${nm}(${Number.isFinite(fts) ? fts : '?'} FTS)`;
+}
+async function getFStarRoomCfg(room) {
+  const c = fstarRoomCfgCache.get(room);
+  if (c && Date.now() - c.at < 60000) return c.cfg;
+  try {
+    const cfg = await mgr.rpc(p => fstarQueueOf(p).roomConfigs(room));
+    if (cfg) { fstarRoomCfgCache.set(room, { at: Date.now(), cfg }); return cfg; }
+  } catch (e) { /* room not configured / RPC jitter: 下面按不可用跳过 */ }
+  return null;
+}
+async function getFStarSharedState(height) {
+  if (fstarSharedCache.rooms && fstarSharedCache.height === height && Date.now() - fstarSharedCache.at < 3000) return fstarSharedCache.rooms;
+  const pairs = await Promise.all(CFG.FSTAR_ROOMS.map(async room => {
+    try {
+      const [expectedRaw, remainingRaw] = await Promise.all([
+        mgr.rpc(p => fstarQueueOf(p).expectedRound(room)),
+        mgr.rpc(p => fstarQueueOf(p).roundsRemainingToday(room)).catch(() => null)
+      ]);
+      const expected = Number(expectedRaw);
+      if (!(expected > 0)) return null;
+      // 官方每日 3 个波次；今日额度用完时直接跳过，避免每块重复读必然 revert 的 getRoundInfo。
+      if (remainingRaw !== null && Number(remainingRaw) <= 0) return null;
+      const [info, cfg, remaining2] = await Promise.all([
+        mgr.rpc(p => fstarQueueOf(p).getRoundInfo(room, expected)).catch(() => null),
+        getFStarRoomCfg(room),
+        Promise.resolve(remainingRaw)
+      ]);
+      if (!info || !cfg) return null;
+      if (cfg.enabled === false) return null;
+      return [room, {
+        rId: expected,
+        count: Number(info.entryCount),
+        state: Number(info.state),
+        startTime: Number(info.startTime),
+        enabled: true,
+        ticketFts: cfg.ticketFts,
+        maxCapacity: Number(cfg.maxCapacity),
+        remaining: remaining2 === null ? null : Number(remaining2),
+        cfg
+      }];
+    } catch (e) {
+      warnOnce('SYS', `读取 FStar 房间${room} 状态失败: ${formatError(e).slice(0, 140)}`, 30000);
+      return null;
+    }
+  }));
+  const rooms = {};
+  for (const pair of pairs) if (pair) rooms[pair[0]] = pair[1];
+  if (Object.keys(rooms).length) {
+    fstarSharedCache.height = height; fstarSharedCache.at = Date.now(); fstarSharedCache.rooms = rooms;
   }
   return rooms;
 }
@@ -2060,8 +2286,58 @@ function recordEntry(inst) {
   return c;
 }
 
+// v1.9.0: FStar 每日场次是独立计数（不占母币 V9 的 DAILY_ENTRY_LIMIT，也不受其限制）。
+// 0 = 不额外限制（FStar 链上每日放场额度、每地址每轮 1 席、官方熔断始终有效）。
+const FSTAR_COUNTER_FILE = path.join(ROOT, 'fstar-entry-counter.json');
+function readFStarEntryCounter() {
+  const today = todayKey();
+  try {
+    const o = JSON.parse(fs.readFileSync(FSTAR_COUNTER_FILE, 'utf8'));
+    if (o && o.date === today && typeof o.total === 'number' && o.accounts && typeof o.accounts === 'object') return o;
+  } catch (e) { /* 不存在/损坏 -> 从零开始 */ }
+  return { date: today, total: 0, accounts: {} };
+}
+function writeFStarEntryCounter(c) {
+  const tmp = FSTAR_COUNTER_FILE + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(c));
+    fs.renameSync(tmp, FSTAR_COUNTER_FILE);
+  } catch (e) {
+    warnOnce('SYS', 'FStar 每日场次计数写入失败: ' + formatError(e).slice(0, 100), 60000);
+    try { fs.unlinkSync(tmp); } catch (e2) { }
+  }
+}
+function checkFStarEntryLimit(inst) {
+  const limit = Math.max(0, Math.floor(Number(CFG.FSTAR_DAILY_ENTRY_LIMIT) || 0));
+  if (limit <= 0) return { allowed: true, limit: 0 };
+  const c = readFStarEntryCounter();
+  if (c.total >= limit) return { allowed: false, reason: `FStar 每日 ${limit} 场已用完(今日 ${c.total})`, used: c.total, limit };
+  return { allowed: true, used: c.total, limit };
+}
+function recordFStarEntry(inst) {
+  if (DRY_RUN) return null;
+  const c = readFStarEntryCounter();
+  c.total = (c.total || 0) + 1;
+  if (inst && inst.address) c.accounts[inst.address] = (c.accounts[inst.address] || 0) + 1;
+  writeFStarEntryCounter(c);
+  return c;
+}
+
 // ---------------- 抢单 ----------------
-async function snipeWithState(inst, rooms) {
+async function getExpectedRound(inst, room) {
+  try {
+    const r = BigInt(await mgr.rpc(p => queueOf(p).expectedRound(room), null, inst.node));
+    if (r <= 0n) {
+      warnOnce(inst.address, `[房间${room}] expectedRound=0（本轮尚未开放），跳过`, 60000);
+      return null;
+    }
+    return r;
+  } catch (e) {
+    warnOnce(inst.address, `[房间${room}] 读取 V9 expectedRound 失败，跳过: ${formatError(e).slice(0, 140)}`, 30000);
+    return null;
+  }
+}
+async function snipeWithState(inst, rooms, fstarRooms = null) {
   if (!inst || inst.busy) return;
   inst.busy = true;
   try {
@@ -2085,6 +2361,9 @@ async function snipeWithState(inst, rooms) {
       }
       const tag = roomLabel(room, st.ticketPrice);
 
+      // v1.9.0: 官方 V9 风控熔断期间不发起新入场（读取失败按熔断处理）。
+      if (await isCircuitTripped('v9')) continue;
+
       if (!(await ensureFunds(inst, st.ticketPrice, room))) { continue; }
 
       // 每日场次限制: 在发交易前拦截，避免超限后还白烧 gas
@@ -2094,15 +2373,48 @@ async function snipeWithState(inst, rooms) {
         continue;
       }
 
+      // v1.9.0: V9 入场必须先取得官方一次性许可。许可绑定 expectedRound(room)；
+      // 任何失败都只跳过本轮，不提交不带许可的旧 enterQueue 交易。
+      const expRound = await getExpectedRound(inst, room);
+      if (expRound === null) continue;
+      let v9permit = null;
+      try {
+        if (!initV9Engine()) throw new Error('V9 许可引擎未加载');
+        v9permit = await V9ENGINE.acquirePermit({
+          profile: 'v9',
+          address: inst.address,
+          privateKey: inst.pk,
+          room,
+          expectedRound: expRound.toString()
+        });
+      } catch (e) {
+        warnOnce(inst.address, `[${tag}] V9 许可申请失败，本轮跳过(未发交易): ${formatError(e).slice(0, 200)}`, 30000);
+        continue;
+      }
+      if (!v9permit || !v9permit.permit || !v9permit.signature) {
+        warnOnce(inst.address, `[${tag}] V9 许可响应不完整，本轮跳过`, 30000);
+        continue;
+      }
       inst.acted.add(key);
       const okTx = await sendTx(inst, {
-        label: `[${tag}] 入场(当前 ${count} 人, 轮次 ${st.rId})`,
+        label: `[${tag}] V9 许可入场(当前 ${count} 人, 轮次 ${expRound})`,
         contract: inst.queue,
-        method: 'enterQueue',
-        args: [room, inst.referrer]
+        method: 'enterQueueWithPermit',
+        args: [
+          room,
+          inst.referrer,
+          [v9permit.permit.player, v9permit.permit.room, BigInt(v9permit.permit.round), BigInt(v9permit.permit.expiry), BigInt(v9permit.permit.nonce)],
+          v9permit.signature
+        ]
       });
       if (okTx) recordEntry(inst);       // 确认上链成功才计场次
       else inst.acted.delete(key);       // 失败允许重试
+    }
+    // v1.9.0: 子币 FStar（星辰计划）在同一账号/同一脚本/同一受管浏览器中联动入场。
+    // 它使用自己的房间、FTS 门票、FStar 许可 API 与 FStar 风控；失败不阻塞母币 V9。
+    if (CFG.FSTAR_ENABLED && fstarRooms) {
+      try { await snipeFStarWithState(inst, fstarRooms); }
+      catch (e) { err(inst.address, 'FStar 抢场异常(不影响 V9): ' + formatError(e)); }
     }
   } catch (e) {
     err(inst.address, '抢单流程异常: ' + formatError(e));
@@ -2110,6 +2422,126 @@ async function snipeWithState(inst, rooms) {
   } finally {
     inst.busy = false;
     if (inst.acted.size > 300) inst.acted = new Set([...inst.acted].slice(-100));
+    if (inst.fstarActed && inst.fstarActed.size > 300) inst.fstarActed = new Set([...inst.fstarActed].slice(-100));
+  }
+}
+
+// ---------------- v1.9.0: FStar（FTS STAR 星辰计划）入场 ----------------
+// 官方流程（2026-12-19 从 /fstar/ bundle 核对）：
+//   /api/fstar-permit challenge → personal_sign → session(24h) → permit(403 CAPTCHA_REQUIRED/FAILED)
+//   → 校验 expectedRound(room) → FStar lotteryQueue.enterQueueWithPermit(room, permitTuple, signature)
+// 门票是用母币 FTS 支付，需先把**恰好本轮票价**的 FTS 授权给 FStar 队列；FStar 无 referrer 参数。
+async function ensureFStarFunds(inst, ticketFts, room) {
+  const tag = fstarRoomLabel(room, ticketFts);
+  let bal = 0n;
+  try {
+    bal = BigInt(await mgr.rpc(p => fstarFtsOf(p).balanceOf(inst.address), null, inst.node));
+  } catch (e) {
+    warnOnce(inst.address, `[${tag}] 读取 FTS(母币门票)余额失败: ${formatError(e).slice(0, 140)}`, 60000);
+    return false;
+  }
+  if (bal < ticketFts) {
+    warnOnce(inst.address, `[${tag}] FTS 余额不足: 本轮需要 ${ethers.formatUnits(ticketFts, 18)} FTS，当前 ${ethers.formatUnits(bal, 18)} -> 跳过 FStar 本轮（不影响 V9 母币）`, 300000);
+    return false;
+  }
+  // BNB gas 只用于发交易；沿用 V9 的 60s 缓存。余额偏低只提醒，不阻断（sendTx 会再判）。
+  try {
+    if (!inst.bnbCache || Date.now() - inst.bnbCache.at > 60000) {
+      inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
+    }
+    const gasNeed = ethers.parseEther(String(CFG.MIN_BNB_GAS));
+    if (inst.bnbCache.v < gasNeed) warnOnce(inst.address, `[${tag}] BNB 余额偏低(gas): ${ethers.formatEther(inst.bnbCache.v)} BNB（建议 > ${CFG.MIN_BNB_GAS}）`, 300000);
+  } catch (e) { /* 非致命 */ }
+  let allowance = 0n;
+  try {
+    allowance = BigInt(await mgr.rpc(p => fstarFtsOf(p).allowance(inst.address, CFG.FSTAR_QUEUE_ADDR), null, inst.node));
+  } catch (e) {
+    warnOnce(inst.address, `[${tag}] 读取 FTS 授权失败: ${formatError(e).slice(0, 140)}`, 60000);
+    return false;
+  }
+  if (allowance >= ticketFts) return true;
+  // 只授权本轮精确票价；FStar 的票以 FTS 计。绝不使用无限授权。
+  info(inst.address, `[${tag}] FTS 授权不足(当前 ${ethers.formatUnits(allowance, 18)} < 本轮 ${ethers.formatUnits(ticketFts, 18)})，授权恰好本轮票价给 FStar 队列`);
+  const okTx = await sendTx(inst, {
+    label: `[${tag}] FTS 授权 ${ethers.formatUnits(ticketFts, 18)}`,
+    contract: inst.ftsToken,
+    method: 'approve',
+    args: [CFG.FSTAR_QUEUE_ADDR, ticketFts]
+  });
+  if (!okTx) {
+    warnOnce(inst.address, `[${tag}] FTS 授权失败，本轮跳过 FStar（不影响 V9）`, 60000);
+    return false;
+  }
+  return true;
+}
+
+async function snipeFStarWithState(inst, rooms) {
+  if (!inst || !CFG.FSTAR_ENABLED || !rooms) return;
+  if (!inst.fstarActed) inst.fstarActed = new Set();
+  for (const room of CFG.FSTAR_ROOMS) {
+    const st = rooms[room];
+    if (!st) continue;
+    if (st.state !== 0) continue;                         // 0=开放入场
+    if (st.maxCapacity && st.count >= st.maxCapacity) continue;
+    if (st.count < inst.min || st.count >= inst.max) continue;   // 与 V9 共用抢位区间
+    const now = Math.floor(Date.now() / 1000);
+    if (now < st.startTime + inst.delayMs / 1000) continue;      // 与 V9 共用延迟设置
+    const key = `${room}:${st.rId}`;
+    if (inst.fstarActed.has(key)) continue;
+    if (st.ticketFts === null || st.ticketFts === undefined) continue;
+    const ticketFts = BigInt(st.ticketFts);
+    if (ticketFts <= 0n) continue;
+    const tag = fstarRoomLabel(room, ticketFts);
+
+    if (await isCircuitTripped('fstar')) continue;
+    const lim = checkFStarEntryLimit(inst);
+    if (!lim.allowed) {
+      warnOnce(inst.address, `[${tag}] 跳过 FStar 入场: ${lim.reason}`, 300000);
+      continue;
+    }
+    // 每轮每地址 1 席：开奖前先链上确认未参加过本轮，避免把普通 revert 当故障刷屏。
+    try {
+      const joined = await mgr.rpc(p => fstarQueueOf(p).getUserRoundStatus(room, st.rId, inst.address), null, inst.node);
+      if (joined && joined.joined) { inst.fstarActed.add(key); continue; }
+    } catch (e) {
+      warnOnce(inst.address, `[${tag}] 读取 FStar 本轮参与状态失败，本轮跳过: ${formatError(e).slice(0, 140)}`, 60000);
+      continue;
+    }
+
+    if (!(await ensureFStarFunds(inst, ticketFts, room))) continue;
+
+    let permit = null;
+    try {
+      if (!initV9Engine()) throw new Error('V9/FStar 许可引擎未加载');
+      permit = await V9ENGINE.acquirePermit({
+        profile: 'fstar',
+        address: inst.address,
+        privateKey: inst.pk,
+        room,
+        expectedRound: String(st.rId)
+      });
+    } catch (e) {
+      warnOnce(inst.address, `[${tag}] FStar 许可申请失败，本轮跳过(未发交易): ${formatError(e).slice(0, 200)}`, 30000);
+      continue;
+    }
+    if (!permit || !permit.permit || !permit.signature) {
+      warnOnce(inst.address, `[${tag}] FStar 许可响应不完整，本轮跳过`, 30000);
+      continue;
+    }
+    inst.fstarActed.add(key);
+    // FStar 的 enterQueueWithPermit 没有 referrer 参数；签名许可绑 player/room/round/expiry/nonce。
+    const okTx = await sendTx(inst, {
+      label: `[${tag}] FStar 许可入场(当前 ${st.count} 人, 轮次 ${st.rId})`,
+      contract: inst.fstarQueue,
+      method: 'enterQueueWithPermit',
+      args: [
+        room,
+        [permit.permit.player, permit.permit.room, BigInt(permit.permit.round), BigInt(permit.permit.expiry), BigInt(permit.permit.nonce)],
+        permit.signature
+      ]
+    });
+    if (okTx) recordFStarEntry(inst);
+    else inst.fstarActed.delete(key);
   }
 }
 
@@ -2733,20 +3165,21 @@ async function selftest() {
         continue;
       }
       const tag = roomLabel(room, cfg.ticketPrice);
+      // v1.9.0: V9 入场必须携带官方一次性许可，selftest 不申请许可、不发交易，因此不再用
+      // 旧的 enterQueue staticCall 做“预演”（在 V9 上它必然以 entry permit required revert，
+      // 会把正常配置误报成阻塞项）。这里只读 expectedRound/风控，把许可留给运行时。
       try {
-        const data = selftestQueue.interface.encodeFunctionData('enterQueue', [room, w.REFERRER]);
-        await mgr.rpc(p => withTimeout(p.call({ to: CFG.QUEUE_ADDR, from: w.ADDRESS, data }), 10000, 'enterQueue.call'));
-        console.log(`  ✅ ${short(w.ADDRESS)} [${tag}] enterQueue 预演通过`);
-      } catch (e) {
-        const txt = String(e.shortMessage || e.reason || e.message || '');
-        // 每日上限 / 房间满员属于"业务状态"，不是配置错误，不该算阻塞项
-        if (/daily round limit|full|capacity/i.test(txt)) {
-          console.log(`  ℹ️ ${short(w.ADDRESS)} [${tag}] enterQueue 预演未通过(业务状态，非配置问题): ${txt.slice(0, 120)}`);
-        } else {
-          console.log(`  ❌ ${short(w.ADDRESS)} [${tag}] enterQueue 预演失败: ${formatError(e)}`);
-          console.log(`     排查: ①该账号是否已绑定推荐人 ②是否已在其他轮次排队 ③房间是否满员/已达每日上限 ④USDT 余额或授权是否不足`);
-          allReady = false;
+        const exp = BigInt(await mgr.rpc(p => queueOf(p).expectedRound(room)));
+        const risk = await isCircuitTripped('v9');
+        if (exp <= 0n) console.log(`  ℹ️ ${short(w.ADDRESS)} [${tag}] V9 尚无开放轮次(expectedRound=0)，运行时自动跳过`);
+        else if (risk) console.log(`  ℹ️ ${short(w.ADDRESS)} [${tag}] V9 正在风控熔断，运行时不会入场(等待官方恢复)`);
+        else {
+          const expInfo = await mgr.rpc(p => queueOf(p).roundInfo(room, exp)).catch(() => null);
+          const stateDesc = expInfo ? `state=${expInfo.state} count=${expInfo.count}` : '本轮暂未开放/今日已满';
+          console.log(`  ℹ️ ${short(w.ADDRESS)} [${tag}] V9 expectedRound=${exp} (${stateDesc})；许可与入场不在此预演，将以运行时官方许可为准`);
         }
+      } catch (e) {
+        console.log(`  ℹ️ ${short(w.ADDRESS)} [${tag}] V9 预演读取 expectedRound/风控失败(不代表许可失败): ${formatError(e).slice(0, 140)}`);
       }
     }
     for (const room of CFG.ROOMS) {
@@ -2764,7 +3197,7 @@ async function selftest() {
   }
 
   console.log('\n========== 自检结论 ==========');
-  console.log(allReady ? C.g + '✅ 具备交易条件，可执行: ' + LAUNCH + ' --run' + C.d : C.y + '⚠️ 存在阻塞项，请根据上方 ❌ 修复后再运行' + C.d);
+  console.log(allReady ? C.g + '✅ 基础只读检查通过，可先执行: ' + LAUNCH + ' --dry-run（V9/FStar 实际入场需运行时申请官方许可、受管浏览器与验证码；--run 会发真实交易）' + C.d : C.y + '⚠️ 存在阻塞项，请根据上方 ❌ 修复后再运行' + C.d);
   exitFlush(allReady ? 0 : 1);
 }
 
@@ -3429,6 +3862,62 @@ async function cmdEncrypt() {
   exitFlush(0);
 }
 
+// ---------------- v1.9.0: V9/FStar 许可引擎配置 ----------------
+let v9Configured = false;
+function v9EngineSettings() {
+  const v9log = {
+    debug: () => {},
+    info: (event, msg) => { info('V9', String(msg)); },
+    warn: (event, msg) => { warn('SYS', `[V9/FStar] ${String(msg)}`); },
+    error: (event, msg) => { err('V9', String(msg)); }
+  };
+  return {
+    root: ROOT,
+    version: VERSION,
+    gameUrl: CFG.GAME_URL,
+    permitApiBase: CFG.PERMIT_API_BASE,
+    fstarGameUrl: CFG.FSTAR_GAME_URL,
+    fstarApiBase: CFG.FSTAR_API_BASE,
+    browserAuto: CFG.BROWSER_AUTO,
+    browserAutoInstall: CFG.BROWSER_AUTO_INSTALL,
+    browserHeadless: CFG.BROWSER_HEADLESS,
+    browserPath: CFG.BROWSER_PATH,
+    browserProxy: CFG.BROWSER_PROXY,
+    browserEnvVary: CFG.BROWSER_ENV_VARY,
+    browserStaggerMs: CFG.BROWSER_STAGGER_MS,
+    browserPageTimeoutMs: CFG.BROWSER_PAGE_TIMEOUT_MS,
+    browserLaunchTimeoutMs: CFG.BROWSER_LAUNCH_TIMEOUT_MS,
+    extensionMode: CFG.EXTENSION_MODE,
+    extensionDir: CFG.EXTENSION_DIR,
+    captchaMode: CFG.CAPTCHA_MODE,
+    captchaMaxAttempts: CFG.CAPTCHA_MAX_ATTEMPTS,
+    captchaPauseMs: CFG.CAPTCHA_PAUSE_MS,
+    captchaBackoffMs: CFG.CAPTCHA_BACKOFF_MS,
+    captchaCommand: CFG.CAPTCHA_COMMAND,
+    captchaExternalUrl: CFG.CAPTCHA_EXTERNAL_URL,
+    captchaExternalKeyEnv: CFG.CAPTCHA_EXTERNAL_KEY_ENV,
+    captchaManualTimeoutMs: CFG.CAPTCHA_MANUAL_TIMEOUT_MS,
+    logger: v9log
+  };
+}
+function initV9Engine() {
+  if (v9Configured) return true;
+  if (!V9ENGINE || typeof V9ENGINE.configure !== 'function' || typeof V9ENGINE.acquirePermit !== 'function') {
+    warn('SYS', 'V9/FStar 许可引擎未加载（src/v9.js 缺失或未内嵌）；仍可 --selftest，但入场会被跳过。');
+    return false;
+  }
+  V9ENGINE.configure(v9EngineSettings());
+  v9Configured = true;
+  return true;
+}
+let v9ShutdownHooked = false;
+function hookV9Shutdown() {
+  if (v9ShutdownHooked || !V9ENGINE || typeof V9ENGINE.close !== 'function') return;
+  v9ShutdownHooked = true;
+  // 正常退出时关闭受管浏览器；异常退出由 V9 模块自己的 exit hook 兜底 kill 子进程。
+  process.once('beforeExit', () => { try { V9ENGINE.close(); } catch (e) { } });
+}
+
 // ---------------- 主流程 ----------------
 async function main() {
   if (MODE === 'autoencrypt') return cmdAutoEncrypt();
@@ -3451,11 +3940,21 @@ async function main() {
     warn('SYS', `配置发现 ${cfgIssues.length} 处问题，已按下列方式处理:`);
     cfgIssues.forEach(s => warn('SYS', '  - ' + s));
   }
+  // v1.9.0: 初始化 V9/FStar 许可与受管浏览器引擎。configure 不启动浏览器；首次入场时才懒加载。
+  const v9Loaded = initV9Engine();
+  hookV9Shutdown();
 
   const gasDesc = CFG.GAS_FIXED_GWEI
     ? `固定 ${CFG.GAS_FIXED_GWEI} gwei`
     : `自动 ×${CFG.GAS_MULT} (上限 ${CFG.GAS_MAX_GWEI} gwei)`;
   info('SYS', `FTS 引擎 v${VERSION} 启动 | 模式=${MODE} | 房间=${CFG.ROOMS.join(',')} | 抢位=[${CFG.SNIPE_MIN_COUNT},${CFG.SNIPE_MAX_COUNT}) | 延迟=${CFG.SNIPE_DELAY_MS}ms | 手续费=${gasDesc}`);
+  info('SYS', `V9 入场=${v9Loaded ? '许可链(浏览器/CDP 可用时)' : '引擎未加载'} | 许可API=${CFG.PERMIT_API_BASE} | 风控=${CFG.RISK_CONTROL_ADDR}`);
+  if (CFG.FSTAR_ENABLED) {
+    info('SYS', `FStar 联动=开 | 房间=${CFG.FSTAR_ROOMS.join(',')} | 队列=${CFG.FSTAR_QUEUE_ADDR} | 门票=母币 FTS | 许可API=${CFG.FSTAR_API_BASE} | 与 V9 共用浏览器/环境/错峰/验证码/抢位区间`);
+  } else {
+    info('SYS', 'FStar 联动=关（可通过 --init 的 [20] 或 config.json 的 FSTAR_ENABLED 开启）');
+  }
+  info('SYS', `浏览器自动化=${CFG.BROWSER_AUTO ? `开(${CFG.BROWSER_HEADLESS ? '无头' : '有头'})` : '关(Node 最小请求头)'} | 自动安装=${CFG.BROWSER_AUTO_INSTALL ? '开' : '关'} | 扩展=${CFG.EXTENSION_MODE} | 验证码=${CFG.CAPTCHA_MODE}(最多${CFG.CAPTCHA_MAX_ATTEMPTS}次/暂停${Math.round(CFG.CAPTCHA_PAUSE_MS / 1000)}s)`);
   info('SYS', `队列合约=${CFG.QUEUE_ADDR} | 中奖自动领取=${CFG.CLAIM_WIN ? '开' : '关'} | 组矿机=${CFG.MINER_ENABLED ? `${CFG.MINER_MODE}(固定${CFG.MINER_USD}U/老队列 ${CFG.MINER_QUEUE_ADDR})` : '关'} | 矿机产出领取=${CFG.MINING_CLAIM ? `开(每${Math.round(CFG.MINING_CLAIM_MS / 1000)}s检测)` : '关'}`);
   autoEncryptWallets();   // 可选: 设了 FTS_WALLET_PASSWORD 且明文 -> 自动加密；没设 -> 保持明文不阻断
   const wallets = loadWallets();
@@ -3482,7 +3981,7 @@ async function main() {
       max: num(w.SNIPE_MAX_COUNT, CFG.SNIPE_MAX_COUNT),
       delayMs: num(w.SNIPE_DELAY_MS, CFG.SNIPE_DELAY_MS),
       mutex: new (class { constructor() { this.q = Promise.resolve(); } async acquire() { let rel; const next = new Promise(r => rel = r); const prev = this.q; this.q = this.q.then(() => next); await prev; return rel; } })(),
-      acted: new Set(), claimed: new Set(), nonce: null, busy: false,
+      acted: new Set(), fstarActed: new Set(), claimed: new Set(), nonce: null, busy: false,
       bnbCache: null,
       stats: { sent: 0, failed: 0 }
     };

@@ -30,7 +30,8 @@ const ROOT = __dirname;
 let userCfg = {};
 try { userCfg = JSON.parse(fs.readFileSync(path.join(ROOT, 'config.json'), 'utf8').replace(/^﻿/, '')); } catch (e) { }
 
-const TARGET = process.argv[2] || process.env.FTS_QUEUE_ADDR || userCfg.QUEUE_ADDR || '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF';
+// v1.9.0: 官网主队列已切到 V9；旧 V8 地址 0xe2E7... 仅作历史后代。
+const TARGET = process.argv[2] || process.env.FTS_QUEUE_ADDR || userCfg.QUEUE_ADDR || '0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E';
 const USDT_ADDR = process.env.FTS_USDT_ADDR || userCfg.USDT_ADDR || '0x55d398326f99059fF775485246999027B3197955';
 const WATCH_ADDR = process.argv[3] || process.env.FTS_WATCH_ADDR || '';
 const CHAIN_ID = Number(process.env.FTS_CHAIN_ID || userCfg.CHAIN_ID || 56);
@@ -125,7 +126,7 @@ function looseDecode(ret) {
 // "The method eth_call is not supported.")旧版能通过这里，--run 却每轮读轮次都失败。
 // 注意: roomCount 固定打默认队列合约(而不是命令行指定的 TARGET)——TARGET 可能是
 // 任意待验证地址，对它 revert 不代表节点坏了。
-const HEALTH_QUEUE_ADDR = process.env.FTS_QUEUE_ADDR || userCfg.QUEUE_ADDR || '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF';
+const HEALTH_QUEUE_ADDR = process.env.FTS_QUEUE_ADDR || userCfg.QUEUE_ADDR || '0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E';
 async function pickRpc() {
   const probeOne = async (u) => {
     const t0 = Date.now();

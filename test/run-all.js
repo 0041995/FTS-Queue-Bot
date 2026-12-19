@@ -29,7 +29,8 @@ const SUITE = [
   ['update-vercmp.js', []],
   ['dep-install.js', []],
   ['release-consistency.js', []],
-  ['perf-guards.js', []]
+  ['perf-guards.js', []],
+  ['v9-engine.test.mjs', []]
 ];
 
 let failed = [];

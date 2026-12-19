@@ -385,6 +385,9 @@ WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
 WIZ_UPDATE_TOKEN=""
 # v1.7.1: 自动更新开关与 token 解绑；默认关，公开仓库无需 token 也能检查更新
 WIZ_AUTO_UPDATE="0"
+# 原模板漏了这一行的初始值；set -u 下 wiz_load 的 case "$WIZ_FLEX" 会报 unbound variable。
+# 默认关，与 wiz_defaults 里的恢复默认保持一致。
+WIZ_FLEX="0"
 # FTS 自动买卖(默认关、阈值留空不设默认值)
 WIZ_BUY_ON="0"; WIZ_BUY_MAX_PRICE=""; WIZ_BUY_MAX_TOTAL=""
 WIZ_SELL_ON="0"; WIZ_SELL_MODE="fixed"; WIZ_SELL_PRICE=""; WIZ_SELL_AMOUNT=""
@@ -393,6 +396,28 @@ WIZ_APPROVE_MODE="rounds"; WIZ_APPROVE_ROUNDS="1"; WIZ_APPROVE_USD=""
 # 网页合约同步(默认关)；资金字段写回需显式开启
 WIZ_WEB_SYNC="0"; WIZ_WEB_FUNDS="0"
 WIZ_DAILY_LIMIT="0"
+# ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
+# 说明: 这些变量只覆盖/追加新字段，原有 1~17 项的默认值与保存逻辑不动。
+# 布尔用 0/1 在向导内表示，写入 config.json 时统一序列化为 true/false。
+WIZ_BROWSER_AUTO="1"
+WIZ_BROWSER_AUTO_INSTALL="1"
+WIZ_BROWSER_HEADLESS="1"
+WIZ_BROWSER_PATH=""
+WIZ_BROWSER_PROXY=""
+WIZ_BROWSER_ENV_VARY="1"
+WIZ_BROWSER_STAGGER_MS="1200"
+WIZ_EXTENSION_MODE="auto"
+WIZ_EXTENSION_DIR=""
+WIZ_CAPTCHA_MODE="manual"
+WIZ_CAPTCHA_MAX_ATTEMPTS="3"
+WIZ_CAPTCHA_PAUSE_MS="300000"
+WIZ_CAPTCHA_COMMAND=""
+# FStar 已上线子币（星辰计划）: 与 V9 母币同时参与，有自己的房间/每日上限/队列/许可 API
+WIZ_FSTAR_ENABLED="1"
+WIZ_FSTAR_ROOMS="0,1,2"
+WIZ_FSTAR_DAILY_ENTRY_LIMIT="0"
+WIZ_FSTAR_QUEUE_ADDR="0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
+WIZ_FSTAR_API_BASE="https://fatris.fans/api/fstar-permit"
 
 # ---- 读现有 config.json 作为默认值 ----
 wiz_load() {
@@ -437,6 +462,26 @@ wiz_load() {
       APPROVE_MODE)     case "$v" in rounds|usd) WIZ_APPROVE_MODE="$v" ;; esac ;;
       APPROVE_ROUNDS)   WIZ_APPROVE_ROUNDS="$v" ;;
       APPROVE_USD)      WIZ_APPROVE_USD="$v" ;;
+      # ---- v1.9.0 新字段: 只在 config.json 里确实有合法值时才覆盖默认 ----
+      # 布尔兼容 JSON true/false，也兼容手写的 1/0、on/off
+      BROWSER_AUTO)          case "${v,,}" in true|1|on) WIZ_BROWSER_AUTO="1" ;; false|0|off) WIZ_BROWSER_AUTO="0" ;; esac ;;
+      BROWSER_AUTO_INSTALL)  case "${v,,}" in true|1|on) WIZ_BROWSER_AUTO_INSTALL="1" ;; false|0|off) WIZ_BROWSER_AUTO_INSTALL="0" ;; esac ;;
+      BROWSER_HEADLESS)      case "${v,,}" in true|1|on) WIZ_BROWSER_HEADLESS="1" ;; false|0|off) WIZ_BROWSER_HEADLESS="0" ;; esac ;;
+      BROWSER_PATH)          WIZ_BROWSER_PATH="$v" ;;
+      BROWSER_PROXY)         WIZ_BROWSER_PROXY="$v" ;;
+      BROWSER_ENV_VARY)      case "${v,,}" in true|1|on) WIZ_BROWSER_ENV_VARY="1" ;; false|0|off) WIZ_BROWSER_ENV_VARY="0" ;; esac ;;
+      BROWSER_STAGGER_MS)    WIZ_BROWSER_STAGGER_MS="$v" ;;
+      EXTENSION_MODE)        case "${v,,}" in auto|on|off) WIZ_EXTENSION_MODE="${v,,}" ;; esac ;;
+      EXTENSION_DIR)         WIZ_EXTENSION_DIR="$v" ;;
+      CAPTCHA_MODE)          case "${v,,}" in manual|local-command|external|disabled) WIZ_CAPTCHA_MODE="${v,,}" ;; esac ;;
+      CAPTCHA_MAX_ATTEMPTS)  WIZ_CAPTCHA_MAX_ATTEMPTS="$v" ;;
+      CAPTCHA_PAUSE_MS)      WIZ_CAPTCHA_PAUSE_MS="$v" ;;
+      CAPTCHA_COMMAND)       WIZ_CAPTCHA_COMMAND="$v" ;;
+      FSTAR_ENABLED)         case "${v,,}" in true|1|on) WIZ_FSTAR_ENABLED="1" ;; false|0|off) WIZ_FSTAR_ENABLED="0" ;; esac ;;
+      FSTAR_ROOMS)           WIZ_FSTAR_ROOMS="$v" ;;
+      FSTAR_DAILY_ENTRY_LIMIT) WIZ_FSTAR_DAILY_ENTRY_LIMIT="$v" ;;
+      FSTAR_QUEUE_ADDR)      WIZ_FSTAR_QUEUE_ADDR="$v" ;;
+      FSTAR_API_BASE)        WIZ_FSTAR_API_BASE="$v" ;;
     esac
   done < <(node -e '
     const fs=require("fs");
@@ -471,6 +516,25 @@ wiz_load() {
     put("DAILY_ENTRY_LIMIT",c.DAILY_ENTRY_LIMIT);
     console.log("WEB_SYNC="+(c.WEB_AUTO_SYNC===true||c.WEB_AUTO_SYNC===1||c.WEB_AUTO_SYNC==="true"?"1":"0"));
     console.log("WEB_FUNDS="+(c.WEB_SYNC_ALLOW_FUNDS_KEYS===true||c.WEB_SYNC_ALLOW_FUNDS_KEYS===1||c.WEB_SYNC_ALLOW_FUNDS_KEYS==="true"?"1":"0"));
+    // ---- v1.9.0 追加字段: 缺失/空值不输出，向导保持默认；只有 config 里确实有值才覆盖 ----
+    put("BROWSER_AUTO",c.BROWSER_AUTO);
+    put("BROWSER_AUTO_INSTALL",c.BROWSER_AUTO_INSTALL);
+    put("BROWSER_HEADLESS",c.BROWSER_HEADLESS);
+    put("BROWSER_PATH",c.BROWSER_PATH);
+    put("BROWSER_PROXY",c.BROWSER_PROXY);
+    put("BROWSER_ENV_VARY",c.BROWSER_ENV_VARY);
+    put("BROWSER_STAGGER_MS",c.BROWSER_STAGGER_MS);
+    put("EXTENSION_MODE",c.EXTENSION_MODE);
+    put("EXTENSION_DIR",c.EXTENSION_DIR);
+    put("CAPTCHA_MODE",c.CAPTCHA_MODE);
+    put("CAPTCHA_MAX_ATTEMPTS",c.CAPTCHA_MAX_ATTEMPTS);
+    put("CAPTCHA_PAUSE_MS",c.CAPTCHA_PAUSE_MS);
+    put("CAPTCHA_COMMAND",c.CAPTCHA_COMMAND);
+    put("FSTAR_ENABLED",c.FSTAR_ENABLED);
+    put("FSTAR_ROOMS",c.FSTAR_ROOMS);
+    put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
+    put("FSTAR_QUEUE_ADDR",c.FSTAR_QUEUE_ADDR);
+    put("FSTAR_API_BASE",c.FSTAR_API_BASE);
   ' 2>/dev/null)
   # 兼容旧配置里 CLAIM_INTERVAL_MS 直接是毫秒
   [ -n "$WIZ_CLAIM" ] || WIZ_CLAIM=20
@@ -492,6 +556,19 @@ wiz_load() {
   case "$WIZ_MINER_MODE" in old|new|both) ;; *) WIZ_MINER_MODE=old ;; esac
   case "$WIZ_FLEX" in 0|1) ;; *) WIZ_FLEX=0 ;; esac
   [[ "$WIZ_ROOMS" =~ ^[0-2](,[0-2])*$ ]] || WIZ_ROOMS="0,1,2"
+  # v1.9.0 新字段兜底: 手改 config.json 成非法值/越界时回默认，避免后续 [ -ge ] 报错
+  case "$WIZ_BROWSER_AUTO" in 0|1) ;; *) WIZ_BROWSER_AUTO=1 ;; esac
+  case "$WIZ_BROWSER_AUTO_INSTALL" in 0|1) ;; *) WIZ_BROWSER_AUTO_INSTALL=1 ;; esac
+  case "$WIZ_BROWSER_HEADLESS" in 0|1) ;; *) WIZ_BROWSER_HEADLESS=1 ;; esac
+  case "$WIZ_BROWSER_ENV_VARY" in 0|1) ;; *) WIZ_BROWSER_ENV_VARY=1 ;; esac
+  case "$WIZ_EXTENSION_MODE" in auto|on|off) ;; *) WIZ_EXTENSION_MODE=auto ;; esac
+  case "$WIZ_CAPTCHA_MODE" in manual|local-command|external|disabled) ;; *) WIZ_CAPTCHA_MODE=manual ;; esac
+  case "$WIZ_FSTAR_ENABLED" in 0|1) ;; *) WIZ_FSTAR_ENABLED=1 ;; esac
+  [[ "$WIZ_FSTAR_ROOMS" =~ ^[0-5](,[0-5])*$ ]] || WIZ_FSTAR_ROOMS="0,1,2"
+  if [[ ! "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" =~ ^[0-9]{1,12}$ ]]; then WIZ_FSTAR_DAILY_ENTRY_LIMIT=0; fi
+  if [[ ! "$WIZ_BROWSER_STAGGER_MS" =~ ^[0-9]{1,5}$ ]] || [ "$WIZ_BROWSER_STAGGER_MS" -gt 30000 ]; then WIZ_BROWSER_STAGGER_MS=1200; fi
+  if [[ ! "$WIZ_CAPTCHA_MAX_ATTEMPTS" =~ ^[0-9]{1,2}$ ]] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -lt 1 ] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -gt 10 ]; then WIZ_CAPTCHA_MAX_ATTEMPTS=3; fi
+  if [[ ! "$WIZ_CAPTCHA_PAUSE_MS" =~ ^[0-9]{1,12}$ ]] || [ "$WIZ_CAPTCHA_PAUSE_MS" -lt 1000 ]; then WIZ_CAPTCHA_PAUSE_MS=300000; fi
 }
 
 wiz_rooms_text() {
@@ -532,6 +609,55 @@ wiz_account_count() {
   node -e 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));console.log((d.wallets||[]).length)}catch(e){console.log(0)}' 2>/dev/null || echo 0
 }
 
+# ---- v1.9.0 追加: 浏览器 / 扩展 / 验证码 / 子币 摘要文本 ----
+wiz_onoff() {
+  if [ "$1" = "1" ]; then echo "开"; else echo "关"; fi
+}
+
+# 注意: 代理地址可能带 user:pass 凭据，这里只返回状态，绝不返回 $WIZ_BROWSER_PROXY 的内容
+wiz_proxy_text() {
+  if [ -n "$WIZ_BROWSER_PROXY" ]; then echo "已配置（隐藏）"; else echo "直连"; fi
+}
+
+wiz_browser_text() {
+  local sw="关闭" hd="无头" ins="自动安装" path="自动路径"
+  [ "$WIZ_BROWSER_AUTO" = "1" ] && sw="自动"
+  [ "$WIZ_BROWSER_HEADLESS" = "1" ] || hd="有界面"
+  [ "$WIZ_BROWSER_AUTO_INSTALL" = "1" ] || ins="不自动安装"
+  [ -n "$WIZ_BROWSER_PATH" ] && path="自定义路径"
+  echo "${sw} · ${hd} · ${ins} / ${path} · 代理=$(wiz_proxy_text)"
+}
+
+wiz_extension_text() {
+  local dir="自动目录"
+  [ -n "$WIZ_EXTENSION_DIR" ] && dir="自定义目录"
+  echo "${WIZ_EXTENSION_MODE} · ${dir}"
+}
+
+# 把毫秒显示成秒；不是整秒时保留最多 3 位小数（默认 300000 -> 300）
+wiz_captcha_pause_seconds() {
+  local ms="$WIZ_CAPTCHA_PAUSE_MS" s r frac
+  if [[ ! "$ms" =~ ^[0-9]{1,12}$ ]]; then echo "300"; return; fi
+  s=$(( ms / 1000 )); r=$(( ms % 1000 ))
+  if [ "$r" -eq 0 ]; then echo "$s"; return; fi
+  printf -v frac '%03d' "$r"
+  frac="${frac%0}"; frac="${frac%0}"; frac="${frac%0}"
+  echo "${s}.${frac}"
+}
+
+wiz_captcha_text() {
+  echo "${WIZ_CAPTCHA_MODE} · 最多 ${WIZ_CAPTCHA_MAX_ATTEMPTS} 次 · 暂停 $(wiz_captcha_pause_seconds) 秒"
+}
+
+wiz_fstar_text() {
+  if [ "$WIZ_FSTAR_ENABLED" != "1" ]; then echo "关"; return; fi
+  local out="开 · 房间 ${WIZ_FSTAR_ROOMS:-0,1,2}"
+  if [ -n "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" ] && [ "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" != "0" ]; then
+    out="${out} · 每日上限 ${WIZ_FSTAR_DAILY_ENTRY_LIMIT}"
+  fi
+  echo "$out"
+}
+
 wiz_header() {
   [ -t 1 ] && clear 2>/dev/null
   echo ""
@@ -554,6 +680,10 @@ wiz_header() {
   echo "    网页合约   : $(wiz_web_text)"
   echo "    每日场次   : $(wiz_daily_text)"
   echo "    自动更新   : $(wiz_update_text)"
+  echo "    浏览器     : $(wiz_browser_text)"
+  echo "    扩展       : $(wiz_extension_text)"
+  echo "    验证码     : $(wiz_captcha_text)"
+  echo "    FStar 联动 : $(wiz_fstar_text)"
   echo "  ────────────────────────────────────────────────────"
 }
 
@@ -578,6 +708,20 @@ wiz_ask_dec() {   # 提示 默认值 最小 最大 -> REPLY（支持小数）
       warn_msg "取值范围 ${lo} ~ ${hi}"; continue
     fi
     REPLY="$v"; return 0
+  done
+}
+
+wiz_ask_bool() {   # 提示 当前值(0/1) -> REPLY(0/1)；直接回车保持当前，y/n 明确开关
+  local p="$1" cur="$2" hint="y/N" a
+  [ "$cur" = "1" ] && hint="Y/n"
+  while true; do
+    read -r -p "    $p [$hint]: " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$a" in
+      [Yy]*) REPLY="1"; return 0 ;;
+      [Nn]*) REPLY="0"; return 0 ;;
+      "") REPLY="$cur"; return 0 ;;
+      *) warn_msg "请输入 y 或 n" ;;
+    esac
   done
 }
 
@@ -890,6 +1034,157 @@ wiz_edit_daily() {
   sleep 1
 }
 
+# ================================================================
+# v1.9.0 追加子菜单: [18] 浏览器自动化 / [19] 验证码兜底 / [20] 子币 / FStar（星辰计划）
+# 只读写上面新增的 WIZ_* 变量；原 1~17 项的编辑函数一律不动
+# ================================================================
+wiz_edit_browser() {
+  local ch v
+  while true; do
+    wiz_header
+    echo "    ---- 浏览器自动化 ----"
+    echo "      自动选择浏览器: 已安装的 Chrome/Chromium 可直接用；没有时在 [2] 允许的情况下"
+    echo "      自动下载受管 Chromium 到脚本目录 browser-cache；也可以 [4] 指定系统/自定义路径。"
+    echo "      [1] 自动浏览器       : $(wiz_onoff "$WIZ_BROWSER_AUTO")（关闭=只用原 HTTP/链上流程）"
+    echo "      [2] 自动安装浏览器   : $(wiz_onoff "$WIZ_BROWSER_AUTO_INSTALL")（允许自动下载受管浏览器）"
+    echo "      [3] 无头模式         : $(wiz_onoff "$WIZ_BROWSER_HEADLESS")（关闭=有界面，便于调试）"
+    echo "      [4] 浏览器路径       : ${WIZ_BROWSER_PATH:-自动（受管下载或系统浏览器）}（留空=自动）"
+    echo "      [5] 可选代理         : $(wiz_proxy_text)（留空=直连；代理失败默认降级直连并告警）"
+    echo "      [6] 环境差异化       : $(wiz_onoff "$WIZ_BROWSER_ENV_VARY")（各账号使用不同环境/指纹参数）"
+    echo "      [7] 许可申请错峰     : ${WIZ_BROWSER_STAGGER_MS} ms（0~30000，多账号许可申请错开）"
+    echo "      [8] 扩展模式         : ${WIZ_EXTENSION_MODE}（auto=有扩展就用，加载失败自动降级为无扩展；on/off=强制开/关）"
+    echo "      [9] 扩展目录         : ${WIZ_EXTENSION_DIR:-自动}（留空=自动）"
+    echo "      [0] 返回"
+    echo "      说明: [5] 的代理地址/账号密码只显示“直连/已配置（隐藏）”，输入不回显，也不写进摘要；"
+    echo "            Termux 下浏览器自动化强制关闭（不下载也不启动浏览器）；扩展 auto 不可用时降级到纯 CDP。"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_ask_bool "启用自动浏览器?" "$WIZ_BROWSER_AUTO"; WIZ_BROWSER_AUTO="$REPLY" ;;
+      2) wiz_ask_bool "允许自动下载/安装浏览器?" "$WIZ_BROWSER_AUTO_INSTALL"; WIZ_BROWSER_AUTO_INSTALL="$REPLY" ;;
+      3) wiz_ask_bool "使用无头模式?" "$WIZ_BROWSER_HEADLESS"; WIZ_BROWSER_HEADLESS="$REPLY" ;;
+      4) echo "      填 Chrome/Chromium 可执行文件的完整路径；留空=自动选择/下载。"
+         read -r -p "    浏览器路径 (留空=自动): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         WIZ_BROWSER_PATH="$v"
+         if [ -n "$WIZ_BROWSER_PATH" ]; then ok_msg "已设置自定义浏览器路径"; else ok_msg "已清空路径，使用自动选择"; fi ;;
+      5) echo "    当前代理: $(wiz_proxy_text)"
+         echo "      支持 http://host:port 或 http://用户名:密码@host:port；凭据输入不显示、不回显。"
+         echo "      代理不可用时默认降级为直连并告警。留空=清除代理，改为直连。"
+         read -r -s -p "    代理地址 (留空=直连，输入不显示): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         echo ""
+         WIZ_BROWSER_PROXY="$v"
+         if [ -n "$WIZ_BROWSER_PROXY" ]; then ok_msg "已保存代理（已配置（隐藏），不在摘要/界面显示）"; else ok_msg "已清空代理，改为直连"; fi ;;
+      6) wiz_ask_bool "启用环境差异化?" "$WIZ_BROWSER_ENV_VARY"; WIZ_BROWSER_ENV_VARY="$REPLY" ;;
+      7) wiz_ask_int "许可申请错峰(毫秒)" "$WIZ_BROWSER_STAGGER_MS" 0 30000; WIZ_BROWSER_STAGGER_MS="$REPLY" ;;
+      8) echo "      扩展模式: [1] auto(推荐: 有扩展就用，失败自动降级) [2] on(强制使用扩展) [3] off(不使用扩展)"
+         read -r -p "    请选择 [1/2/3，回车保持]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         case "$v" in
+           1|auto) WIZ_EXTENSION_MODE="auto" ;;
+           2|on)   WIZ_EXTENSION_MODE="on" ;;
+           3|off)  WIZ_EXTENSION_MODE="off" ;;
+           "") ;;
+           *) warn_msg "无效选择，保持原值" ;;
+         esac ;;
+      9) echo "      留空=自动查找随包/已安装的扩展目录；也可填自定义扩展目录。"
+         read -r -p "    扩展目录 (留空=自动): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         WIZ_EXTENSION_DIR="$v"
+         if [ -n "$WIZ_EXTENSION_DIR" ]; then ok_msg "已设置自定义扩展目录"; else ok_msg "已清空扩展目录，自动查找"; fi ;;
+      0) return ;;
+    esac
+  done
+}
+
+wiz_edit_captcha() {
+  local ch v def
+  while true; do
+    wiz_header
+    echo "    ---- 验证码兜底 ----"
+    echo "      默认 manual=人工处理，不自动识别；超限后按暂停时间冷却，不会无限重试刷接口。"
+    echo "      [1] 验证码模式       : ${WIZ_CAPTCHA_MODE}"
+    echo "          manual=人工处理（默认）; local-command=调用本地识别命令;"
+    echo "          external=外部识别服务（需在 config.json 显式配置安全字段）; disabled=关闭处理"
+    echo "      [2] 最大尝试次数     : ${WIZ_CAPTCHA_MAX_ATTEMPTS}（1~10）"
+    echo "      [3] 超限暂停         : $(wiz_captcha_pause_seconds) 秒（至少 1 秒，保存为毫秒）"
+    echo "      [4] 本地识别命令     : ${WIZ_CAPTCHA_COMMAND:-未配置（选 local-command 前必须先配置）}"
+    echo "      [0] 返回"
+    echo "      说明: local-command 会把验证码临时图片路径传给命令，只读取 stdout 最后一行作为答案；"
+    echo "            命令留空时 local-command 不可用，需在此或 config.json 里配置 CAPTCHA_COMMAND。"
+    echo "            external 必须在 config.json 中显式填写安全字段，向导不收集/不显示任何密钥。"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) echo "      请选择模式: [1] manual [2] local-command [3] external [4] disabled"
+         read -r -p "    请选择 [1/2/3/4，回车保持]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         case "$v" in
+           1|manual)        WIZ_CAPTCHA_MODE="manual" ;;
+           2|local-command) WIZ_CAPTCHA_MODE="local-command" ;;
+           3|external)      WIZ_CAPTCHA_MODE="external" ;;
+           4|disabled)      WIZ_CAPTCHA_MODE="disabled" ;;
+           "") ;;
+           *) warn_msg "无效选择，保持原值" ;;
+         esac
+         if [ "$WIZ_CAPTCHA_MODE" = "local-command" ] && [ -z "$WIZ_CAPTCHA_COMMAND" ]; then
+           warn_msg "local-command 模式还没有配置本地识别命令，请选择 [4] 填写"
+         fi ;;
+      2) wiz_ask_int "最大尝试次数" "$WIZ_CAPTCHA_MAX_ATTEMPTS" 1 10; WIZ_CAPTCHA_MAX_ATTEMPTS="$REPLY" ;;
+      3) def=$(( WIZ_CAPTCHA_PAUSE_MS / 1000 )); [ "$def" -lt 1 ] && def=1
+         wiz_ask_int "暂停时间(秒，超过最大尝试后冷却)" "$def" 1 86400
+         WIZ_CAPTCHA_PAUSE_MS=$(( REPLY * 1000 )) ;;
+      4) echo "      命令会在调用时收到验证码临时图片路径作为参数，并需把答案写到 stdout 最后一行。"
+         read -r -p "    本地识别命令 (留空=清除；local-command 模式需先配置): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         WIZ_CAPTCHA_COMMAND="$v"
+         if [ -n "$WIZ_CAPTCHA_COMMAND" ]; then
+           ok_msg "已保存本地识别命令"
+           [ "$WIZ_CAPTCHA_MODE" = "local-command" ] || echo "    提示: 当前模式是 ${WIZ_CAPTCHA_MODE}，切换到 local-command 后才会使用命令"
+         else
+           warn_msg "命令已清空；local-command 模式需要先配置命令才能识别"
+         fi ;;
+      0) return ;;
+    esac
+  done
+}
+
+wiz_edit_fstar() {
+  local ch v
+  while true; do
+    wiz_header
+    echo "    ---- 子币 / FStar（星辰计划） ----"
+    echo "      FStar 是已上线子币，与 V9 母币在同一份单脚本里同时参与；共用浏览器/环境/错峰/验证码/抢位区间/延迟。"
+    echo "      FStar 有独立房间列表、每日上限（与 V9 分开计数）和独立许可 API；门票以 FTS 支付，需先 approve FTS 给 FStar 队列。"
+    echo "      [1] FStar 同时入场   : $(wiz_onoff "$WIZ_FSTAR_ENABLED")（默认开；FTS 不足/熔断/未开场自动跳过，不影响 V9 母币）"
+    echo "      [2] FStar 房间       : ${WIZ_FSTAR_ROOMS}（0/1/2 已开放: 门票 3/10/30 FTS；3/4/5 暂未开放）"
+    echo "      [3] FStar 每日上限   : ${WIZ_FSTAR_DAILY_ENTRY_LIMIT}（0=不额外限制；链上每日额度始终生效；与 V9 分开计数）"
+    echo "      [4] FStar 队列地址   : ${WIZ_FSTAR_QUEUE_ADDR:-官方默认（留空）}"
+    echo "      [5] FStar 许可 API   : ${WIZ_FSTAR_API_BASE:-官方默认（留空）}"
+    echo "      [0] 返回"
+    echo "      说明: FStar 官方门户 https://fatris.fans/fstar/ ；每房 100 席、2 名赢家、每地址每轮 1 席。"
+    echo "            [4][5] 是高级项，留空=回落官方默认；FStar 也有自己的 circuitTripped 熔断与每日额度。"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_ask_bool "启用 FStar 子币同时入场?" "$WIZ_FSTAR_ENABLED"; WIZ_FSTAR_ENABLED="$REPLY" ;;
+      2) echo "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
+         echo "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
+         echo "      当前: ${WIZ_FSTAR_ROOMS}"
+         read -r -p "    请输入(如 0 或 0,1,2；留空保持): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         v="${v:-$WIZ_FSTAR_ROOMS}"; v="${v// /}"
+         if [[ "$v" =~ ^[0-5](,[0-5])*$ ]]; then WIZ_FSTAR_ROOMS="$v"; else warn_msg "只能填 0~5，用英文逗号分隔，本次修改已放弃"; fi ;;
+      3) wiz_ask_int "FStar 每日场次上限(0=不额外限制，链上每日额度始终生效)" "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" 0 100000
+         WIZ_FSTAR_DAILY_ENTRY_LIMIT="$REPLY" ;;
+      4) echo "      当前: ${WIZ_FSTAR_QUEUE_ADDR:-官方默认（留空）}"
+         echo "      官方默认 FStar lotteryQueue: 0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
+         echo "      高级项: 只有确认过的 FStar 队列地址才填；留空=回落官方默认。"
+         read -r -p "    FStar 队列地址 (留空=官方默认): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         WIZ_FSTAR_QUEUE_ADDR="$v"
+         if [ -n "$WIZ_FSTAR_QUEUE_ADDR" ]; then ok_msg "已设置 FStar 队列地址"; else ok_msg "已清空，使用官方默认 FStar 队列地址"; fi ;;
+      5) echo "      当前: ${WIZ_FSTAR_API_BASE:-官方默认（留空）}"
+         echo "      官方默认 FStar 许可 API: https://fatris.fans/api/fstar-permit"
+         echo "      高级项: 许可流程 challenge -> session -> permit；留空=回落官方默认。"
+         read -r -p "    FStar 许可 API 基础地址 (留空=官方默认): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         WIZ_FSTAR_API_BASE="$v"
+         if [ -n "$WIZ_FSTAR_API_BASE" ]; then ok_msg "已设置 FStar 许可 API"; else ok_msg "已清空，使用官方默认 FStar 许可 API"; fi ;;
+      0) return ;;
+    esac
+  done
+}
+
 wiz_edit_account_limit() {
   local i n addr lim v
   wiz_header
@@ -924,12 +1219,19 @@ detect_referrer() {
   printf '%s' "$1" | node -e '
 const { JsonRpcProvider, Contract } = require("ethers");
 (async () => {
-  const addr = require("fs").readFileSync(0, "utf8").trim();
+  const fs = require("fs");
+  const addr = fs.readFileSync(0, "utf8").trim();
   const abi = ["function referrerOfV2(address) view returns (address)"];
+  // V9 队列仍保留 referrerOfV2；默认查 V9。若 config.json 里显式配置了 QUEUE_ADDR，则跟随它。
+  let queue = "0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E";
+  try {
+    const cfg = JSON.parse(fs.readFileSync("config.json", "utf8"));
+    if (typeof cfg.QUEUE_ADDR === "string" && /^0x[a-fA-F0-9]{40}$/.test(cfg.QUEUE_ADDR)) queue = cfg.QUEUE_ADDR;
+  } catch (e) {}
   for (const u of ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed3.bnbchain.org", "https://rpc-bsc.48.club"]) {
     try {
       const p = new JsonRpcProvider(u, 56, { staticNetwork: true });
-      const c = new Contract("0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF", abi, p);
+      const c = new Contract(queue, abi, p);
       const r = await Promise.race([
         c.referrerOfV2(addr),
         new Promise((_, j) => setTimeout(() => j(new Error("timeout")), 12000))
@@ -1060,6 +1362,13 @@ wiz_defaults() {
       WIZ_APPROVE_MODE="rounds"; WIZ_APPROVE_ROUNDS="1"; WIZ_APPROVE_USD=""
       WIZ_WEB_SYNC="0"; WIZ_WEB_FUNDS="0"
       WIZ_DAILY_LIMIT="0"
+      WIZ_BROWSER_AUTO="1"; WIZ_BROWSER_AUTO_INSTALL="1"; WIZ_BROWSER_HEADLESS="1"
+      WIZ_BROWSER_PATH=""; WIZ_BROWSER_PROXY=""; WIZ_BROWSER_ENV_VARY="1"; WIZ_BROWSER_STAGGER_MS="1200"
+      WIZ_EXTENSION_MODE="auto"; WIZ_EXTENSION_DIR=""
+      WIZ_CAPTCHA_MODE="manual"; WIZ_CAPTCHA_MAX_ATTEMPTS="3"; WIZ_CAPTCHA_PAUSE_MS="300000"; WIZ_CAPTCHA_COMMAND=""
+      WIZ_FSTAR_ENABLED="1"; WIZ_FSTAR_ROOMS="0,1,2"; WIZ_FSTAR_DAILY_ENTRY_LIMIT="0"
+      WIZ_FSTAR_QUEUE_ADDR="0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
+      WIZ_FSTAR_API_BASE="https://fatris.fans/api/fstar-permit"
       ok_msg "已恢复默认(尚未保存)" ;;
     *) echo "    已取消" ;;
   esac
@@ -1083,6 +1392,15 @@ wiz_commit() {
   WIZ_APPROVE_MODE="$WIZ_APPROVE_MODE" WIZ_APPROVE_ROUNDS="$WIZ_APPROVE_ROUNDS" WIZ_APPROVE_USD="$WIZ_APPROVE_USD" \
   WIZ_UPDATE_TOKEN="$WIZ_UPDATE_TOKEN" WIZ_AUTO_UPDATE="$WIZ_AUTO_UPDATE" \
   WIZ_WEB_SYNC="$WIZ_WEB_SYNC" WIZ_WEB_FUNDS="$WIZ_WEB_FUNDS" WIZ_DAILY_LIMIT="$WIZ_DAILY_LIMIT" \
+  WIZ_BROWSER_AUTO="$WIZ_BROWSER_AUTO" WIZ_BROWSER_AUTO_INSTALL="$WIZ_BROWSER_AUTO_INSTALL" \
+  WIZ_BROWSER_HEADLESS="$WIZ_BROWSER_HEADLESS" WIZ_BROWSER_PATH="$WIZ_BROWSER_PATH" \
+  WIZ_BROWSER_PROXY="$WIZ_BROWSER_PROXY" WIZ_BROWSER_ENV_VARY="$WIZ_BROWSER_ENV_VARY" \
+  WIZ_BROWSER_STAGGER_MS="$WIZ_BROWSER_STAGGER_MS" WIZ_EXTENSION_MODE="$WIZ_EXTENSION_MODE" \
+  WIZ_EXTENSION_DIR="$WIZ_EXTENSION_DIR" WIZ_CAPTCHA_MODE="$WIZ_CAPTCHA_MODE" \
+  WIZ_CAPTCHA_MAX_ATTEMPTS="$WIZ_CAPTCHA_MAX_ATTEMPTS" WIZ_CAPTCHA_PAUSE_MS="$WIZ_CAPTCHA_PAUSE_MS" \
+  WIZ_CAPTCHA_COMMAND="$WIZ_CAPTCHA_COMMAND" WIZ_FSTAR_ENABLED="$WIZ_FSTAR_ENABLED" \
+  WIZ_FSTAR_ROOMS="$WIZ_FSTAR_ROOMS" WIZ_FSTAR_DAILY_ENTRY_LIMIT="$WIZ_FSTAR_DAILY_ENTRY_LIMIT" \
+  WIZ_FSTAR_QUEUE_ADDR="$WIZ_FSTAR_QUEUE_ADDR" WIZ_FSTAR_API_BASE="$WIZ_FSTAR_API_BASE" \
   node -e '
     const fs = require("fs");
     let c = {};
@@ -1134,6 +1452,34 @@ wiz_commit() {
       c.APPROVE_ROUNDS = Math.max(1, Math.floor(Number(e.WIZ_APPROVE_ROUNDS || 1)));
       delete c.APPROVE_USD;
     }
+    // ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
+    // 布尔写 true/false，数字写 number，字符串原样；只写这些新键，旧字段与未知字段保留
+    c.BROWSER_AUTO = String(e.WIZ_BROWSER_AUTO) === "1";
+    c.BROWSER_AUTO_INSTALL = String(e.WIZ_BROWSER_AUTO_INSTALL) === "1";
+    c.BROWSER_HEADLESS = String(e.WIZ_BROWSER_HEADLESS) === "1";
+    c.BROWSER_PATH = String(e.WIZ_BROWSER_PATH || "").trim();
+    c.BROWSER_PROXY = String(e.WIZ_BROWSER_PROXY || "").trim();
+    c.BROWSER_ENV_VARY = String(e.WIZ_BROWSER_ENV_VARY) === "1";
+    const wizInt = (v, d, lo, hi) => {
+      const n = Math.floor(Number(v));
+      if (!Number.isFinite(n)) return d;
+      if (n < lo) return lo;
+      if (n > hi) return hi;
+      return n;
+    };
+    c.BROWSER_STAGGER_MS = wizInt(e.WIZ_BROWSER_STAGGER_MS, 1200, 0, 30000);
+    c.EXTENSION_MODE = ["auto","on","off"].indexOf(String(e.WIZ_EXTENSION_MODE)) >= 0 ? String(e.WIZ_EXTENSION_MODE) : "auto";
+    c.EXTENSION_DIR = String(e.WIZ_EXTENSION_DIR || "").trim();
+    c.CAPTCHA_MODE = ["manual","local-command","external","disabled"].indexOf(String(e.WIZ_CAPTCHA_MODE)) >= 0 ? String(e.WIZ_CAPTCHA_MODE) : "manual";
+    c.CAPTCHA_MAX_ATTEMPTS = wizInt(e.WIZ_CAPTCHA_MAX_ATTEMPTS, 3, 1, 10);
+    c.CAPTCHA_PAUSE_MS = wizInt(e.WIZ_CAPTCHA_PAUSE_MS, 300000, 1000, Number.MAX_SAFE_INTEGER);
+    c.CAPTCHA_COMMAND = String(e.WIZ_CAPTCHA_COMMAND || "").trim();
+    c.FSTAR_ENABLED = String(e.WIZ_FSTAR_ENABLED) === "1";
+    // FSTAR_ROOMS 与 ROOMS 一样存成数字数组；load 时 node 的 put 会转成逗号字符串
+    c.FSTAR_ROOMS = String(e.WIZ_FSTAR_ROOMS || "0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n) && n>=0 && n<=5);
+    c.FSTAR_DAILY_ENTRY_LIMIT = wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT, 0, 0, Number.MAX_SAFE_INTEGER);
+    c.FSTAR_QUEUE_ADDR = String(e.WIZ_FSTAR_QUEUE_ADDR || "").trim();
+    c.FSTAR_API_BASE = String(e.WIZ_FSTAR_API_BASE || "").trim();
     const tmp = "config.json.tmp";
     fs.writeFileSync(tmp, JSON.stringify(c, null, 2) + "\n");
     // rename 失败时清掉 .tmp，别在目录里留垃圾
@@ -1179,6 +1525,8 @@ wiz_menu() {
   echo "      [13] FTS自动买入      [14] FTS自动卖出"
   echo "      [15] 授权额度       [16] 网页合约同步"
   echo "      [17] 每日场次限制"
+  echo "      [18] 浏览器自动化     [19] 验证码兜底"
+  echo "      [20] 子币 / FStar（星辰计划）"
   echo "      [0] 不保存退出"
   echo "  ────────────────────────────────────────────────────"
 }
@@ -1207,6 +1555,9 @@ wizard_main() {
       15) wiz_edit_approve ;;
       16) wiz_edit_web ;;
       17) wiz_edit_daily ;;
+      18) wiz_edit_browser ;;
+      19) wiz_edit_captcha ;;
+      20) wiz_edit_fstar ;;
       12) if wiz_commit; then return 0; fi ;;
       0) echo ""; echo "  已退出，未做任何修改"; return 1 ;;
       *) ;;

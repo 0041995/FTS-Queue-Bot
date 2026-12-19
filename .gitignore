@@ -17,8 +17,17 @@
 /logs-sim-*.log
 /logs-modes-*.log
 
+# v1.9.0: 受管浏览器缓存/隔离 profile 与扩展签名私钥（运行时/本地生成，绝不入库）
+/browser-cache/
+/browser-profiles/
+/build/extension-key.pem
+/logs/captcha/
+
 # 编辑器
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
+
+# v1.9.0: FStar 独立每日场次计数（运行时生成）
+/fstar-entry-counter.json

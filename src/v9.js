@@ -1,0 +1,3388 @@
+var __create = Object.create;
+var __defProp = Object.defineProperty;
+var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __getProtoOf = Object.getPrototypeOf;
+var __hasOwnProp = Object.prototype.hasOwnProperty;
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
+var __export = (target, all) => {
+  for (var name in all)
+    __defProp(target, name, { get: all[name], enumerable: true });
+};
+var __copyProps = (to, from, except, desc) => {
+  if (from && typeof from === "object" || typeof from === "function") {
+    for (let key of __getOwnPropNames(from))
+      if (!__hasOwnProp.call(to, key) && key !== except)
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+  }
+  return to;
+};
+var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+  // If the importer is in node compatibility mode or this is not an ESM
+  // file that has been converted to a CommonJS file using a Babel-
+  // compatible transform (i.e. "__esModule" has not been set), then set
+  // "default" to the CommonJS "module.exports" for node compatibility.
+  isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+  mod
+));
+var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+
+// src/v9/errors.mjs
+function parseApiError(status, body) {
+  let parsed = body;
+  if (typeof body === "string") {
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      parsed = null;
+    }
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return new ApiError({ code: `HTTP_${status || 0}`, message: "invalid error response body", status, retryable: status >= 500 || status === 429 });
+  }
+  const rawCode = typeof parsed.error === "string" && parsed.error ? parsed.error : null;
+  const message = typeof parsed.message === "string" && parsed.message ? parsed.message : rawCode || `HTTP ${status}`;
+  const details = parsed.details;
+  const retryable = rawCode === "SESSION_EXPIRED" || rawCode === "CAPTCHA_REQUIRED" || status >= 500;
+  const code = rawCode || `HTTP_${status || 0}`;
+  if (rawCode === KNOWN_API_ERRORS.CAPTCHA_REQUIRED) return new CaptchaRequiredError(details, message);
+  if (rawCode === KNOWN_API_ERRORS.NOT_FOUND) return new ApiError({ code: "not_found", message, status, details, retryable: false });
+  return new ApiError({ code, message, status, details, retryable });
+}
+function isSessionExpired(err2) {
+  return Boolean(err2) && (err2.code === "SESSION_EXPIRED" || err2.code === "session_expired" || err2.status === 401);
+}
+var KNOWN_API_ERRORS, FatrisError, ApiError, CaptchaRequiredError, CaptchaPausedError;
+var init_errors = __esm({
+  "src/v9/errors.mjs"() {
+    KNOWN_API_ERRORS = Object.freeze({
+      SESSION_EXPIRED: "SESSION_EXPIRED",
+      CHALLENGE_EXPIRED: "CHALLENGE_EXPIRED",
+      CAPTCHA_REQUIRED: "CAPTCHA_REQUIRED",
+      NOT_FOUND: "not_found"
+    });
+    FatrisError = class extends Error {
+      constructor(code, message, { details = void 0, retryable = false, cause = void 0, pausedUntil = void 0 } = {}) {
+        super(String(message || code));
+        this.name = "FatrisError";
+        this.code = String(code || "FATRIS_ERROR");
+        this.details = details;
+        this.retryable = Boolean(retryable);
+        if (cause !== void 0) this.cause = cause;
+        if (pausedUntil !== void 0) this.pausedUntil = pausedUntil;
+      }
+    };
+    ApiError = class extends FatrisError {
+      constructor({ code, message, status, details, retryable = false }) {
+        super(code || `HTTP_${status || 0}`, message || "API request failed", { details, retryable });
+        this.name = "ApiError";
+        this.status = status;
+      }
+    };
+    CaptchaRequiredError = class extends FatrisError {
+      constructor(details, message = "CAPTCHA_REQUIRED") {
+        super(KNOWN_API_ERRORS.CAPTCHA_REQUIRED, message, { details });
+        this.name = "CaptchaRequiredError";
+      }
+    };
+    CaptchaPausedError = class extends FatrisError {
+      constructor(message, { attempts = 0, pausedUntil = null, reason = "max_attempts" } = {}) {
+        super("CAPTCHA_PAUSED", message, { details: { attempts, reason }, pausedUntil });
+        this.name = "CaptchaPausedError";
+        this.attempts = attempts;
+        this.pausedUntil = pausedUntil;
+        this.reason = reason;
+      }
+    };
+  }
+});
+
+// src/v9/http/headers.mjs
+var headers_exports = {};
+__export(headers_exports, {
+  PERMIT_API_PATHS: () => PERMIT_API_PATHS,
+  assertAllowedPermitPath: () => assertAllowedPermitPath,
+  buildMinimalHeaders: () => buildMinimalHeaders,
+  isAllowedPermitPath: () => isAllowedPermitPath,
+  joinPermitUrl: () => joinPermitUrl,
+  parseMaybeJson: () => parseMaybeJson,
+  readResponsePayload: () => readResponsePayload
+});
+function buildMinimalHeaders({ token = null } = {}) {
+  const headers = { "content-type": "application/json" };
+  if (token) headers.authorization = `Bearer ${token}`;
+  return headers;
+}
+function isAllowedPermitPath(pathname) {
+  if (typeof pathname !== "string") return false;
+  const noQuery = pathname.split("?")[0];
+  return PERMIT_API_PATHS.includes(noQuery);
+}
+function assertAllowedPermitPath(pathname) {
+  if (!isAllowedPermitPath(pathname)) throw new FatrisError("PERMIT_PATH_NOT_ALLOWED", `不允许的许可接口路径：${String(pathname).slice(0, 80)}`);
+  return pathname;
+}
+function parseMaybeJson(text) {
+  if (typeof text !== "string") return text;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+function joinPermitUrl(baseUrl, pathname) {
+  assertAllowedPermitPath(pathname);
+  const base = String(baseUrl || "").replace(/\/+$/, "");
+  const path7 = pathname.startsWith("/") ? pathname : `/${pathname}`;
+  return `${base}${path7}`;
+}
+async function readResponsePayload(response) {
+  const text = await response.text();
+  return parseMaybeJson(text);
+}
+var PERMIT_API_PATHS;
+var init_headers = __esm({
+  "src/v9/http/headers.mjs"() {
+    init_errors();
+    PERMIT_API_PATHS = Object.freeze(["/challenge", "/session", "/permit", "/captcha/refresh"]);
+  }
+});
+
+// src/v9/entry.mjs
+var entry_exports = {};
+__export(entry_exports, {
+  _test: () => _test,
+  acquirePermit: () => acquirePermit,
+  close: () => close,
+  configure: () => configure,
+  default: () => entry_default,
+  getStatus: () => getStatus
+});
+module.exports = __toCommonJS(entry_exports);
+var import_node_fs7 = __toESM(require("node:fs"), 1);
+var import_node_path6 = __toESM(require("node:path"), 1);
+init_errors();
+
+// src/v9/util.mjs
+var import_node_fs = __toESM(require("node:fs"), 1);
+var import_node_crypto = __toESM(require("node:crypto"), 1);
+function nowIso(now = Date.now()) {
+  return new Date(now).toISOString();
+}
+function sleep(ms, signal) {
+  if (!ms || ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason || new Error("aborted"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    function onAbort() {
+      clearTimeout(timer);
+      reject(signal.reason || new Error("aborted"));
+    }
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+function ensureDir(dir) {
+  import_node_fs.default.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+function hashSeed(input) {
+  const h = import_node_crypto.default.createHash("sha256").update(String(input)).digest();
+  return h.readUInt32LE(0) || 1;
+}
+function mulberry32(seed) {
+  let a = (typeof seed === "number" ? seed : hashSeed(seed)) >>> 0;
+  return function next() {
+    a = a + 1831565813 >>> 0;
+    let t = a;
+    t = Math.imul(t ^ t >>> 15, t | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+function pick(rng, list) {
+  return list[Math.floor(rng() * list.length) % list.length];
+}
+function withTimeout(promise, ms, label = "operation", signal) {
+  if (!ms || ms <= 0) return Promise.resolve(promise);
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  const abort = new Promise((_, reject) => {
+    if (signal?.aborted) reject(signal.reason || new Error("aborted"));
+    else signal?.addEventListener?.("abort", () => reject(signal.reason || new Error("aborted")), { once: true });
+  });
+  return Promise.race([Promise.resolve(promise), timeout, abort]).finally(() => clearTimeout(timer));
+}
+
+// src/v9/platform.mjs
+var import_node_fs2 = __toESM(require("node:fs"), 1);
+var import_node_path = __toESM(require("node:path"), 1);
+function detectPlatform({ env = process.env, nodePlatform = process.platform, arch = process.arch } = {}) {
+  let name;
+  if (env.FATRIS_PLATFORM) {
+    const forced = String(env.FATRIS_PLATFORM).toLowerCase();
+    name = forced.includes("termux") || forced === "android" ? "termux" : forced.includes("win") ? "windows" : "linux";
+  } else if (env.TERMUX_VERSION || String(env.PREFIX || "").includes("com.termux") || nodePlatform === "android") {
+    name = "termux";
+  } else if (nodePlatform === "win32") {
+    name = "windows";
+  } else {
+    name = "linux";
+  }
+  const isTermux = name === "termux";
+  return {
+    name,
+    label: name === "windows" ? "Windows" : isTermux ? "Termux (Android)" : "Linux",
+    arch: arch || "unknown",
+    nodePlatform,
+    isWindows: name === "windows",
+    isLinux: name === "linux",
+    isTermux,
+    simulated: Boolean(env.FATRIS_PLATFORM) || isTermux && nodePlatform !== "android",
+    extensionSupported: !isTermux,
+    headlessDefault: true,
+    notes: isTermux ? ["扩展已自动禁用（Termux 降级路径）", "Chromium 使用无头模式与 CDP", "系统脚本只构造最小请求头（content-type / authorization）"] : ["受控 Chrome/Chromium 实例 + CDP", "扩展 auto 模式：失败会明确降级为 CDP-only"]
+  };
+}
+function chromeExecutableCandidates({ platform, env = process.env } = {}) {
+  const p = typeof platform === "string" ? { name: platform } : platform;
+  const candidates = [];
+  if (env.FATRIS_CHROME_PATH) candidates.push(env.FATRIS_CHROME_PATH);
+  if (p.name === "windows") {
+    const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter(Boolean);
+    for (const root of roots) {
+      candidates.push(
+        import_node_path.default.join(root, "Google", "Chrome", "Application", "chrome.exe"),
+        import_node_path.default.join(root, "Google", "Chrome Beta", "Application", "chrome.exe"),
+        import_node_path.default.join(root, "Chromium", "Application", "chrome.exe")
+      );
+    }
+    for (const root of [env.PROGRAMFILES, env["PROGRAMFILES(X86)"]].filter(Boolean)) {
+      candidates.push(import_node_path.default.join(root, "Microsoft", "Edge", "Application", "msedge.exe"));
+    }
+  } else {
+    const prefix = env.PREFIX || "";
+    if (prefix) candidates.push(import_node_path.default.join(prefix, "bin", "chromium"), import_node_path.default.join(prefix, "bin", "chromium-browser"), import_node_path.default.join(prefix, "bin", "google-chrome"));
+    candidates.push(
+      "/usr/bin/chromium",
+      "/usr/bin/chromium-browser",
+      "/usr/bin/google-chrome",
+      "/usr/bin/google-chrome-stable",
+      "/snap/bin/chromium",
+      "/data/data/com.termux/files/usr/bin/chromium",
+      "/data/data/com.termux/files/usr/bin/chromium-browser",
+      "/data/data/com.termux/files/usr/bin/google-chrome"
+    );
+  }
+  return [...new Set(candidates)];
+}
+function findChromeExecutable({ platform = detectPlatform(), env = process.env, explicitPath = null, preferExtension = false } = {}) {
+  if (explicitPath) {
+    if (import_node_fs2.default.existsSync(explicitPath)) return explicitPath;
+    throw new Error(`指定的浏览器不存在：${explicitPath}`);
+  }
+  let candidates = chromeExecutableCandidates({ platform, env });
+  if (preferExtension && platform.name === "windows" && !env.FATRIS_CHROME_PATH) {
+    const isEdge = (c) => /msedge\.exe$/i.test(c);
+    candidates = [...candidates.filter(isEdge), ...candidates.filter((c) => !isEdge(c))];
+  }
+  for (const candidate of candidates) {
+    try {
+      if (import_node_fs2.default.existsSync(candidate) && import_node_fs2.default.statSync(candidate).isFile()) return candidate;
+    } catch {
+    }
+  }
+  return null;
+}
+function defaultExtensionDir({ cwd = process.cwd(), moduleDir = null } = {}) {
+  const candidates = [];
+  if (moduleDir) candidates.push(import_node_path.default.resolve(moduleDir, "..", "..", "extension"));
+  candidates.push(import_node_path.default.join(cwd, "extension"), import_node_path.default.join(cwd, "dist", "extension"));
+  for (const dir of candidates) {
+    try {
+      if (import_node_fs2.default.existsSync(import_node_path.default.join(dir, "manifest.json"))) return dir;
+    } catch {
+    }
+  }
+  return null;
+}
+
+// src/v9/entry.mjs
+init_headers();
+
+// src/v9/permit/client.mjs
+init_errors();
+
+// src/v9/chain/guards.mjs
+var import_ethers = require("ethers");
+function validatePermit(data, expected = {}) {
+  const fail = (code, message) => {
+    const err2 = new Error(message);
+    err2.code = code;
+    throw err2;
+  };
+  if (!data || typeof data !== "object" || !data.permit || typeof data.permit !== "object") {
+    fail("PERMIT_INVALID", "许可响应缺少 permit");
+  }
+  const p = data.permit;
+  const player = String(p.player || "");
+  if (!/^0x[0-9a-fA-F]{40}$/.test(player)) fail("PERMIT_INVALID", "许可 player 地址无效");
+  if (expected.wallet && player.toLowerCase() !== String(expected.wallet).toLowerCase()) {
+    fail("PERMIT_BINDING_MISMATCH", "许可 player 与请求钱包不一致");
+  }
+  const room = Number(p.room);
+  if (!Number.isInteger(room) || room < 0 || room > 255) fail("PERMIT_INVALID", "许可 room 无效");
+  if (expected.room != null && room !== Number(expected.room)) fail("PERMIT_BINDING_MISMATCH", "许可 room 与请求房间不一致");
+  const decimal = (v) => {
+    if (typeof v === "bigint") return v >= 0n ? v.toString() : null;
+    if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? String(v) : null;
+    if (typeof v === "string" && /^\d+$/.test(v)) return v;
+    return null;
+  };
+  const round = decimal(p.round);
+  const expiry = decimal(p.expiry);
+  const nonce = decimal(p.nonce);
+  if (round == null) fail("PERMIT_INVALID", "许可 round 不是非负十进制整数");
+  if (expiry == null) fail("PERMIT_INVALID", "许可 expiry 不是非负十进制整数");
+  if (nonce == null) fail("PERMIT_INVALID", "许可 nonce 不是非负十进制整数");
+  if (typeof data.signature !== "string" || !/^0x[0-9a-fA-F]+$/.test(data.signature) || data.signature.length <= 2 || data.signature.length % 2 !== 0) {
+    fail("PERMIT_INVALID", "许可 signature 格式无效");
+  }
+  if (expected.expectedRound != null && round !== String(expected.expectedRound)) {
+    fail("PERMIT_ROUND_MISMATCH", "许可 round 与当前链上 expectedRound 不一致");
+  }
+  const nowSec = expected.nowSec ?? Math.floor(Date.now() / 1e3);
+  if (BigInt(expiry) <= BigInt(nowSec)) fail("PERMIT_EXPIRED", "许可已过期");
+  return {
+    permit: { player, room, round, expiry, nonce },
+    signature: data.signature
+  };
+}
+
+// src/v9/captcha/parse.mjs
+init_errors();
+var IMAGE_DATA_URL_RE = /^data:image\/(png|jpe?g|gif|webp|bmp|svg\+xml);base64,([A-Za-z0-9+/=\s]+)$/i;
+var MAX_IMAGE_BYTES = 2 * 1024 * 1024;
+var MAX_DATA_URL_CHARS = 4 * 1024 * 1024;
+function parseCaptchaDetails(details) {
+  if (!details || typeof details !== "object" || Array.isArray(details)) {
+    throw new FatrisError("CAPTCHA_DETAILS_INVALID", "CAPTCHA_REQUIRED 缺少 details");
+  }
+  const rawUrl = details.imageDataUrl;
+  if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > MAX_DATA_URL_CHARS) {
+    throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码 imageDataUrl 缺失或过大");
+  }
+  const m = rawUrl.match(IMAGE_DATA_URL_RE);
+  if (!m) throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码 imageDataUrl 不是受支持的 base64 图片");
+  const mimeType = `image/${m[1].toLowerCase() === "jpg" ? "jpeg" : m[1].toLowerCase()}`;
+  const b64 = m[2].replace(/\s+/g, "");
+  if (b64.length === 0 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码 base64 数据无效");
+  }
+  let imageBytes;
+  try {
+    imageBytes = Buffer.from(b64, "base64");
+  } catch (err2) {
+    throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码图片解码失败", { cause: err2 });
+  }
+  if (imageBytes.length === 0 || imageBytes.length > MAX_IMAGE_BYTES) {
+    throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码图片为空或超过 2MB 限制");
+  }
+  if (typeof details.captchaId !== "string" && typeof details.captchaId !== "number") {
+    throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码 captchaId 缺失");
+  }
+  const captchaId = String(details.captchaId);
+  if (!captchaId || captchaId.length > 200) throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码 captchaId 无效");
+  if (typeof details.prompt !== "string" || details.prompt.length > 500) {
+    throw new FatrisError("CAPTCHA_DETAILS_INVALID", "验证码 prompt 缺失或过长");
+  }
+  return {
+    captchaId,
+    prompt: details.prompt,
+    imageDataUrl: `data:${mimeType};base64,${b64}`,
+    imageBytes,
+    mimeType,
+    byteLength: imageBytes.length
+  };
+}
+function normalizeCaptchaResponse(payload) {
+  if (payload == null) throw new FatrisError("CAPTCHA_REFRESH_INVALID", "刷新验证码返回为空");
+  const candidate = payload.details ?? payload.captcha ?? payload;
+  return parseCaptchaDetails(candidate);
+}
+function sanitizeCaptchaForState(challenge) {
+  return {
+    captchaId: challenge.captchaId,
+    prompt: challenge.prompt,
+    mimeType: challenge.mimeType,
+    byteLength: challenge.byteLength
+  };
+}
+function extensionForMime(mimeType) {
+  switch (mimeType) {
+    case "image/png":
+      return "png";
+    case "image/jpeg":
+      return "jpg";
+    case "image/gif":
+      return "gif";
+    case "image/webp":
+      return "webp";
+    case "image/bmp":
+      return "bmp";
+    case "image/svg+xml":
+      return "svg";
+    default:
+      return "img";
+  }
+}
+
+// src/v9/permit/client.mjs
+var DEFAULT_MAX_AUTH_RETRIES = 1;
+var EntryPermitClient = class {
+  constructor({ baseUrl, profilePaths = { challenge: "/challenge", session: "/session", permit: "/permit", captchaRefresh: "/captcha/refresh" }, walletAddress, wallet, transport, logger = null, maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES, clock = () => Date.now(), captchaManager = null, captchaRefreshBody = null } = {}) {
+    if (!baseUrl) throw new FatrisError("PERMIT_BASE_URL_REQUIRED", "缺少许可服务 baseUrl");
+    if (!walletAddress) throw new FatrisError("WALLET_REQUIRED", "缺少钱包地址");
+    if (!wallet || typeof wallet.signMessage !== "function") throw new FatrisError("WALLET_REQUIRED", "缺少可签名钱包适配器");
+    if (!transport || typeof transport.request !== "function") throw new FatrisError("PERMIT_TRANSPORT_REQUIRED", "缺少许可服务传输层");
+    this.baseUrl = String(baseUrl).replace(/\/+$/, "");
+    this.paths = profilePaths;
+    this.walletAddress = walletAddress;
+    this.wallet = wallet;
+    this.transport = transport;
+    this.logger = logger;
+    this.maxAuthRetries = maxAuthRetries;
+    this.clock = clock;
+    this.captchaManager = captchaManager;
+    this.captchaRefreshBody = typeof captchaRefreshBody === "function" ? captchaRefreshBody : null;
+    this.session = null;
+    this.metrics = { challenges: 0, sessions: 0, permitRequests: 0, sessionRefreshes: 0, captchas: 0 };
+  }
+  _clearSession(expected = null) {
+    if (!this.session) return;
+    if (expected && this.session.token !== expected.token) return;
+    this.session = null;
+  }
+  async _post(subPath, body, token = null) {
+    const response = await this.transport.request({ path: subPath, body, token });
+    if (!response || typeof response !== "object") throw new FatrisError("PERMIT_RESPONSE_INVALID", "许可服务没有返回响应");
+    const { status, body: payload } = response;
+    if (!(status >= 200 && status < 300)) throw parseApiError(status, payload);
+    if (payload == null || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new FatrisError("PERMIT_RESPONSE_INVALID", `许可服务 ${subPath} 返回了非对象 JSON（HTTP ${status}）`);
+    }
+    return payload;
+  }
+  async createChallenge() {
+    this.metrics.challenges++;
+    const data = await this._post(this.paths.challenge, { wallet: this.walletAddress });
+    if (typeof data.message !== "string" || data.message.length === 0 || data.message.length > 2e4) {
+      throw new FatrisError("CHALLENGE_RESPONSE_INVALID", "挑战响应缺少有效的 message");
+    }
+    this.logger?.info?.("permit_challenge", "已获取登录挑战", { messageLength: data.message.length });
+    return data.message;
+  }
+  async createSession() {
+    const message = await this.createChallenge();
+    let signature;
+    try {
+      signature = await this.wallet.signMessage(message);
+    } catch (err2) {
+      if (err2?.code) throw err2;
+      throw new FatrisError("SIGN_FAILED", "登录消息签名失败", { cause: err2 });
+    }
+    if (typeof signature !== "string" || !/^0x[0-9a-fA-F]+$/.test(signature)) {
+      throw new FatrisError("SIGNATURE_INVALID", "钱包返回的签名格式无效");
+    }
+    const data = await this._post(this.paths.session, { wallet: this.walletAddress, signature });
+    if (typeof data.token !== "string" || data.token.length < 8) {
+      throw new FatrisError("SESSION_RESPONSE_INVALID", "会话响应缺少有效的 token");
+    }
+    this.metrics.sessions++;
+    const rawExpiresAt = Number(data.expiresAt);
+    const expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 && rawExpiresAt < 1e12 ? rawExpiresAt * 1e3 : rawExpiresAt;
+    this.session = { token: data.token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
+    this.logger?.info?.("permit_session", "已换取 Bearer 会话", { expiresAt: this.session.expiresAt });
+    return { token: this.session.token, expiresAt: this.session.expiresAt };
+  }
+  async ensureSession() {
+    if (this.session && this.session.expiresAt && this.session.expiresAt - 6e4 > this.clock()) return { ...this.session };
+    this.session = null;
+    return this.createSession();
+  }
+  async refreshCaptcha(token, room = null) {
+    const body = this.captchaRefreshBody && room != null ? this.captchaRefreshBody(Number(room)) : {};
+    const data = await this._post(this.paths.captchaRefresh, body, token);
+    return normalizeCaptchaResponse(data);
+  }
+  /**
+   * Full official flow: challenge -> personal_sign -> session -> permit (with bounded captcha fallback).
+   * A replayed login signature is never reused: SESSION_EXPIRED triggers at most maxAuthRetries
+   * fresh challenge+signature pairs. CHALLENGE_EXPIRED is surfaced as a terminal error.
+   */
+  async getPermit(room, { captchaManager = this.captchaManager } = {}) {
+    const roomNumber = Number(room);
+    if (!Number.isInteger(roomNumber) || roomNumber < 0 || roomNumber > 255) throw new FatrisError("ROOM_INVALID", "房间号无效");
+    let authRetries = 0;
+    for (; ; ) {
+      const session = await this.ensureSession();
+      try {
+        try {
+          this.metrics.permitRequests++;
+          const data = await this._post(this.paths.permit, { room: roomNumber }, session.token);
+          const valid = validatePermit(data, { wallet: this.walletAddress, room: roomNumber });
+          this.logger?.info?.("permit_issued", "一次性入场许可已签发", { room: roomNumber, round: valid.permit.round, expiry: valid.permit.expiry });
+          return data;
+        } catch (err2) {
+          if (err2?.code === "CAPTCHA_REQUIRED" || err2?.code === "CAPTCHA_FAILED") {
+            this.metrics.captchas++;
+            if (!captchaManager) throw err2;
+            let details;
+            try {
+              details = parseCaptchaDetails(err2.details);
+            } catch {
+              details = await this.refreshCaptcha(session.token, roomNumber);
+            }
+            this.logger?.warn?.("permit_captcha_required", "POST /permit 返回 CAPTCHA_REQUIRED", { room: roomNumber, prompt: details.prompt, imageBytes: details.byteLength });
+            return await captchaManager.solve(details, {
+              refresh: async () => this.refreshCaptcha(session.token, roomNumber),
+              submit: async (answer) => {
+                this.metrics.permitRequests++;
+                const payload = await this._post(this.paths.permit, { room: roomNumber, captchaId: answer.captchaId, captchaAnswer: answer.captchaAnswer }, session.token);
+                const valid = validatePermit(payload, { wallet: this.walletAddress, room: roomNumber });
+                this.logger?.info?.("permit_issued", "验证码通过后一次性许可已签发", { room: roomNumber, round: valid.permit.round, expiry: valid.permit.expiry });
+                return payload;
+              }
+            });
+          }
+          throw err2;
+        }
+      } catch (err2) {
+        if (isSessionExpired(err2) && authRetries < this.maxAuthRetries) {
+          authRetries++;
+          this.metrics.sessionRefreshes++;
+          this._clearSession(session);
+          this.logger?.warn?.("permit_session_expired", "会话过期，使用全新挑战重新认证后仅重试一次", { retry: authRetries });
+          continue;
+        }
+        throw err2;
+      }
+    }
+  }
+  /** Build a permit-independent login session for reverse-order checks/tests. */
+  async authenticate() {
+    this._clearSession();
+    return this.createSession();
+  }
+  destroy() {
+    this._clearSession();
+  }
+};
+function createNodeTransport({ baseUrl, fetchImpl = fetch, timeoutMs = 2e4, headersBuilder = null } = {}) {
+  const base = String(baseUrl).replace(/\/+$/, "");
+  return {
+    kind: "node",
+    async request({ path: path7, body, token = null }) {
+      const headers = headersBuilder ? headersBuilder({ path: path7, body, token }) : (await Promise.resolve().then(() => (init_headers(), headers_exports))).buildMinimalHeaders({ token });
+      let response;
+      try {
+        response = await fetchImpl(`${base}${path7}`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body ?? {}),
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+      } catch (err2) {
+        throw new FatrisError("PERMIT_NETWORK_ERROR", `许可服务网络错误：${err2.message}`, { cause: err2, retryable: true });
+      }
+      const text = await response.text();
+      let payload = text;
+      try {
+        payload = text ? JSON.parse(text) : {};
+      } catch {
+      }
+      return { status: response.status, body: payload };
+    }
+  };
+}
+
+// src/v9/captcha/manager.mjs
+init_errors();
+var CaptchaManager = class {
+  constructor({ config, logger = null, sleepFn = sleep, nowFn = Date.now, onState = null, strategy = null } = {}) {
+    this.config = config;
+    this.captcha = config.captcha;
+    this.logger = logger;
+    this.sleepFn = sleepFn;
+    this.nowFn = nowFn;
+    this.onState = onState;
+    this.strategy = strategy;
+    this.state = {
+      attempts: 0,
+      lastStatus: "idle",
+      pausedUntil: null,
+      pauseReason: null,
+      lastAttemptAt: null,
+      lastChallenge: null
+    };
+  }
+  snapshot() {
+    return { ...this.state, lastChallenge: this.state.lastChallenge ? { ...this.state.lastChallenge } : null };
+  }
+  _publish(patch) {
+    this.state = { ...this.state, ...patch };
+    try {
+      this.onState?.(this.snapshot());
+    } catch {
+    }
+    return this.snapshot();
+  }
+  _emit(level, event, message, fields = {}) {
+    this.logger?.[level]?.(event, message, fields);
+  }
+  _backoffMs(attempt) {
+    return Math.min(this.captcha.maxBackoffMs, this.captcha.backoffBaseMs * 2 ** Math.max(0, attempt - 1));
+  }
+  _pause(reason, message) {
+    const pausedUntil = this.nowFn() + this.captcha.pauseMs;
+    this._publish({ lastStatus: "paused", pausedUntil, pauseReason: reason, lastAttemptAt: nowIso(this.nowFn()) });
+    this._emit("warn", "captcha_paused", message, { reason, attempts: this.state.attempts, pausedUntil });
+    const err2 = new CaptchaPausedError(message, { attempts: this.state.attempts, pausedUntil, reason });
+    throw err2;
+  }
+  /**
+   * Run bounded captcha handling. `refresh()` returns fresh parsed challenge data.
+   * `submit({captchaId,captchaAnswer})` must return the permit or throw CAPTCHA_REQUIRED.
+   * Answers stay in this call stack and are never logged, published, or persisted.
+   */
+  async solve(details, { strategy = this.strategy, refresh, submit } = {}) {
+    if (!strategy || typeof strategy.solve !== "function") throw new FatrisError("CAPTCHA_STRATEGY_INVALID", "验证码策略无效");
+    if (typeof refresh !== "function" || typeof submit !== "function") throw new FatrisError("CAPTCHA_FLOW_INVALID", "验证码流程缺少 refresh/submit");
+    let challenge = parseCaptchaDetails(details);
+    const startedAt = this.nowFn();
+    if (this.state.pausedUntil && Number(this.state.pausedUntil) > startedAt) {
+      throw new CaptchaPausedError("实例仍在验证码暂停窗口内", { attempts: this.state.attempts, pausedUntil: Number(this.state.pausedUntil), reason: this.state.pauseReason || "paused" });
+    }
+    this._publish({ pausedUntil: null, pauseReason: null, lastStatus: "active", lastChallenge: sanitizeCaptchaForState(challenge) });
+    this._emit("info", "captcha_presented", "收到官方验证码挑战，进入有界兜底流程", { attempt: 1, maxAttempts: this.captcha.maxAttempts, prompt: challenge.prompt, imageBytes: challenge.byteLength });
+    for (let attempt = 1; attempt <= this.captcha.maxAttempts; attempt++) {
+      this._publish({ attempts: attempt, lastStatus: "waiting", lastAttemptAt: nowIso(this.nowFn()), lastChallenge: sanitizeCaptchaForState(challenge) });
+      let answer = null;
+      try {
+        const decision = await strategy.solve({ challenge, attempt, maxAttempts: this.captcha.maxAttempts, refresh });
+        if (decision && typeof decision === "object" && decision.action === "refresh") {
+          try {
+            challenge = await refresh();
+            this._publish({ lastStatus: "refreshed", lastChallenge: sanitizeCaptchaForState(challenge) });
+            this._emit("info", "captcha_refreshed", "验证码已换图", { attempt, imageBytes: challenge.byteLength });
+          } catch (err2) {
+            this._emit("warn", "captcha_refresh_failed", "验证码换图失败", { attempt, error: err2.code || err2.message });
+            this._publish({ lastStatus: "refresh_failed" });
+          }
+          if (attempt < this.captcha.maxAttempts) await this._waitBackoff(attempt);
+          continue;
+        }
+        if (decision && typeof decision === "object" && decision.action === "cancel") {
+          this._pause("user_cancelled", "用户取消了验证码输入，实例已暂停");
+        }
+        answer = typeof decision === "string" ? { captchaAnswer: decision } : decision;
+        if (!answer || typeof answer.captchaAnswer !== "string" || answer.captchaAnswer.trim() === "") {
+          throw new FatrisError("CAPTCHA_ANSWER_INVALID", "验证码答案为空白");
+        }
+        if (answer.captchaId != null && String(answer.captchaId) !== challenge.captchaId) {
+          throw new FatrisError("CAPTCHA_ID_MISMATCH", "验证码 captchaId 不匹配，拒绝提交");
+        }
+        const captchaAnswer = answer.captchaAnswer.trim();
+        if (captchaAnswer.length > 200) throw new FatrisError("CAPTCHA_ANSWER_INVALID", "验证码答案过长");
+        const result = await submit({ captchaId: challenge.captchaId, captchaAnswer });
+        this._publish({ lastStatus: "accepted", pausedUntil: null, pauseReason: null });
+        this._emit("info", "captcha_accepted", "验证码校验通过，许可已签发", { attempt });
+        return result;
+      } catch (err2) {
+        if (err2?.code === "SESSION_EXPIRED" || err2?.code === "CHALLENGE_EXPIRED") throw err2;
+        if (err2?.code === "CAPTCHA_REQUIRED") {
+          this._publish({ lastStatus: "rejected" });
+          this._emit("warn", "captcha_rejected", "验证码未通过，准备有界重试", { attempt, maxAttempts: this.captcha.maxAttempts });
+          if (attempt >= this.captcha.maxAttempts) break;
+          let nextChallenge = null;
+          try {
+            if (err2.details) nextChallenge = parseCaptchaDetails(err2.details);
+          } catch {
+          }
+          if (this.captcha.refreshBeforeRetry || !nextChallenge) {
+            try {
+              nextChallenge = await refresh();
+              this._emit("info", "captcha_refreshed", "重试前已换图", { attempt: attempt + 1 });
+            } catch (refreshErr) {
+              this._emit("warn", "captcha_refresh_failed", "重试前换图失败", { attempt: attempt + 1, error: refreshErr.code || refreshErr.message });
+            }
+          }
+          if (nextChallenge) challenge = nextChallenge;
+          this._publish({ lastChallenge: sanitizeCaptchaForState(challenge) });
+          await this._waitBackoff(attempt);
+          continue;
+        }
+        if (err2?.code === "MANUAL_UNAVAILABLE") {
+          this._pause("manual_unavailable", "当前无人工输入通道，实例已暂停而非卡死");
+        }
+        if (err2?.code === "CAPTCHA_STRATEGY_DISABLED") {
+          this._pause("disabled", "验证码兜底已禁用，实例已暂停而非无限重试");
+        }
+        if (err2?.code === "USER_REJECTED" || err2?.code === "USER_CANCELLED") {
+          this._pause("user_cancelled", "用户取消，实例已暂停");
+        }
+        this._publish({ lastStatus: "attempt_failed" });
+        this._emit("warn", "captcha_attempt_failed", "验证码处理尝试失败", { attempt, maxAttempts: this.captcha.maxAttempts, errorCode: err2?.code || "ERROR", error: String(err2?.message || "").slice(0, 180) });
+        if (attempt >= this.captcha.maxAttempts) break;
+        try {
+          challenge = await refresh();
+          this._publish({ lastChallenge: sanitizeCaptchaForState(challenge) });
+        } catch (refreshErr) {
+          this._emit("warn", "captcha_refresh_failed", "失败后换图未成功", { attempt: attempt + 1, error: refreshErr.code || refreshErr.message });
+        }
+        await this._waitBackoff(attempt);
+      }
+    }
+    this._pause("max_attempts", `验证码在 ${this.captcha.maxAttempts} 次尝试后仍未通过，实例已暂停`);
+  }
+  async _waitBackoff(attempt) {
+    const ms = this._backoffMs(attempt);
+    this._emit("info", "captcha_backoff", "验证码重试退避", { attempt, backoffMs: ms });
+    await this.sleepFn(ms);
+  }
+};
+
+// src/v9/captcha/strategies.mjs
+var import_node_fs3 = __toESM(require("node:fs"), 1);
+var import_node_path2 = __toESM(require("node:path"), 1);
+var import_node_crypto2 = __toESM(require("node:crypto"), 1);
+var import_promises = __toESM(require("node:readline/promises"), 1);
+var import_node_child_process = require("node:child_process");
+init_errors();
+function writeCaptchaTemp(challenge, tmpDir, prefix = "captcha") {
+  ensureDir(tmpDir);
+  const file = import_node_path2.default.join(tmpDir, `${prefix}-${import_node_crypto2.default.randomBytes(8).toString("hex")}.${extensionForMime(challenge.mimeType)}`);
+  import_node_fs3.default.writeFileSync(file, challenge.imageBytes, { mode: 384 });
+  return file;
+}
+function removeCaptchaTemp(file) {
+  try {
+    import_node_fs3.default.rmSync(file, { force: true });
+  } catch {
+  }
+}
+function createManualStrategy({ broker = null, tty = Boolean(process.stdin.isTTY && process.stdout.isTTY), tmpDir, promptImpl = null, write = (s) => process.stdout.write(s), timeoutMs = 18e4 } = {}) {
+  return {
+    name: "manual",
+    async solve({ challenge }) {
+      if (broker) {
+        const res = await broker.request({
+          captchaId: challenge.captchaId,
+          prompt: challenge.prompt,
+          imageDataUrl: challenge.imageDataUrl,
+          timeoutMs
+        });
+        return res;
+      }
+      if (!tty) throw new FatrisError("MANUAL_UNAVAILABLE", "验证码需要人工输入，但当前不是交互终端；请使用本地管理面板或配置其他兜底策略");
+      const file = writeCaptchaTemp(challenge, tmpDir, "manual");
+      try {
+        write(`
+[验证码] ${challenge.prompt}
+[验证码] 图片已保存到：${file}
+[验证码] 不会记录你的输入；输入 r 换图，q 取消。
+`);
+        const ask = promptImpl || defaultPrompt;
+        const raw = (await ask("验证码答案: ")).trim();
+        if (raw.toLowerCase() === "r" || raw.toLowerCase() === "refresh") return { action: "refresh" };
+        if (raw.toLowerCase() === "q" || raw.toLowerCase() === "cancel" || raw === "") return { action: "cancel" };
+        return { captchaId: challenge.captchaId, captchaAnswer: raw };
+      } finally {
+        removeCaptchaTemp(file);
+      }
+    }
+  };
+}
+async function defaultPrompt(question) {
+  const rl = import_promises.default.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
+  try {
+    return await rl.question(question);
+  } finally {
+    rl.close();
+  }
+}
+function createLocalCommandStrategy({ command, args = [], timeoutMs = 45e3, tmpDir, logger = null }) {
+  return {
+    name: "local-command",
+    async solve({ challenge }) {
+      if (!command) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "未配置本地识别命令");
+      const file = writeCaptchaTemp(challenge, tmpDir, "ocr");
+      try {
+        const finalArgs = args.length ? args.map((a) => String(a).replaceAll("{image}", file)) : [file];
+        if (args.length && !args.some((a) => String(a).includes("{image}"))) finalArgs.push(file);
+        const output = await runCommand(command, finalArgs, timeoutMs);
+        const answer = output.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).at(-1) || "";
+        if (!answer) throw new FatrisError("CAPTCHA_SOLVER_EMPTY", "本地识别命令没有输出答案");
+        if (answer.length > 200) throw new FatrisError("CAPTCHA_ANSWER_INVALID", "本地识别输出过长");
+        logger?.info?.("captcha_local_command", "本地识别命令完成", { exitOk: true, answerLength: answer.length });
+        return { captchaId: challenge.captchaId, captchaAnswer: answer };
+      } finally {
+        removeCaptchaTemp(file);
+      }
+    }
+  };
+}
+function runCommand(command, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    let child;
+    try {
+      child = (0, import_node_child_process.spawn)(command, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    } catch (err2) {
+      reject(new FatrisError("CAPTCHA_SOLVER_FAILED", `无法启动本地识别命令：${err2.message}`, { cause: err2 }));
+      return;
+    }
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(value);
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {
+      }
+      finish(reject, new FatrisError("CAPTCHA_SOLVER_TIMEOUT", `本地识别命令超时（${timeoutMs}ms）`));
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout.on("data", (d) => {
+      stdout += d.toString("utf8");
+      if (stdout.length > 8192) stdout = stdout.slice(0, 8192);
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString("utf8");
+      if (stderr.length > 2048) stderr = stderr.slice(0, 2048);
+    });
+    child.on("error", (err2) => finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `本地识别命令失败：${err2.message}`, { cause: err2 })));
+    child.on("close", (code) => {
+      if (code === 0) finish(resolve, stdout);
+      else finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `本地识别命令退出码 ${code}`, { details: { exitCode: code } }));
+    });
+  });
+}
+function createExternalStrategy({ endpoint, apiKeyEnv, allowExternalSolving = false, timeoutMs = 3e4, fetchImpl = fetch, env = process.env }) {
+  return {
+    name: "external",
+    async solve({ challenge }) {
+      if (!allowExternalSolving) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "外部验证码求解未显式启用");
+      if (!endpoint) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "未配置外部验证码求解地址");
+      const apiKey = apiKeyEnv ? env[apiKeyEnv] : "";
+      let res;
+      try {
+        res = await fetchImpl(endpoint, {
+          method: "POST",
+          headers: { "content-type": "application/json", ...apiKey ? { authorization: `Bearer ${apiKey}` } : {} },
+          body: JSON.stringify({ imageDataUrl: challenge.imageDataUrl, captchaId: challenge.captchaId, prompt: challenge.prompt }),
+          signal: AbortSignal.timeout(timeoutMs)
+        });
+      } catch (err2) {
+        throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", `外部求解请求失败：${err2.message}`, { cause: err2 });
+      }
+      let body;
+      try {
+        body = await res.json();
+      } catch {
+        throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", "外部求解返回不是 JSON");
+      }
+      if (!res.ok) throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", `外部求解返回 HTTP ${res.status}`);
+      const answer = body?.answer ?? body?.captchaAnswer;
+      if (typeof answer !== "string" || !answer.trim()) throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", "外部求解没有返回 answer");
+      return { captchaId: challenge.captchaId, captchaAnswer: answer.trim() };
+    }
+  };
+}
+function createDisabledStrategy() {
+  return { name: "disabled", async solve() {
+    throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "验证码兜底已禁用");
+  } };
+}
+
+// src/v9/wallet/adapters.mjs
+var import_ethers2 = require("ethers");
+init_errors();
+var LocalWalletAdapter = class {
+  constructor({ privateKey, wallet = null }) {
+    this.kind = "local";
+    this._wallet = wallet || new import_ethers2.Wallet(privateKey);
+    this.address = this._wallet.address;
+    this.metrics = { signatures: 0, totalSignMs: 0 };
+  }
+  async signMessage(message) {
+    const started = Date.now();
+    const signature = await this._wallet.signMessage(String(message));
+    this.metrics.signatures++;
+    this.metrics.totalSignMs += Date.now() - started;
+    return signature;
+  }
+  getSigner() {
+    return this._wallet;
+  }
+};
+
+// src/v9/environment/profiles.mjs
+init_errors();
+var LOCALE_TIMEZONES = Object.freeze({
+  "en-US": ["America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles"],
+  "en-GB": ["Europe/London"],
+  "zh-CN": ["Asia/Shanghai"],
+  "zh-TW": ["Asia/Taipei"],
+  "ja-JP": ["Asia/Tokyo"],
+  "ko-KR": ["Asia/Seoul"],
+  "es-ES": ["Europe/Madrid"],
+  "de-DE": ["Europe/Berlin", "Europe/Vienna"],
+  "fr-FR": ["Europe/Paris", "Europe/Brussels"],
+  "pt-BR": ["America/Sao_Paulo"],
+  "tr-TR": ["Europe/Istanbul"],
+  "vi-VN": ["Asia/Ho_Chi_Minh"],
+  "id-ID": ["Asia/Jakarta"],
+  "ru-RU": ["Europe/Moscow", "Asia/Almaty"]
+});
+var GPU_TIERS = Object.freeze({
+  software: { vendor: "Google Inc. (Google)", renderer: "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)" },
+  low: { vendor: "Google Inc. (Intel)", renderer: "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0, D3D11)" },
+  mid: { vendor: "Google Inc. (Intel)", renderer: "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)" },
+  high: { vendor: "Google Inc. (NVIDIA)", renderer: "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)" }
+});
+var WINDOWS_SCREENS = [
+  { screen: { width: 1366, height: 768 }, viewport: { width: 1366, height: 657 }, deviceScaleFactor: 1 },
+  { screen: { width: 1536, height: 864 }, viewport: { width: 1536, height: 738 }, deviceScaleFactor: 1.25 },
+  { screen: { width: 1920, height: 1080 }, viewport: { width: 1536, height: 730 }, deviceScaleFactor: 1.25 },
+  { screen: { width: 1920, height: 1080 }, viewport: { width: 1920, height: 955 }, deviceScaleFactor: 1 },
+  { screen: { width: 2560, height: 1440 }, viewport: { width: 2560, height: 1315 }, deviceScaleFactor: 1 },
+  { screen: { width: 1440, height: 900 }, viewport: { width: 1440, height: 780 }, deviceScaleFactor: 1 }
+];
+var LINUX_SCREENS = [
+  { screen: { width: 1366, height: 768 }, viewport: { width: 1366, height: 650 }, deviceScaleFactor: 1 },
+  { screen: { width: 1920, height: 1080 }, viewport: { width: 1920, height: 950 }, deviceScaleFactor: 1 },
+  { screen: { width: 2560, height: 1440 }, viewport: { width: 2560, height: 1320 }, deviceScaleFactor: 1 },
+  { screen: { width: 1536, height: 864 }, viewport: { width: 1536, height: 760 }, deviceScaleFactor: 1.25 }
+];
+var TERMUX_SCREEN = { screen: { width: 1280, height: 720 }, viewport: { width: 1280, height: 660 }, deviceScaleFactor: 1 };
+var HARDWARE = {
+  windows: [
+    { tier: "low", hardwareConcurrency: 4, deviceMemory: 8, gpu: "low", cpuThrottle: 2 },
+    { tier: "mid", hardwareConcurrency: 8, deviceMemory: 8, gpu: "mid", cpuThrottle: 1 },
+    { tier: "mid", hardwareConcurrency: 12, deviceMemory: 16, gpu: "mid", cpuThrottle: 1 },
+    { tier: "high", hardwareConcurrency: 16, deviceMemory: 16, gpu: "high", cpuThrottle: 1 }
+  ],
+  linux: [
+    { tier: "low", hardwareConcurrency: 4, deviceMemory: 8, gpu: "low", cpuThrottle: 2 },
+    { tier: "mid", hardwareConcurrency: 8, deviceMemory: 8, gpu: "mid", cpuThrottle: 1 },
+    { tier: "high", hardwareConcurrency: 16, deviceMemory: 16, gpu: "high", cpuThrottle: 1 }
+  ],
+  termux: [
+    { tier: "low", hardwareConcurrency: 8, deviceMemory: 8, gpu: "software", cpuThrottle: 2 },
+    { tier: "mid", hardwareConcurrency: 8, deviceMemory: 8, gpu: "software", cpuThrottle: 1 }
+  ]
+};
+function normalizePlatformName(value) {
+  const s = String(value || "").toLowerCase();
+  if (s.includes("termux") || s === "android") return "termux";
+  if (s === "win32" || s.includes("windows")) return "windows";
+  return "linux";
+}
+function buildUserAgent({ kind, platform, chromeMajor }) {
+  const major = Number(chromeMajor) || 0;
+  if (!(major >= 100 && major < 300)) throw new FatrisError("BROWSER_VERSION_UNKNOWN", `无法构造自洽 UA：浏览器主版本 ${chromeMajor}`);
+  const base = `AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
+  if (kind === "windows") return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) ${base}`;
+  if (kind === "termux") return `Mozilla/5.0 (X11; Linux aarch64) ${base}`;
+  return `Mozilla/5.0 (X11; Linux x86_64) ${base}`;
+}
+function createEnvironmentProfile({ seed = "fatris", platform = "linux", chromeMajor = 157, index = 0, overrides = {}, headless = true } = {}) {
+  const kind = normalizePlatformName(platform);
+  const rng = mulberry32(`${seed}:${kind}:${index}`);
+  const locale = pick(rng, Object.keys(LOCALE_TIMEZONES));
+  const timezone = pick(rng, LOCALE_TIMEZONES[locale]);
+  let screenSpec;
+  let hardware;
+  let platformToken;
+  let platformLabel;
+  let cpuThrottleDefault;
+  if (kind === "windows") {
+    screenSpec = pick(rng, WINDOWS_SCREENS);
+    hardware = pick(rng, HARDWARE.windows);
+    platformToken = "Win32";
+    platformLabel = "Windows";
+    cpuThrottleDefault = hardware.cpuThrottle;
+  } else if (kind === "termux") {
+    screenSpec = TERMUX_SCREEN;
+    hardware = pick(rng, HARDWARE.termux);
+    platformToken = "Linux aarch64";
+    platformLabel = "Linux";
+    cpuThrottleDefault = hardware.cpuThrottle;
+  } else {
+    screenSpec = pick(rng, LINUX_SCREENS);
+    hardware = pick(rng, HARDWARE.linux);
+    platformToken = "Linux x86_64";
+    platformLabel = "Linux";
+    cpuThrottleDefault = hardware.cpuThrottle;
+  }
+  const touch = kind === "windows" && hardware.tier !== "low" ? rng() < 0.4 : false;
+  const maxTouchPoints = touch ? 10 : 0;
+  const gpu = GPU_TIERS[hardware.gpu];
+  const base = {
+    id: `${kind}-${hardware.tier}-${locale}-${index}`,
+    kind,
+    platform: platformToken,
+    platformLabel,
+    architecture: kind === "termux" ? "arm" : "x86",
+    userAgent: buildUserAgent({ kind, platform: platformToken, chromeMajor }),
+    chromeMajor: Number(chromeMajor),
+    locale,
+    timezone,
+    viewport: { ...screenSpec.viewport },
+    screen: { ...screenSpec.screen },
+    deviceScaleFactor: screenSpec.deviceScaleFactor,
+    hasTouch: touch,
+    mobile: false,
+    maxTouchPoints,
+    hardwareConcurrency: hardware.hardwareConcurrency,
+    deviceMemory: hardware.deviceMemory,
+    hardwareTier: hardware.tier,
+    gpuTier: hardware.gpu,
+    webglVendor: gpu.vendor,
+    webglRenderer: gpu.renderer,
+    cpuThrottle: cpuThrottleDefault,
+    canvasSeed: Math.floor(rng() * 2147483647),
+    headless: Boolean(headless),
+    source: "deterministic-coherent-profile"
+  };
+  const merged = { ...base, ...overrides || {} };
+  if (overrides?.viewport) merged.viewport = { ...overrides.viewport };
+  if (overrides?.screen) merged.screen = { ...overrides.screen };
+  merged.id = overrides?.id || base.id;
+  merged.chromeMajor = Number(chromeMajor);
+  merged.userAgent = overrides?.userAgent || buildUserAgent({ kind, platform: merged.platform || platformToken, chromeMajor });
+  const checked = validateEnvironmentProfile(merged, { chromeMajor });
+  if (!checked.ok) throw new FatrisError("ENVIRONMENT_INVALID", `环境画像自洽校验失败：${checked.errors.join("; ")}`);
+  return merged;
+}
+function validateEnvironmentProfile(env, { chromeMajor = env?.chromeMajor } = {}) {
+  const errors = [];
+  if (!env || typeof env !== "object") return { ok: false, errors: ["profile must be object"] };
+  const kind = normalizePlatformName(env.kind);
+  if (!["windows", "linux", "termux"].includes(kind)) errors.push("kind must be windows/linux/termux");
+  if (env.kind !== kind) errors.push("kind must be normalized");
+  const major = Number(chromeMajor);
+  if (!(major >= 100 && major < 300)) errors.push("chromeMajor unavailable");
+  if (typeof env.userAgent !== "string" || !env.userAgent.includes(`Chrome/${major}.`)) errors.push("UA Chrome major must match actual browser");
+  if (env.chromeMajor !== major) errors.push("chromeMajor mismatch");
+  if (kind === "windows" && (!env.userAgent.includes("Windows NT 10.0; Win64; x64") || env.platform !== "Win32")) errors.push("Windows UA/platform mismatch");
+  if (kind === "linux" && (!env.userAgent.includes("X11; Linux x86_64") || env.platform !== "Linux x86_64")) errors.push("Linux UA/platform mismatch");
+  if (kind === "termux" && (!env.userAgent.includes("X11; Linux aarch64") || env.platform !== "Linux aarch64")) errors.push("Termux UA/platform mismatch");
+  if (!Object.hasOwn(LOCALE_TIMEZONES, env.locale)) errors.push("locale not in supported pool");
+  else if (!LOCALE_TIMEZONES[env.locale].includes(env.timezone)) errors.push("timezone not coherent with locale");
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: env.timezone });
+  } catch {
+    errors.push("timezone is not a valid IANA zone");
+  }
+  for (const key of ["viewport", "screen"]) {
+    const d = env[key];
+    if (!d || !Number.isInteger(d.width) || !Number.isInteger(d.height) || d.width < 800 || d.height < 500 || d.width > 1e4 || d.height > 1e4) {
+      errors.push(`${key} dimensions invalid`);
+    }
+  }
+  if (env.viewport && env.screen) {
+    if (env.viewport.width > env.screen.width) errors.push("viewport wider than screen");
+    if (env.viewport.height > env.screen.height) errors.push("viewport taller than screen");
+  }
+  if (![1, 1.25, 1.5, 2].includes(env.deviceScaleFactor)) errors.push("deviceScaleFactor not in coherent set");
+  if (typeof env.hasTouch !== "boolean") errors.push("hasTouch must be boolean");
+  if (env.hasTouch !== Number(env.maxTouchPoints) > 0) errors.push("hasTouch/maxTouchPoints mismatch");
+  if (!(Number.isInteger(env.maxTouchPoints) && env.maxTouchPoints >= 0 && env.maxTouchPoints <= 10)) errors.push("maxTouchPoints invalid");
+  if (![2, 4, 8, 12, 16, 32].includes(env.hardwareConcurrency)) errors.push("hardwareConcurrency invalid");
+  if (![2, 4, 8, 16].includes(env.deviceMemory)) errors.push("deviceMemory invalid");
+  if (env.mobile !== false) errors.push("mobile must be false for supported desktop/Termux builds");
+  if (env.gpuTier && !Object.hasOwn(GPU_TIERS, env.gpuTier)) errors.push("gpuTier invalid");
+  if (env.gpuTier && GPU_TIERS[env.gpuTier]) {
+    if (env.webglVendor !== GPU_TIERS[env.gpuTier].vendor || env.webglRenderer !== GPU_TIERS[env.gpuTier].renderer) errors.push("WebGL strings inconsistent with gpuTier");
+  }
+  if (!(env.cpuThrottle >= 1 && env.cpuThrottle <= 4)) errors.push("cpuThrottle must be 1-4");
+  if ((env.hardwareTier === "low" || env.hardwareTier === "termux") && env.cpuThrottle <= 1) errors.push("low tier must not claim full-speed CPU");
+  if (kind === "termux" && env.gpuTier !== "software") errors.push("Termux headless GPU must be declared software");
+  if (env.headless !== true && kind === "termux") errors.push("Termux must be headless");
+  return { ok: errors.length === 0, errors };
+}
+function buildEnvironmentInitScript(env) {
+  const e = JSON.stringify({
+    deviceMemory: env.deviceMemory,
+    hardwareConcurrency: env.hardwareConcurrency,
+    webglVendor: env.webglVendor,
+    webglRenderer: env.webglRenderer,
+    maxTouchPoints: env.maxTouchPoints
+  });
+  return `(() => {
+  const P = ${e};
+  try { Object.defineProperty(Navigator.prototype, 'deviceMemory', { get: () => P.deviceMemory, configurable: true }); } catch {}
+  try { Object.defineProperty(Navigator.prototype, 'hardwareConcurrency', { get: () => P.hardwareConcurrency, configurable: true }); } catch {}
+  try { Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { get: () => P.maxTouchPoints, configurable: true }); } catch {}
+  const patch = (proto) => {
+    if (!proto || !proto.getParameter) return;
+    const original = proto.getParameter;
+    proto.getParameter = function (param) {
+      if (param === 37445) return P.webglVendor;
+      if (param === 37446) return P.webglRenderer;
+      return original.call(this, param);
+    };
+  };
+  try { patch(window.WebGLRenderingContext && WebGLRenderingContext.prototype); } catch {}
+  try { patch(window.WebGL2RenderingContext && WebGL2RenderingContext.prototype); } catch {}
+})();`;
+}
+
+// src/v9/browser/launcher.mjs
+var import_node_fs5 = __toESM(require("node:fs"), 1);
+var import_node_os = __toESM(require("node:os"), 1);
+var import_node_path4 = __toESM(require("node:path"), 1);
+var import_node_child_process2 = require("node:child_process");
+
+// src/v9/browser/cdp.mjs
+var import_ws = __toESM(require("ws"), 1);
+var import_node_events = require("node:events");
+init_errors();
+var CDPConnection = class extends import_node_events.EventEmitter {
+  constructor(wsUrl, { connectTimeoutMs = 15e3 } = {}) {
+    super();
+    this.wsUrl = wsUrl;
+    this.connectTimeoutMs = connectTimeoutMs;
+    this.ws = null;
+    this.nextId = 1;
+    this.pending = /* @__PURE__ */ new Map();
+    this.closed = false;
+  }
+  async connect() {
+    await new Promise((resolve, reject) => {
+      const ws = new import_ws.default(this.wsUrl, { perMessageDeflate: false, maxPayload: 64 * 1024 * 1024 });
+      this.ws = ws;
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          ws.terminate();
+        } catch {
+        }
+        reject(new FatrisError("CDP_CONNECT_TIMEOUT", `CDP 连接超时（${this.connectTimeoutMs}ms）`));
+      }, this.connectTimeoutMs);
+      ws.once("open", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      });
+      ws.once("error", (err2) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(new FatrisError("CDP_CONNECT_FAILED", `CDP 连接失败：${err2.message}`, { cause: err2 }));
+      });
+      ws.on("message", (data) => this._onMessage(data));
+      ws.on("close", () => this._onClose());
+      ws.on("error", () => {
+      });
+    });
+    return this;
+  }
+  _onMessage(data) {
+    let msg;
+    try {
+      msg = JSON.parse(Buffer.isBuffer(data) ? data.toString("utf8") : String(data));
+    } catch {
+      return;
+    }
+    if (msg.id !== void 0 && this.pending.has(msg.id)) {
+      const { resolve, reject, timer, method } = this.pending.get(msg.id);
+      this.pending.delete(msg.id);
+      clearTimeout(timer);
+      if (msg.error) {
+        const err2 = new FatrisError("CDP_ERROR", `${method}: ${msg.error.message || "CDP error"}`, { details: { cdpCode: msg.error.code, cdpData: msg.error.data } });
+        reject(err2);
+      } else resolve(msg.result || {});
+      return;
+    }
+    if (msg.method) {
+      const key = `${msg.sessionId || "browser"}:${msg.method}`;
+      this.emit(key, msg.params || {});
+      this.emit("event", { method: msg.method, params: msg.params || {}, sessionId: msg.sessionId || null });
+    }
+  }
+  _onClose() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const { reject, timer, method } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new FatrisError("CDP_CLOSED", `CDP 连接关闭，未完成：${method}`));
+    }
+    this.pending.clear();
+    this.emit("disconnected");
+  }
+  send(method, params = {}, sessionId = void 0, { timeoutMs = 15e3 } = {}) {
+    if (!this.ws || this.closed) return Promise.reject(new FatrisError("CDP_CLOSED", "CDP 连接已关闭"));
+    const id = this.nextId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        reject(new FatrisError("CDP_TIMEOUT", `CDP 方法超时：${method}`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(id, { resolve, reject, timer, method });
+      const payload = { id, method, params };
+      if (sessionId) payload.sessionId = sessionId;
+      try {
+        this.ws.send(JSON.stringify(payload));
+      } catch (err2) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        reject(new FatrisError("CDP_SEND_FAILED", `CDP 发送失败：${err2.message}`, { cause: err2 }));
+      }
+    });
+  }
+  onSession(sessionId, method, handler) {
+    const key = `${sessionId}:${method}`;
+    this.on(key, handler);
+    return () => this.off(key, handler);
+  }
+  close() {
+    this.closed = true;
+    try {
+      this.ws?.close();
+    } catch {
+    }
+    for (const { reject, timer } of this.pending.values()) {
+      clearTimeout(timer);
+      reject(new FatrisError("CDP_CLOSED", "CDP 连接关闭"));
+    }
+    this.pending.clear();
+  }
+};
+
+// src/v9/browser/page.mjs
+init_errors();
+init_headers();
+var PageAdapter = class {
+  constructor({ cdp, sessionId, targetId, config, logger = null, proxyCredentials = null, baseUrl = null, defaultTimeoutMs = 15e3 } = {}) {
+    if (!cdp || !sessionId) throw new FatrisError("PAGE_ADAPTER_INVALID", "PageAdapter 需要 CDP session");
+    this.cdp = cdp;
+    this.sessionId = sessionId;
+    this.targetId = targetId;
+    this.config = config;
+    this.logger = logger;
+    this.proxyCredentials = proxyCredentials;
+    this.baseUrl = baseUrl || config?.network?.permitBaseUrl || "";
+    this.timeoutMs = defaultTimeoutMs;
+    this.extensionId = null;
+    this.pageUrl = null;
+    this.initialized = false;
+    this._offs = [];
+    this._dialogHandled = false;
+  }
+  async init() {
+    if (this.initialized) return this;
+    await this.cdp.send("Page.enable", {}, this.sessionId);
+    await this.cdp.send("Runtime.enable", {}, this.sessionId);
+    this.initialized = true;
+    if (this.proxyCredentials) await this._installProxyAuth();
+    return this;
+  }
+  async _installProxyAuth() {
+    const creds = this.proxyCredentials;
+    this.cdp.onSession(this.sessionId, "Fetch.requestPaused", (params) => {
+      this.cdp.send("Fetch.continueRequest", { requestId: params.requestId }, this.sessionId).catch(() => {
+      });
+    });
+    this.cdp.onSession(this.sessionId, "Fetch.authRequired", (params) => {
+      const isProxy = params.authChallenge?.source === "Proxy";
+      if (isProxy && creds.username != null) {
+        this.cdp.send("Fetch.continueWithAuth", {
+          requestId: params.requestId,
+          authChallengeResponse: { response: "ProvideCredentials", username: creds.username, password: creds.password ?? "" }
+        }, this.sessionId).catch(() => {
+        });
+      } else {
+        this.cdp.send("Fetch.continueWithAuth", { requestId: params.requestId, authChallengeResponse: { response: "CancelAuth" } }, this.sessionId).catch(() => {
+        });
+      }
+    });
+    await this.cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*" }], handleAuthRequests: true }, this.sessionId);
+  }
+  async evaluate(expression, { awaitPromise = false, returnByValue = true, timeoutMs = this.timeoutMs, userGesture = false } = {}) {
+    let result;
+    try {
+      result = await this.cdp.send("Runtime.evaluate", {
+        expression: String(expression),
+        awaitPromise,
+        returnByValue,
+        userGesture,
+        allowUnsafeEvalBlockedByCSP: false
+      }, this.sessionId, { timeoutMs });
+    } catch (err2) {
+      throw err2;
+    }
+    if (result.exceptionDetails) {
+      const desc = result.exceptionDetails.exception?.description || result.exceptionDetails.text || "page script exception";
+      const details = { description: String(desc).slice(0, 500) };
+      if (result.exceptionDetails.exception?.className) details.className = result.exceptionDetails.exception.className;
+      throw new FatrisError("PAGE_SCRIPT_ERROR", `页面脚本执行失败：${details.className || "Error"}`, { details });
+    }
+    return result.result?.value;
+  }
+  onEvent(method, handler) {
+    const off = this.cdp.onSession(this.sessionId, method, handler);
+    this._offs.push(off);
+    return off;
+  }
+  async applyEnvironment(env, { fullVersion = null } = {}) {
+    if (!env) return;
+    try {
+      const bits2 = String(fullVersion || `${env.chromeMajor}.0.0.0`).split(".");
+      const major = String(bits2[0]);
+      const platformVersion = env.kind === "windows" ? "10.0.0" : env.kind === "termux" ? "6.1.0" : "6.8.0";
+      const metadata = {
+        brands: [
+          { brand: "Chromium", version: major },
+          { brand: "Google Chrome", version: major },
+          { brand: "Not_A Brand", version: "24" }
+        ],
+        fullVersionList: [
+          { brand: "Chromium", version: fullVersion || `${major}.0.0.0` },
+          { brand: "Google Chrome", version: fullVersion || `${major}.0.0.0` },
+          { brand: "Not_A Brand", version: "24.0.0.0" }
+        ],
+        fullVersion: fullVersion || `${major}.0.0.0`,
+        platform: env.platformLabel,
+        platformVersion,
+        architecture: env.architecture,
+        model: "",
+        mobile: false,
+        bitness: "64",
+        wow64: false
+      };
+      const steps = [
+        ["Emulation.setUserAgentOverride", { userAgent: env.userAgent, acceptLanguage: env.locale, platform: env.platform, userAgentMetadata: metadata }],
+        ["Emulation.setLocaleOverride", { locale: env.locale }],
+        ["Emulation.setTimezoneOverride", { timezoneId: env.timezone }],
+        ["Emulation.setDeviceMetricsOverride", {
+          width: env.viewport.width,
+          height: env.viewport.height,
+          deviceScaleFactor: env.deviceScaleFactor,
+          mobile: false,
+          screenWidth: env.screen.width,
+          screenHeight: env.screen.height,
+          positionX: 0,
+          positionY: 0,
+          dontSetVisibleSize: false
+        }],
+        ["Emulation.setTouchEmulationEnabled", { enabled: Boolean(env.hasTouch), ...env.hasTouch ? { maxTouchPoints: env.maxTouchPoints } : {} }],
+        ["Emulation.setHardwareConcurrencyOverride", { hardwareConcurrency: env.hardwareConcurrency }],
+        ["Emulation.setCPUThrottlingRate", { rate: env.cpuThrottle }]
+      ];
+      for (const [method, params] of steps) {
+        let lastErr = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            await this.cdp.send(method, params, this.sessionId, { timeoutMs: 3e4 });
+            lastErr = null;
+            break;
+          } catch (err2) {
+            lastErr = err2;
+            if (err2.code !== "CDP_TIMEOUT") throw err2;
+            await sleep(250);
+          }
+        }
+        if (lastErr) throw lastErr;
+      }
+      const script = buildEnvironmentInitScript(env);
+      await this.cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: script }, this.sessionId);
+      this.environmentApplied = true;
+    } catch (err2) {
+      this.environmentApplied = false;
+      throw new FatrisError("ENV_APPLY_FAILED", `无法应用环境画像：${err2.message}`, { cause: err2 });
+    }
+  }
+  async navigate(url, { timeoutMs = this.timeoutMs } = {}) {
+    const res = await this.cdp.send("Page.navigate", { url: String(url) }, this.sessionId, { timeoutMs });
+    if (res.errorText) throw new FatrisError("NAVIGATION_FAILED", `页面导航失败：${res.errorText}`);
+    this.pageUrl = String(url);
+    return res;
+  }
+  async currentOrigin() {
+    return this.evaluate("location.origin");
+  }
+  async getUrl() {
+    return this.evaluate("location.href");
+  }
+  /** Wait only for the new document's origin to commit (not for load/networkidle). */
+  async waitForOrigin(expectedOrigin, { timeoutMs = this.timeoutMs, pollMs = 40 } = {}) {
+    const started = Date.now();
+    let last = null;
+    while (Date.now() - started <= timeoutMs) {
+      try {
+        last = await this.currentOrigin();
+      } catch {
+        last = null;
+      }
+      if (last === expectedOrigin) return true;
+      await sleep(pollMs);
+    }
+    throw new FatrisError("NAVIGATION_ORIGIN_TIMEOUT", `页面未在 ${timeoutMs}ms 内进入目标源`, { details: { expectedOrigin, lastOrigin: last } });
+  }
+  async waitForSelector(selector, { state = "visible", timeoutMs = null, pollMs = 40 } = {}) {
+    const limit = timeoutMs ?? this.config?.browser?.selectorTimeoutMs ?? 5e3;
+    const started = Date.now();
+    let last = null;
+    const sel = JSON.stringify(String(selector));
+    const expr = `(() => {
+      const el = document.querySelector(${sel});
+      if (!el) return { found: false, visible: false, enabled: false };
+      const s = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      const visible = s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) !== 0 && r.width > 0 && r.height > 0;
+      const enabled = !(el.disabled === true || el.getAttribute('aria-disabled') === 'true' || el.closest('[inert]'));
+      return { found: true, visible, enabled, tag: el.tagName, text: (el.innerText || el.textContent || '').trim().slice(0, 160) };
+    })()`;
+    while (Date.now() - started <= limit) {
+      try {
+        last = await this.evaluate(expr, { timeoutMs: Math.max(1e3, Math.min(3e3, limit)) });
+      } catch (err2) {
+        last = { found: false, visible: false, enabled: false, error: err2.code || "EVAL_FAILED" };
+      }
+      const ok = state === "attached" ? last?.found : state === "visible" ? Boolean(last?.found && last?.visible) : Boolean(last?.found && last?.visible && last?.enabled);
+      if (ok) return last;
+      await sleep(pollMs);
+    }
+    const reason = state === "attached" ? "元素未出现在 DOM" : state === "visible" ? "元素未变为可见" : "元素未变为可见且可点击";
+    throw new FatrisError("SELECTOR_TIMEOUT", `${reason}：${String(selector).slice(0, 160)}（${limit}ms）`, { details: { selector: String(selector).slice(0, 160), state, timeoutMs: limit, lastState: last } });
+  }
+  async isVisible(selector) {
+    try {
+      const res = await this.waitForSelector(selector, { state: "visible", timeoutMs: 50 });
+      return Boolean(res);
+    } catch {
+      return false;
+    }
+  }
+  async _elementRect(selector) {
+    const sel = JSON.stringify(String(selector));
+    const res = await this.evaluate(`(() => {
+      const el = document.querySelector(${sel});
+      if (!el) return { ok: false };
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const r = el.getBoundingClientRect();
+      return { ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width, height: r.height, vw: innerWidth, vh: innerHeight };
+    })()`);
+    if (!res?.ok || !(res.width > 0) || !(res.height > 0)) throw new FatrisError("ELEMENT_NOT_CLICKABLE", `元素没有可点击区域：${selector}`);
+    if (res.x < 0 || res.y < 0 || res.x > res.vw || res.y > res.vh) throw new FatrisError("ELEMENT_NOT_CLICKABLE", `元素中心不在视口内：${selector}`);
+    return res;
+  }
+  /** Real CDP pointer click after element-level readiness; no navigation/load wait. */
+  async click(selector, { timeoutMs = null } = {}) {
+    await this.waitForSelector(selector, { state: "interactive", timeoutMs });
+    const rect = await this._elementRect(selector);
+    await this.cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: rect.x, y: rect.y }, this.sessionId);
+    await this.cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: rect.x, y: rect.y, button: "left", buttons: 1, clickCount: 1 }, this.sessionId);
+    await this.cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: rect.x, y: rect.y, button: "left", buttons: 0, clickCount: 1 }, this.sessionId);
+    return { selector, x: rect.x, y: rect.y };
+  }
+  async fill(selector, value, { timeoutMs = null } = {}) {
+    await this.waitForSelector(selector, { state: "interactive", timeoutMs });
+    const sel = JSON.stringify(String(selector));
+    const text = JSON.stringify(String(value));
+    await this.evaluate(`(() => {
+      const el = document.querySelector(${sel});
+      if (!el) throw new Error('element missing');
+      el.focus();
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      if (setter) setter.call(el, ${text}); else el.value = ${text};
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+      return true;
+    })()`);
+    return true;
+  }
+  async getText(selector, { timeoutMs = null } = {}) {
+    const info = await this.waitForSelector(selector, { state: "attached", timeoutMs });
+    return info?.text || "";
+  }
+  /** Read the extension's best-effort page state (dataset written by the content script). */
+  async getExtensionState() {
+    try {
+      return await this.evaluate(`(() => {
+        const bridge = window.__fatrisExt || null;
+        let bridgeState = null;
+        try { bridgeState = typeof bridge?.getState === 'function' ? bridge.getState() : null; } catch {}
+        let dataset = null;
+        try { dataset = JSON.parse(document.documentElement?.dataset?.fatrisExt || 'null'); } catch {}
+        const available = Boolean(bridge && typeof bridge.request === 'function' && bridgeState?.available !== false);
+        return { available, extensionId: bridgeState?.extensionId || dataset?.extensionId || bridge?.extensionId || null, state: bridgeState, dataset };
+      })()`);
+    } catch {
+      return { available: false, extensionId: null, state: null, dataset: null };
+    }
+  }
+  async postPermitApi({ path: path7, body = {}, token = null, preferExtension = true } = {}) {
+    if (!isAllowedPermitPath(path7)) throw new FatrisError("PERMIT_PATH_NOT_ALLOWED", `不允许的许可接口路径：${path7}`);
+    const fullUrl = joinPermitUrl(this.baseUrl, path7);
+    const fullPath = new URL(fullUrl).pathname;
+    const pageOrigin = await this.currentOrigin();
+    const apiOrigin = new URL(this.baseUrl).origin;
+    const sameOrigin = pageOrigin === apiOrigin;
+    if (preferExtension && sameOrigin) {
+      const ext = await this.evaluate(`(() => {
+        const b = window.__fatrisExt;
+        let st = null;
+        try { st = typeof b?.getState === 'function' ? b.getState() : null; } catch {}
+        const available = Boolean(b && typeof b.request === 'function' && st?.available !== false);
+        return { available, id: st?.extensionId || b?.extensionId || null };
+      })()`);
+      if (ext?.available) {
+        this.extensionId = ext.id || this.extensionId;
+        let bridgeResult;
+        try {
+          bridgeResult = await this.evaluate(
+            `window.__fatrisExt.request(${JSON.stringify(fullPath)}, { method: 'POST', body: ${JSON.stringify(body ?? {})}, token: ${JSON.stringify(token)} })`,
+            { awaitPromise: true, timeoutMs: this.timeoutMs + 1e4 }
+          );
+        } catch (err2) {
+          throw new FatrisError("EXT_BRIDGE_FAILED", `扩展页面桥接失败：${err2.message}`, { cause: err2 });
+        }
+        if (!bridgeResult || typeof bridgeResult.status !== "number") {
+          throw new FatrisError("EXT_BRIDGE_FAILED", "扩展页面桥接返回了无效响应");
+        }
+        let parsedBody = bridgeResult.body;
+        if (typeof parsedBody === "string") {
+          try {
+            parsedBody = JSON.parse(parsedBody);
+          } catch {
+          }
+        }
+        return { status: bridgeResult.status, body: parsedBody, via: "extension-page-fetch" };
+      }
+    }
+    const script = `(async () => {
+      const headers = { 'content-type': 'application/json' };
+      ${token ? `headers.authorization = 'Bearer ' + ${JSON.stringify(String(token))};` : ""}
+      let response;
+      try {
+        response = await fetch(${JSON.stringify(fullUrl)}, { method: 'POST', headers, body: JSON.stringify(${JSON.stringify(body ?? {})}), credentials: 'same-origin' });
+      } catch (e) {
+        return { error: { code: 'PAGE_FETCH_FAILED', message: String(e && e.message || e) } };
+      }
+      const text = await response.text();
+      if (text.length > 2 * 1024 * 1024) return { error: { code: 'PAGE_RESPONSE_TOO_LARGE', message: 'response too large' } };
+      let parsed = text;
+      try { parsed = text ? JSON.parse(text) : {}; } catch {}
+      return { status: response.status, body: parsed };
+    })()`;
+    const res = await this.evaluate(script, { awaitPromise: true, timeoutMs: this.timeoutMs + 1e4 });
+    if (res?.error) throw new FatrisError(res.error.code || "PAGE_FETCH_FAILED", `页面上下文请求失败：${String(res.error.message || "").slice(0, 200)}`);
+    if (!res || typeof res.status !== "number") throw new FatrisError("PAGE_FETCH_FAILED", "页面上下文请求返回无效响应");
+    return { status: res.status, body: res.body, via: "page-fetch" };
+  }
+  async close() {
+    for (const off of this._offs.splice(0)) {
+      try {
+        off();
+      } catch {
+      }
+    }
+  }
+};
+
+// src/v9/browser/launcher.mjs
+init_errors();
+
+// src/v9/redact.mjs
+function redactString(input, { publicHex = false } = {}) {
+  let s = String(input ?? "");
+  s = s.replace(/data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]+/g, (m) => `<redacted:image-data-url:${m.length}chars>`);
+  s = s.replace(/\b((?:https?|socks5h?|wss?):\/\/)([^\s/@:]+):([^\s/@]+)@/gi, "$1<redacted>@");
+  s = s.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer <redacted>");
+  s = s.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, "<redacted:github-token>");
+  s = s.replace(/\bgithub_pat_[A-Za-z0-9_]{30,}\b/g, "<redacted:github-token>");
+  s = s.replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "<redacted:jwt>");
+  s = s.replace(/\b0x[0-9a-fA-F]{128,132}\b/g, "<redacted:signature-like>");
+  if (!publicHex) {
+    s = s.replace(/\b(?:0x)?[0-9a-fA-F]{64}\b/g, "<redacted:hex64>");
+  }
+  s = s.replace(/\b[A-Za-z0-9+/]{100,}={0,2}\b/g, (m) => /^[A-Za-z0-9+/]+={0,2}$/.test(m) && !m.startsWith("http") ? `<redacted:long-token:${m.length}chars>` : m);
+  return s;
+}
+
+// src/v9/extension/identity.mjs
+var import_node_fs4 = __toESM(require("node:fs"), 1);
+var import_node_path3 = __toESM(require("node:path"), 1);
+var import_node_crypto3 = __toESM(require("node:crypto"), 1);
+var EXTENSION_ID_ALPHABET = "abcdefghijklmnop";
+function extensionIdFromPublicKeyDer(publicKeyDer) {
+  const hash = import_node_crypto3.default.createHash("sha256").update(publicKeyDer).digest();
+  let id = "";
+  for (let i = 0; i < 16; i++) {
+    id += EXTENSION_ID_ALPHABET[hash[i] >> 4 & 15] + EXTENSION_ID_ALPHABET[hash[i] & 15];
+  }
+  return id;
+}
+function extensionIdFromManifestKey(base64Key) {
+  if (!base64Key) return null;
+  return extensionIdFromPublicKeyDer(Buffer.from(String(base64Key), "base64"));
+}
+function readExtensionManifest(extensionDir) {
+  const file = import_node_path3.default.join(extensionDir, "manifest.json");
+  return { file, manifest: JSON.parse(import_node_fs4.default.readFileSync(file, "utf8")) };
+}
+function extensionIdFromDir(extensionDir) {
+  try {
+    const { manifest } = readExtensionManifest(extensionDir);
+    return extensionIdFromManifestKey(manifest.key);
+  } catch {
+    return null;
+  }
+}
+function isExtensionId(value) {
+  return typeof value === "string" && /^[a-p]{32}$/.test(value);
+}
+
+// src/v9/network/proxy.mjs
+init_errors();
+function parseProxyUrl(raw) {
+  let u;
+  try {
+    u = new URL(String(raw));
+  } catch {
+    throw new FatrisError("PROXY_URL_INVALID", "代理 URL 无效");
+  }
+  if (!["http:", "https:", "socks4:", "socks5:", "socks5h:"].includes(u.protocol)) throw new FatrisError("PROXY_URL_INVALID", "代理协议不受支持");
+  if (!u.hostname || !u.port) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机或端口");
+  const protocol = u.protocol.replace(":", "");
+  const username = u.username ? decodeURIComponent(u.username) : null;
+  const password = u.password ? decodeURIComponent(u.password) : null;
+  if (protocol.startsWith("socks") && (username || password)) throw new FatrisError("PROXY_AUTH_UNSUPPORTED", "当前仅支持无认证 SOCKS 代理；带认证请使用 HTTP 代理");
+  return {
+    raw: String(raw),
+    protocol,
+    host: u.hostname,
+    port: Number(u.port),
+    username,
+    password,
+    hasCredentials: Boolean(username || password),
+    server: `${protocol.startsWith("socks") ? "socks5" : "http"}://${u.hostname}:${u.port}`,
+    label: `${protocol}://${u.hostname}:${u.port}`
+  };
+}
+
+// src/v9/browser/launcher.mjs
+function readDevToolsActivePort(file) {
+  try {
+    const raw = import_node_fs5.default.readFileSync(file, "utf8").trim().split(/\r?\n/);
+    if (raw.length >= 2 && /^\d+$/.test(raw[0])) return { port: Number(raw[0]), browserPath: raw[1] };
+  } catch {
+  }
+  return null;
+}
+function collectStderr(child) {
+  const lines = [];
+  let buffer = "";
+  const onData = (chunk) => {
+    buffer += chunk.toString("utf8");
+    const parts = buffer.split(/\r?\n/);
+    buffer = parts.pop() || "";
+    for (const p of parts) {
+      if (p.trim()) lines.push(p.trim());
+      if (lines.length > 30) lines.shift();
+    }
+  };
+  child.stderr?.on("data", onData);
+  return () => lines.slice(-12).map((l) => redactString(l).slice(0, 240));
+}
+function resolveExtensionLaunch({ config, platform, extensionDir = null, logger = null } = {}) {
+  const mode = config.browser.extensionMode;
+  const out = {
+    mode,
+    requested: false,
+    dir: null,
+    expectedId: null,
+    loaded: false,
+    id: null,
+    degraded: false,
+    degradedReason: null
+  };
+  if (mode === "off") {
+    out.degradedReason = "extension-disabled-by-config";
+    return out;
+  }
+  if (platform.isTermux) {
+    out.degraded = true;
+    out.degradedReason = "termux-forced-off";
+    logger?.info?.("extension_termux_disabled", "Termux 自动禁用扩展，使用无头 CDP-only 路径");
+    return out;
+  }
+  const dir = extensionDir || defaultExtensionDir();
+  if (!dir || !import_node_fs5.default.existsSync(import_node_path4.default.join(dir, "manifest.json"))) {
+    out.degraded = mode === "auto";
+    out.degradedReason = "extension-files-not-found";
+    if (mode === "on") throw new FatrisError("EXTENSION_FILES_MISSING", "显式要求加载扩展，但找不到 extension/manifest.json");
+    logger?.warn?.("extension_files_missing", "未找到扩展文件，自动降级 CDP-only");
+    return out;
+  }
+  out.requested = true;
+  out.dir = dir;
+  try {
+    out.expectedId = extensionIdFromDir(dir);
+  } catch (err2) {
+    if (mode === "on") throw new FatrisError("EXTENSION_MANIFEST_INVALID", `扩展 manifest 无效：${err2.message}`);
+    out.requested = false;
+    out.degraded = true;
+    out.degradedReason = "extension-manifest-invalid";
+    logger?.warn?.("extension_manifest_invalid", "扩展 manifest 无效，自动降级 CDP-only");
+  }
+  return out;
+}
+var BrowserHandle = class {
+  constructor({ config, logger, platform, cdp, child, port, wsUrl, userDataDir, ephemeral, extension, version, fullVersion, major, proxy, proxyCredentials }) {
+    this.config = config;
+    this.logger = logger;
+    this.platform = platform;
+    this.cdp = cdp;
+    this.child = child;
+    this.port = port;
+    this.wsUrl = wsUrl;
+    this.userDataDir = userDataDir;
+    this.ephemeral = ephemeral;
+    this.extension = extension;
+    this.version = version;
+    this.fullVersion = fullVersion;
+    this.major = major;
+    this.proxy = proxy;
+    this.proxyCredentials = proxyCredentials;
+    this.pages = /* @__PURE__ */ new Set();
+    this.closed = false;
+    this._stderrTail = () => [];
+    this.exited = false;
+    this.exitInfo = null;
+    child.once("exit", (code, signal) => {
+      this.exited = true;
+      this.exitInfo = { code, signal };
+    });
+  }
+  async createContext({ timeoutMs = null } = {}) {
+    if (this.closed) throw new FatrisError("BROWSER_CLOSED", "浏览器已关闭");
+    const res = await this.cdp.send("Target.createBrowserContext", {}, void 0, { timeoutMs: timeoutMs || 1e4 });
+    return res.browserContextId;
+  }
+  async newPage({ timeoutMs = null, contextId = null } = {}) {
+    if (this.closed) throw new FatrisError("BROWSER_CLOSED", "浏览器已关闭");
+    const target = { url: "about:blank" };
+    if (contextId) target.browserContextId = contextId;
+    const create = await this.cdp.send("Target.createTarget", target, void 0, { timeoutMs: timeoutMs || 1e4 });
+    const attach = await this.cdp.send("Target.attachToTarget", { targetId: create.targetId, flatten: true }, void 0, { timeoutMs: timeoutMs || 1e4 });
+    const page = new PageAdapter({
+      cdp: this.cdp,
+      sessionId: attach.sessionId,
+      targetId: create.targetId,
+      config: this.config,
+      logger: this.logger,
+      proxyCredentials: this.proxyCredentials,
+      baseUrl: this.config.network.permitBaseUrl,
+      defaultTimeoutMs: this.config.browser.pageTimeoutMs
+    });
+    await page.init();
+    this.pages.add(page);
+    return page;
+  }
+  async _listExtensionTargets() {
+    try {
+      const res = await this.cdp.send("Target.getTargets", {}, void 0, { timeoutMs: 5e3 });
+      return (res.targetInfos || []).map((t) => {
+        const m = String(t.url || "").match(/^chrome-extension:\/\/([a-p]{32})\//);
+        return m ? { id: m[1], type: t.type, url: t.url } : null;
+      }).filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+  /**
+   * Confirm extension load after a page that matches content_scripts has been navigated.
+   * Chrome ignores --load-extension in some branded builds; callers must fall back explicitly.
+   */
+  async detectExtension(page = null) {
+    if (!this.extension.requested) return this.extension;
+    const targets = await this._listExtensionTargets();
+    let state = { available: false, extensionId: null };
+    if (page) {
+      try {
+        state = await page.getExtensionState();
+      } catch {
+      }
+    }
+    const targetId = targets.find((t) => !this.extension.expectedId || t.id === this.extension.expectedId)?.id || targets[0]?.id || null;
+    const pageId = isExtensionId(state?.extensionId) ? state.extensionId : null;
+    const loaded = Boolean(state?.available && pageId || targetId);
+    this.extension.loaded = loaded;
+    this.extension.id = pageId || targetId || null;
+    if (loaded) {
+      this.extension.degraded = false;
+      this.extension.degradedReason = null;
+      if (this.extension.expectedId && this.extension.id && this.extension.id !== this.extension.expectedId) {
+        this.logger?.warn?.("extension_id_mismatch", "已加载扩展 ID 与 manifest.key 推导值不一致", { expectedId: this.extension.expectedId, actualId: this.extension.id });
+      }
+      this.logger?.info?.("extension_loaded", "浏览器扩展已加载", { extensionId: this.extension.id });
+    } else {
+      this.extension.degraded = true;
+      this.extension.degradedReason = "extension-not-loaded-by-browser";
+      this.logger?.warn?.("extension_not_loaded", "浏览器未加载扩展，明确降级 CDP-only（仅真实页面上下文/Node 最小请求头）", { expectedId: this.extension.expectedId });
+      if (this.extension.mode === "on") {
+        throw new FatrisError("EXTENSION_LOAD_FAILED", "显式要求加载扩展，但浏览器未加载（可能需要 Chrome for Testing/Chromium 或受支持的策略机制）");
+      }
+    }
+    return this.extension;
+  }
+  async close() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const page of this.pages) {
+      try {
+        await page.close();
+      } catch {
+      }
+    }
+    this.pages.clear();
+    try {
+      await withTimeout(this.cdp.send("Browser.close", {}, void 0, { timeoutMs: 3e3 }), 3e3, "Browser.close");
+    } catch {
+    }
+    const deadline = Date.now() + 3e3;
+    while (!this.exited && Date.now() < deadline) await sleep(50);
+    if (!this.exited) {
+      try {
+        this.child.kill();
+      } catch {
+      }
+      await sleep(300);
+      if (!this.exited) {
+        try {
+          this.child.kill("SIGKILL");
+        } catch {
+        }
+      }
+    }
+    try {
+      this.cdp.close();
+    } catch {
+    }
+    if (this.ephemeral) {
+      try {
+        import_node_fs5.default.rmSync(this.userDataDir, { recursive: true, force: true });
+      } catch {
+      }
+    }
+  }
+};
+async function launchBrowser({
+  config,
+  logger = null,
+  platform = detectPlatform(),
+  executablePath = null,
+  extensionDir = null,
+  dataDir = null,
+  profileId = "default",
+  proxy = null,
+  headless = null,
+  ephemeral = false,
+  extraArgs = []
+} = {}) {
+  const extension = resolveExtensionLaunch({ config, platform, extensionDir, logger });
+  const exe = (() => {
+    try {
+      const found = findChromeExecutable({ platform, env: process.env, explicitPath: executablePath || config.browser.executablePath || null, preferExtension: extension.requested });
+      if (!found) throw new Error("未找到 Chrome/Chromium/Edge 可执行文件");
+      return found;
+    } catch (err2) {
+      throw new FatrisError("BROWSER_NOT_FOUND", `${err2.message}；请设置 FATRIS_CHROME_PATH 或 browser.executablePath`, { cause: err2 });
+    }
+  })();
+  const useHeadless = headless == null ? platform.isTermux ? true : Boolean(config.browser.headless) : Boolean(headless);
+  let proxyInfo = null;
+  if (proxy?.server) {
+    proxyInfo = { ...proxy, ...proxy.username || proxy.password ? { hasCredentials: true } : {} };
+  } else if (proxy?.raw) {
+    const parsed = parseProxyUrl(proxy.raw);
+    proxyInfo = { server: parsed.server, username: parsed.username, password: parsed.password, hasCredentials: parsed.hasCredentials, label: parsed.label };
+  }
+  let userDataDir;
+  if (ephemeral) {
+    userDataDir = import_node_fs5.default.mkdtempSync(import_node_path4.default.join(import_node_os.default.tmpdir(), "fatris-chrome-"));
+  } else {
+    const root = dataDir ? import_node_path4.default.resolve(dataDir, config.browser.userDataRoot) : import_node_path4.default.join(import_node_os.default.tmpdir(), "fatris-profiles");
+    userDataDir = import_node_path4.default.join(root, String(profileId).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40));
+    ensureDir(userDataDir);
+  }
+  const args = [
+    `--user-data-dir=${userDataDir}`,
+    "--remote-debugging-port=0",
+    "--remote-debugging-address=127.0.0.1",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--disable-sync",
+    "--disable-default-apps",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+    "--disable-hang-monitor",
+    "--metrics-recording-only",
+    "--mute-audio",
+    "--disable-features=Translate,OptimizationHints,MediaRouter,InterestFeedContentSuggestions,CalculateNativeWinOcclusion"
+  ];
+  if (useHeadless) args.push("--headless=new");
+  const hostLinux = process.platform === "linux" || process.platform === "android";
+  const ciLinux = ["true", "1"].includes(String(process.env.CI || "")) && hostLinux;
+  if (config.browser.noSandbox || platform.isTermux || process.env.FATRIS_NO_SANDBOX === "1" || ciLinux) args.push("--no-sandbox");
+  if (ciLinux) args.push("--disable-gpu");
+  if (hostLinux || platform.isLinux || platform.isTermux) args.push("--disable-dev-shm-usage");
+  if (extension.requested) {
+    args.push(`--disable-extensions-except=${extension.dir}`, `--load-extension=${extension.dir}`);
+  } else if (extension.mode === "off") {
+    args.push("--disable-extensions");
+  }
+  if (proxyInfo) args.push(`--proxy-server=${proxyInfo.server}`);
+  args.push(...extraArgs);
+  let child;
+  let stderrTail;
+  try {
+    child = (0, import_node_child_process2.spawn)(exe, args, { stdio: ["ignore", "ignore", "pipe"], windowsHide: true, env: { ...process.env } });
+  } catch (err2) {
+    throw new FatrisError("BROWSER_LAUNCH_FAILED", `无法启动浏览器：${err2.message}`, { cause: err2 });
+  }
+  stderrTail = collectStderr(child);
+  let exitedEarly = null;
+  child.once("exit", (code, signal) => {
+    exitedEarly = { code, signal };
+  });
+  const startedAt = Date.now();
+  const timeoutMs = config.browser.launchTimeoutMs;
+  const activeFile = import_node_path4.default.join(userDataDir, "DevToolsActivePort");
+  let active = null;
+  while (Date.now() - startedAt < timeoutMs) {
+    if (exitedEarly) break;
+    active = readDevToolsActivePort(activeFile);
+    if (active) break;
+    await sleep(100);
+  }
+  if (!active) {
+    try {
+      child.kill();
+    } catch {
+    }
+    if (ephemeral) {
+      try {
+        import_node_fs5.default.rmSync(userDataDir, { recursive: true, force: true });
+      } catch {
+      }
+    }
+    const detail = stderrTail().join(" | ") || (exitedEarly ? `exit ${exitedEarly.code}` : "DevToolsActivePort 未出现");
+    throw new FatrisError("BROWSER_LAUNCH_FAILED", `浏览器启动失败（${timeoutMs}ms）：${detail.slice(0, 500)}`);
+  }
+  let versionInfo = null;
+  let cdp = null;
+  try {
+    const deadline = Date.now() + 5e3;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`http://127.0.0.1:${active.port}/json/version`, { signal: AbortSignal.timeout(1500) });
+        if (res.ok) {
+          versionInfo = await res.json();
+          break;
+        }
+      } catch {
+      }
+      await sleep(80);
+    }
+    if (!versionInfo?.webSocketDebuggerUrl) throw new Error("无法读取 /json/version");
+    cdp = await new CDPConnection(versionInfo.webSocketDebuggerUrl, { connectTimeoutMs: 1e4 }).connect();
+    const version = await cdp.send("Browser.getVersion", {}, void 0, { timeoutMs: 5e3 });
+    const product = String(version.product || "");
+    const m = product.match(/(\d+)\.(\d+)\.(\d+)\.(\d+)/);
+    const major = m ? Number(m[1]) : null;
+    const fullVersion = m ? `${m[1]}.${m[2]}.${m[3]}.${m[4]}` : null;
+    if (!major) throw new Error(`无法解析浏览器版本：${product}`);
+    const handle = new BrowserHandle({
+      config,
+      logger,
+      platform,
+      cdp,
+      child,
+      port: active.port,
+      wsUrl: versionInfo.webSocketDebuggerUrl,
+      userDataDir,
+      ephemeral,
+      extension,
+      version,
+      fullVersion,
+      major,
+      proxy: proxyInfo ? { label: proxyInfo.label } : null,
+      proxyCredentials: proxyInfo?.hasCredentials ? { username: proxyInfo.username, password: proxyInfo.password } : null
+    });
+    handle._stderrTail = stderrTail;
+    logger?.info?.("browser_launched", "受控浏览器已启动", {
+      browser: version.product,
+      headless: useHeadless,
+      platform: platform.name,
+      extensionMode: extension.mode,
+      extensionRequested: extension.requested,
+      proxy: proxyInfo?.label || "direct",
+      profile: `<profile:${import_node_path4.default.basename(userDataDir)}>`
+    });
+    return handle;
+  } catch (err2) {
+    try {
+      cdp?.close();
+    } catch {
+    }
+    try {
+      child.kill();
+    } catch {
+    }
+    if (ephemeral) {
+      try {
+        import_node_fs5.default.rmSync(userDataDir, { recursive: true, force: true });
+      } catch {
+      }
+    }
+    if (err2 instanceof FatrisError) throw err2;
+    throw new FatrisError("BROWSER_LAUNCH_FAILED", `浏览器 CDP 初始化失败：${err2.message}`, { cause: err2, details: { stderr: stderrTail() } });
+  }
+}
+
+// src/v9/browser/installer.mjs
+var import_node_fs6 = __toESM(require("node:fs"), 1);
+var import_node_path5 = __toESM(require("node:path"), 1);
+var import_node_https = __toESM(require("node:https"), 1);
+var import_node_http = __toESM(require("node:http"), 1);
+var import_node_child_process3 = require("node:child_process");
+
+// node_modules/fflate/esm/index.mjs
+var import_module = require("module");
+var require2 = (0, import_module.createRequire)("/");
+var Worker;
+try {
+  Worker = require2("worker_threads").Worker;
+} catch (e) {
+}
+var u8 = Uint8Array;
+var u16 = Uint16Array;
+var i32 = Int32Array;
+var fleb = new u8([
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  0,
+  1,
+  1,
+  1,
+  1,
+  2,
+  2,
+  2,
+  2,
+  3,
+  3,
+  3,
+  3,
+  4,
+  4,
+  4,
+  4,
+  5,
+  5,
+  5,
+  5,
+  0,
+  /* unused */
+  0,
+  0,
+  /* impossible */
+  0
+]);
+var fdeb = new u8([
+  0,
+  0,
+  0,
+  0,
+  1,
+  1,
+  2,
+  2,
+  3,
+  3,
+  4,
+  4,
+  5,
+  5,
+  6,
+  6,
+  7,
+  7,
+  8,
+  8,
+  9,
+  9,
+  10,
+  10,
+  11,
+  11,
+  12,
+  12,
+  13,
+  13,
+  /* unused */
+  0,
+  0
+]);
+var clim = new u8([16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]);
+var freb = function(eb, start) {
+  var b = new u16(31);
+  for (var i = 0; i < 31; ++i) {
+    b[i] = start += 1 << eb[i - 1];
+  }
+  var r = new i32(b[30]);
+  for (var i = 1; i < 30; ++i) {
+    for (var j = b[i]; j < b[i + 1]; ++j) {
+      r[j] = j - b[i] << 5 | i;
+    }
+  }
+  return { b, r };
+};
+var _a = freb(fleb, 2);
+var fl = _a.b;
+var revfl = _a.r;
+fl[28] = 258, revfl[258] = 28;
+var _b = freb(fdeb, 0);
+var fd = _b.b;
+var revfd = _b.r;
+var rev = new u16(32768);
+for (i = 0; i < 32768; ++i) {
+  x = (i & 43690) >> 1 | (i & 21845) << 1;
+  x = (x & 52428) >> 2 | (x & 13107) << 2;
+  x = (x & 61680) >> 4 | (x & 3855) << 4;
+  rev[i] = ((x & 65280) >> 8 | (x & 255) << 8) >> 1;
+}
+var x;
+var i;
+var hMap = (function(cd, mb, r) {
+  var s = cd.length;
+  var i = 0;
+  var l = new u16(mb);
+  for (; i < s; ++i) {
+    if (cd[i])
+      ++l[cd[i] - 1];
+  }
+  var le = new u16(mb);
+  for (i = 1; i < mb; ++i) {
+    le[i] = le[i - 1] + l[i - 1] << 1;
+  }
+  var co;
+  if (r) {
+    co = new u16(1 << mb);
+    var rvb = 15 - mb;
+    for (i = 0; i < s; ++i) {
+      if (cd[i]) {
+        var sv = i << 4 | cd[i];
+        var r_1 = mb - cd[i];
+        var v = le[cd[i] - 1]++ << r_1;
+        for (var m = v | (1 << r_1) - 1; v <= m; ++v) {
+          co[rev[v] >> rvb] = sv;
+        }
+      }
+    }
+  } else {
+    co = new u16(s);
+    for (i = 0; i < s; ++i) {
+      if (cd[i]) {
+        co[i] = rev[le[cd[i] - 1]++] >> 15 - cd[i];
+      }
+    }
+  }
+  return co;
+});
+var flt = new u8(288);
+for (i = 0; i < 144; ++i)
+  flt[i] = 8;
+var i;
+for (i = 144; i < 256; ++i)
+  flt[i] = 9;
+var i;
+for (i = 256; i < 280; ++i)
+  flt[i] = 7;
+var i;
+for (i = 280; i < 288; ++i)
+  flt[i] = 8;
+var i;
+var fdt = new u8(32);
+for (i = 0; i < 32; ++i)
+  fdt[i] = 5;
+var i;
+var flrm = /* @__PURE__ */ hMap(flt, 9, 1);
+var fdrm = /* @__PURE__ */ hMap(fdt, 5, 1);
+var max = function(a) {
+  var m = a[0];
+  for (var i = 1; i < a.length; ++i) {
+    if (a[i] > m)
+      m = a[i];
+  }
+  return m;
+};
+var bits = function(d, p, m) {
+  var o = p / 8 | 0;
+  return (d[o] | d[o + 1] << 8) >> (p & 7) & m;
+};
+var bits16 = function(d, p) {
+  var o = p / 8 | 0;
+  return (d[o] | d[o + 1] << 8 | d[o + 2] << 16) >> (p & 7);
+};
+var shft = function(p) {
+  return (p + 7) / 8 | 0;
+};
+var slc = function(v, s, e) {
+  if (s == null || s < 0)
+    s = 0;
+  if (e == null || e > v.length)
+    e = v.length;
+  return new u8(v.subarray(s, e));
+};
+var ec = [
+  "unexpected EOF",
+  "invalid block type",
+  "invalid length/literal",
+  "invalid distance",
+  "stream finished",
+  "no stream handler",
+  ,
+  "no callback",
+  "invalid UTF-8 data",
+  "extra field too long",
+  "date not in range 1980-2099",
+  "filename too long",
+  "stream finishing",
+  "invalid zip data"
+  // determined by unknown compression method
+];
+var err = function(ind, msg, nt) {
+  var e = new Error(msg || ec[ind]);
+  e.code = ind;
+  if (Error.captureStackTrace)
+    Error.captureStackTrace(e, err);
+  if (!nt)
+    throw e;
+  return e;
+};
+var inflt = function(dat, st, buf, dict) {
+  var sl = dat.length, dl = dict ? dict.length : 0;
+  if (!sl || st.f && !st.l)
+    return buf || new u8(0);
+  var noBuf = !buf;
+  var resize = noBuf || st.i != 2;
+  var noSt = st.i;
+  if (noBuf)
+    buf = new u8(sl * 3);
+  var cbuf = function(l2) {
+    var bl = buf.length;
+    if (l2 > bl) {
+      var nbuf = new u8(Math.max(bl * 2, l2));
+      nbuf.set(buf);
+      buf = nbuf;
+    }
+  };
+  var final = st.f || 0, pos = st.p || 0, bt = st.b || 0, lm = st.l, dm = st.d, lbt = st.m, dbt = st.n;
+  var tbts = sl * 8;
+  do {
+    if (!lm) {
+      final = bits(dat, pos, 1);
+      var type = bits(dat, pos + 1, 3);
+      pos += 3;
+      if (!type) {
+        var s = shft(pos) + 4, l = dat[s - 4] | dat[s - 3] << 8, t = s + l;
+        if (t > sl) {
+          if (noSt)
+            err(0);
+          break;
+        }
+        if (resize)
+          cbuf(bt + l);
+        buf.set(dat.subarray(s, t), bt);
+        st.b = bt += l, st.p = pos = t * 8, st.f = final;
+        continue;
+      } else if (type == 1)
+        lm = flrm, dm = fdrm, lbt = 9, dbt = 5;
+      else if (type == 2) {
+        var hLit = bits(dat, pos, 31) + 257, hcLen = bits(dat, pos + 10, 15) + 4;
+        var tl = hLit + bits(dat, pos + 5, 31) + 1;
+        pos += 14;
+        var ldt = new u8(tl);
+        var clt = new u8(19);
+        for (var i = 0; i < hcLen; ++i) {
+          clt[clim[i]] = bits(dat, pos + i * 3, 7);
+        }
+        pos += hcLen * 3;
+        var clb = max(clt), clbmsk = (1 << clb) - 1;
+        var clm = hMap(clt, clb, 1);
+        for (var i = 0; i < tl; ) {
+          var r = clm[bits(dat, pos, clbmsk)];
+          pos += r & 15;
+          var s = r >> 4;
+          if (s < 16) {
+            ldt[i++] = s;
+          } else {
+            var c = 0, n = 0;
+            if (s == 16)
+              n = 3 + bits(dat, pos, 3), pos += 2, c = ldt[i - 1];
+            else if (s == 17)
+              n = 3 + bits(dat, pos, 7), pos += 3;
+            else if (s == 18)
+              n = 11 + bits(dat, pos, 127), pos += 7;
+            while (n--)
+              ldt[i++] = c;
+          }
+        }
+        var lt = ldt.subarray(0, hLit), dt = ldt.subarray(hLit);
+        lbt = max(lt);
+        dbt = max(dt);
+        lm = hMap(lt, lbt, 1);
+        dm = hMap(dt, dbt, 1);
+      } else
+        err(1);
+      if (pos > tbts) {
+        if (noSt)
+          err(0);
+        break;
+      }
+    }
+    if (resize)
+      cbuf(bt + 131072);
+    var lms = (1 << lbt) - 1, dms = (1 << dbt) - 1;
+    var lpos = pos;
+    for (; ; lpos = pos) {
+      var c = lm[bits16(dat, pos) & lms], sym = c >> 4;
+      pos += c & 15;
+      if (pos > tbts) {
+        if (noSt)
+          err(0);
+        break;
+      }
+      if (!c)
+        err(2);
+      if (sym < 256)
+        buf[bt++] = sym;
+      else if (sym == 256) {
+        lpos = pos, lm = null;
+        break;
+      } else {
+        var add = sym - 254;
+        if (sym > 264) {
+          var i = sym - 257, b = fleb[i];
+          add = bits(dat, pos, (1 << b) - 1) + fl[i];
+          pos += b;
+        }
+        var d = dm[bits16(dat, pos) & dms], dsym = d >> 4;
+        if (!d)
+          err(3);
+        pos += d & 15;
+        var dt = fd[dsym];
+        if (dsym > 3) {
+          var b = fdeb[dsym];
+          dt += bits16(dat, pos) & (1 << b) - 1, pos += b;
+        }
+        if (pos > tbts) {
+          if (noSt)
+            err(0);
+          break;
+        }
+        if (resize)
+          cbuf(bt + 131072);
+        var end = bt + add;
+        if (bt < dt) {
+          var shift = dl - dt, dend = Math.min(dt, end);
+          if (shift + bt < 0)
+            err(3);
+          for (; bt < dend; ++bt)
+            buf[bt] = dict[shift + bt];
+        }
+        for (; bt < end; ++bt)
+          buf[bt] = buf[bt - dt];
+      }
+    }
+    st.l = lm, st.p = lpos, st.b = bt, st.f = final;
+    if (lm)
+      final = 1, st.m = lbt, st.d = dm, st.n = dbt;
+  } while (!final);
+  return bt != buf.length && noBuf ? slc(buf, 0, bt) : buf.subarray(0, bt);
+};
+var et = /* @__PURE__ */ new u8(0);
+var b2 = function(d, b) {
+  return d[b] | d[b + 1] << 8;
+};
+var b4 = function(d, b) {
+  return (d[b] | d[b + 1] << 8 | d[b + 2] << 16 | d[b + 3] << 24) >>> 0;
+};
+var b8 = function(d, b) {
+  return b4(d, b) + b4(d, b + 4) * 4294967296;
+};
+function inflateSync(data, opts) {
+  return inflt(data, { i: 2 }, opts && opts.out, opts && opts.dictionary);
+}
+var td = typeof TextDecoder != "undefined" && /* @__PURE__ */ new TextDecoder();
+var tds = 0;
+try {
+  td.decode(et, { stream: true });
+  tds = 1;
+} catch (e) {
+}
+var dutf8 = function(d) {
+  for (var r = "", i = 0; ; ) {
+    var c = d[i++];
+    var eb = (c > 127) + (c > 223) + (c > 239);
+    if (i + eb > d.length)
+      return { s: r, r: slc(d, i - 1) };
+    if (!eb)
+      r += String.fromCharCode(c);
+    else if (eb == 3) {
+      c = ((c & 15) << 18 | (d[i++] & 63) << 12 | (d[i++] & 63) << 6 | d[i++] & 63) - 65536, r += String.fromCharCode(55296 | c >> 10, 56320 | c & 1023);
+    } else if (eb & 1)
+      r += String.fromCharCode((c & 31) << 6 | d[i++] & 63);
+    else
+      r += String.fromCharCode((c & 15) << 12 | (d[i++] & 63) << 6 | d[i++] & 63);
+  }
+};
+function strFromU8(dat, latin1) {
+  if (latin1) {
+    var r = "";
+    for (var i = 0; i < dat.length; i += 16384)
+      r += String.fromCharCode.apply(null, dat.subarray(i, i + 16384));
+    return r;
+  } else if (td) {
+    return td.decode(dat);
+  } else {
+    var _a2 = dutf8(dat), s = _a2.s, r = _a2.r;
+    if (r.length)
+      err(8);
+    return s;
+  }
+}
+var slzh = function(d, b) {
+  return b + 30 + b2(d, b + 26) + b2(d, b + 28);
+};
+var zh = function(d, b, z) {
+  var fnl = b2(d, b + 28), fn = strFromU8(d.subarray(b + 46, b + 46 + fnl), !(b2(d, b + 8) & 2048)), es = b + 46 + fnl, bs = b4(d, b + 20);
+  var _a2 = z && bs == 4294967295 ? z64e(d, es) : [bs, b4(d, b + 24), b4(d, b + 42)], sc = _a2[0], su = _a2[1], off = _a2[2];
+  return [b2(d, b + 10), sc, su, fn, es + b2(d, b + 30) + b2(d, b + 32), off];
+};
+var z64e = function(d, b) {
+  for (; b2(d, b) != 1; b += 4 + b2(d, b + 2))
+    ;
+  return [b8(d, b + 12), b8(d, b + 4), b8(d, b + 20)];
+};
+function unzipSync(data, opts) {
+  var files = {};
+  var e = data.length - 22;
+  for (; b4(data, e) != 101010256; --e) {
+    if (!e || data.length - e > 65558)
+      err(13);
+  }
+  ;
+  var c = b2(data, e + 8);
+  if (!c)
+    return {};
+  var o = b4(data, e + 16);
+  var z = o == 4294967295 || c == 65535;
+  if (z) {
+    var ze = b4(data, e - 12);
+    z = b4(data, ze) == 101075792;
+    if (z) {
+      c = b4(data, ze + 32);
+      o = b4(data, ze + 48);
+    }
+  }
+  var fltr = opts && opts.filter;
+  for (var i = 0; i < c; ++i) {
+    var _a2 = zh(data, o, z), c_2 = _a2[0], sc = _a2[1], su = _a2[2], fn = _a2[3], no = _a2[4], off = _a2[5], b = slzh(data, off);
+    o = no;
+    if (!fltr || fltr({
+      name: fn,
+      size: sc,
+      originalSize: su,
+      compression: c_2
+    })) {
+      if (!c_2)
+        files[fn] = slc(data, b, b + sc);
+      else if (c_2 == 8)
+        files[fn] = inflateSync(data.subarray(b, b + sc), { out: new u8(su) });
+      else
+        err(14, "unknown compression type " + c_2);
+    }
+  }
+  return files;
+}
+
+// src/v9/browser/installer.mjs
+var CFT_JSON_URL = "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json";
+function fileExists(p) {
+  try {
+    return Boolean(p) && import_node_fs6.default.existsSync(p) && import_node_fs6.default.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+function safeLog(logger, level, event, message, fields) {
+  try {
+    logger?.[level]?.(event, message, fields);
+  } catch {
+  }
+}
+function resolveSystemBrowser({ explicitPath = null, platform = detectPlatform(), env = process.env, preferExtension = false, logger = null } = {}) {
+  const configured = explicitPath || env.FTS_BROWSER_PATH || "";
+  if (configured) {
+    if (fileExists(configured)) return { exe: configured, source: "configured" };
+    safeLog(logger, "warn", "browser_path_invalid", `BROWSER_PATH 指向的浏览器不存在，将忽略并继续自动检测：${configured}`);
+  }
+  try {
+    const found = findChromeExecutable({ platform, env, explicitPath: null, preferExtension });
+    if (found) return { exe: found, source: "system" };
+  } catch {
+  }
+  return null;
+}
+function readCacheMeta(cacheDir) {
+  try {
+    const meta = JSON.parse(import_node_fs6.default.readFileSync(import_node_path5.default.join(cacheDir, "current.json"), "utf8"));
+    if (meta && fileExists(meta.exe)) return meta;
+  } catch {
+  }
+  return null;
+}
+function exeFromExtractDir(root, platformKey) {
+  const candidates = platformKey === "win64" ? ["chrome-win64/chrome.exe", "chrome-win/chrome.exe"] : ["chrome-linux64/chrome", "chrome-linux/chrome"];
+  for (const rel of candidates) {
+    const full = import_node_path5.default.join(root, rel);
+    if (fileExists(full)) return full;
+  }
+  return null;
+}
+function extractZipBuffer(zipBuffer, destDir, logger = null) {
+  const buf = Buffer.isBuffer(zipBuffer) ? zipBuffer : Buffer.from(zipBuffer);
+  const maxEntries = 2e4;
+  const maxTotal = 2 * 1024 * 1024 * 1024;
+  let files;
+  try {
+    files = unzipSync(new Uint8Array(buf));
+  } catch (err2) {
+    throw new Error(`浏览器压缩包解压失败: ${err2.message}`);
+  }
+  const names = Object.keys(files);
+  if (names.length > maxEntries) throw new Error(`浏览器压缩包条目过多: ${names.length}`);
+  const root = import_node_path5.default.resolve(destDir);
+  ensureDir(root);
+  let total = 0;
+  for (const name of names) {
+    const rel = String(name).replace(/\\/g, "/");
+    if (!rel || rel.startsWith("/") || /^[a-zA-Z]:/.test(rel) || rel.split("/").includes("..")) {
+      throw new Error(`浏览器压缩包包含不安全路径: ${rel.slice(0, 120)}`);
+    }
+    const dest = import_node_path5.default.resolve(root, rel);
+    if (!dest.startsWith(root + import_node_path5.default.sep) && dest !== root) throw new Error(`浏览器压缩包路径越界: ${rel.slice(0, 120)}`);
+    const data = files[name];
+    total += data.byteLength || 0;
+    if (total > maxTotal) throw new Error("浏览器压缩包解压后体积超过上限");
+    if (!data || data.byteLength === 0) {
+      if (rel.endsWith("/")) ensureDir(dest);
+      continue;
+    }
+    ensureDir(import_node_path5.default.dirname(dest));
+    import_node_fs6.default.writeFileSync(dest, Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+    if (process.platform !== "win32" && /(^|\/)(chrome|chrome_crashpad_handler|chrome_sandbox|chrome-wrapper)$/.test(rel)) {
+      try {
+        import_node_fs6.default.chmodSync(dest, 493);
+      } catch {
+      }
+    }
+  }
+  safeLog(logger, "info", "browser_zip_extracted", "浏览器依赖已解压", { files: names.length, bytes: total });
+  return { files: names.length, bytes: total };
+}
+function downloadFile(url, dest, { timeoutMs = 18e4, maxRedirects = 5, headers = {}, logger = null, onProgress = null } = {}) {
+  return new Promise((resolve, reject) => {
+    let redirects = 0;
+    let settled = false;
+    const finish = (err2, value) => {
+      if (settled) return;
+      settled = true;
+      err2 ? reject(err2) : resolve(value);
+    };
+    const visit = (currentUrl) => {
+      let parsed;
+      try {
+        parsed = new URL(currentUrl);
+      } catch {
+        return finish(new Error(`下载地址无效: ${currentUrl}`));
+      }
+      if (!["https:", "http:"].includes(parsed.protocol)) return finish(new Error("仅支持 http/https 下载"));
+      const mod = parsed.protocol === "https:" ? import_node_https.default : import_node_http.default;
+      const req = mod.get(parsed, { headers: { "user-agent": "FTS-Queue-Bot-browser-installer", ...headers } }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
+          res.resume();
+          if (++redirects > maxRedirects) return finish(new Error("下载重定向次数过多"));
+          let next;
+          try {
+            next = new URL(res.headers.location, parsed).toString();
+          } catch {
+            return finish(new Error("下载重定向地址无效"));
+          }
+          return visit(next);
+        }
+        if (res.statusCode !== 200) {
+          res.resume();
+          return finish(new Error(`下载失败 HTTP ${res.statusCode}`));
+        }
+        ensureDir(import_node_path5.default.dirname(dest));
+        const tmp = `${dest}.part`;
+        const out = import_node_fs6.default.createWriteStream(tmp);
+        let bytes = 0;
+        let lastReport = Date.now();
+        res.on("data", (chunk) => {
+          bytes += chunk.length;
+          if (onProgress && Date.now() - lastReport > 5e3) {
+            lastReport = Date.now();
+            try {
+              onProgress(bytes);
+            } catch {
+            }
+          }
+        });
+        res.on("error", (err2) => {
+          try {
+            out.destroy();
+          } catch {
+          }
+          try {
+            import_node_fs6.default.rmSync(tmp, { force: true });
+          } catch {
+          }
+          finish(err2);
+        });
+        out.on("error", (err2) => {
+          try {
+            import_node_fs6.default.rmSync(tmp, { force: true });
+          } catch {
+          }
+          finish(err2);
+        });
+        out.on("finish", () => {
+          try {
+            import_node_fs6.default.renameSync(tmp, dest);
+          } catch (err2) {
+            return finish(err2);
+          }
+          safeLog(logger, "info", "browser_download_complete", `浏览器压缩包下载完成（${(bytes / 1048576).toFixed(1)} MB）`);
+          finish(null, { bytes, path: dest });
+        });
+        res.pipe(out);
+      });
+      req.setTimeout(timeoutMs, () => req.destroy(new Error("浏览器下载超时")));
+      req.on("error", (err2) => finish(err2));
+    };
+    try {
+      visit(url);
+    } catch (err2) {
+      finish(err2);
+    }
+  });
+}
+async function getChromeForTestingInfo({ platformName = process.platform, arch = process.arch, fetchImpl = fetch, timeoutMs = 3e4 } = {}) {
+  const platformKey = platformName === "win32" || platformName === "windows" ? "win64" : platformName === "linux" ? "linux64" : null;
+  if (!platformKey) throw new Error(`当前平台不支持自动下载 Chrome for Testing: ${platformName}`);
+  if (arch !== "x64") throw new Error(`当前 CPU 架构不支持自动下载 Chrome for Testing: ${arch}（可手动设置 BROWSER_PATH）`);
+  const res = await fetchImpl(CFT_JSON_URL, { signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`获取 Chrome for Testing 版本失败 HTTP ${res.status}`);
+  const data = await res.json();
+  const version = data?.channels?.Stable?.version;
+  const entry = (data?.channels?.Stable?.downloads?.chrome || []).find((d) => d.platform === platformKey);
+  if (!version || !entry?.url) throw new Error(`Chrome for Testing 元数据缺少 ${platformKey} 下载地址`);
+  return { version, platformKey, url: entry.url };
+}
+async function downloadChromeForTesting({ cacheDir, platformName = process.platform, arch = process.arch, logger = null, fetchImpl = fetch, downloadImpl = downloadFile } = {}) {
+  const info = await getChromeForTestingInfo({ platformName, arch, fetchImpl });
+  const targetDir = import_node_path5.default.join(cacheDir, info.version, info.platformKey);
+  const existing = exeFromExtractDir(targetDir, info.platformKey);
+  if (existing) return { exe: existing, version: info.version, source: "managed-cache", browser: "Chrome for Testing" };
+  safeLog(logger, "info", "browser_install_start", `未找到可用浏览器，自动下载 Chrome for Testing ${info.version}（${info.platformKey}）到脚本目录 browser-cache，约 150–200 MB，请稍候…`);
+  const zipPath = import_node_path5.default.join(cacheDir, info.version, `chrome-${info.platformKey}.zip`);
+  ensureDir(import_node_path5.default.dirname(zipPath));
+  await downloadImpl(info.url, zipPath, { logger });
+  const zip = import_node_fs6.default.readFileSync(zipPath);
+  if (zip.length < 1024 * 1024) throw new Error("下载的浏览器压缩包异常偏小，已拒绝解压");
+  extractZipBuffer(zip, targetDir, logger);
+  const exe = exeFromExtractDir(targetDir, info.platformKey);
+  if (!exe) throw new Error("浏览器压缩包解压后未找到可执行文件");
+  try {
+    import_node_fs6.default.rmSync(zipPath, { force: true });
+  } catch {
+  }
+  const meta = { exe, version: info.version, browser: "Chrome for Testing", platform: info.platformKey, installedAt: (/* @__PURE__ */ new Date()).toISOString() };
+  ensureDir(cacheDir);
+  import_node_fs6.default.writeFileSync(import_node_path5.default.join(cacheDir, "current.json"), JSON.stringify(meta, null, 2));
+  safeLog(logger, "info", "browser_install_complete", `Chrome for Testing ${info.version} 已安装到脚本目录 browser-cache`);
+  return { ...meta, source: "auto-installed" };
+}
+function findPkg() {
+  const candidates = ["pkg", "/data/data/com.termux/files/usr/bin/pkg"];
+  for (const c of candidates) {
+    if (c === "pkg") continue;
+    if (fileExists(c)) return c;
+  }
+  return process.env.PREFIX && fileExists(import_node_path5.default.join(process.env.PREFIX, "bin", "pkg")) ? import_node_path5.default.join(process.env.PREFIX, "bin", "pkg") : null;
+}
+function installTermuxChromium({ logger = null } = {}) {
+  const pkg = findPkg();
+  if (!pkg) return { ok: false, reason: "未找到 pkg 命令（请在 Termux 中手动执行: pkg install chromium）" };
+  safeLog(logger, "info", "browser_termux_install", "Termux 未找到 Chromium，尝试 pkg install -y chromium（可能需要几分钟）…");
+  try {
+    const r = (0, import_node_child_process3.spawnSync)(pkg, ["install", "-y", "chromium"], { timeout: 3e5, encoding: "utf8", env: { ...process.env, DEBIAN_FRONTEND: "noninteractive" } });
+    if (r.status !== 0) return { ok: false, reason: `pkg install chromium 失败（exit ${r.status}）` };
+    return { ok: true };
+  } catch (err2) {
+    return { ok: false, reason: `自动安装 Termux Chromium 失败: ${err2.message}` };
+  }
+}
+async function ensureManagedBrowser({
+  root,
+  explicitPath = null,
+  autoInstall = true,
+  platform = detectPlatform(),
+  env = process.env,
+  preferExtension = false,
+  logger = null,
+  fetchImpl = fetch,
+  downloadImpl = downloadFile,
+  cacheDir = null
+} = {}) {
+  const found = resolveSystemBrowser({ explicitPath, platform, env, preferExtension, logger });
+  if (found) return { path: found.exe, source: found.source };
+  const cache = import_node_path5.default.resolve(cacheDir || import_node_path5.default.join(root || process.cwd(), "browser-cache"));
+  const meta = readCacheMeta(cache);
+  if (meta) return { path: meta.exe, source: "managed-cache", version: meta.version };
+  if (!autoInstall) return { path: null, reason: "未找到可用浏览器，且 BROWSER_AUTO_INSTALL 已关闭" };
+  if (platform.isTermux) {
+    const r = installTermuxChromium({ logger });
+    if (r.ok) {
+      const found2 = resolveSystemBrowser({ explicitPath, platform, env, preferExtension, logger });
+      if (found2) return { path: found2.exe, source: "termux-pkg" };
+    }
+    return { path: null, reason: r.reason || "Termux Chromium 安装后仍未找到浏览器" };
+  }
+  try {
+    const r = await downloadChromeForTesting({ cacheDir: cache, platformName: platform.isWindows ? "windows" : "linux", arch: platform.arch || process.arch, logger, fetchImpl, downloadImpl });
+    return { path: r.exe, source: r.source, version: r.version };
+  } catch (err2) {
+    return { path: null, reason: `自动下载浏览器失败: ${err2.message}` };
+  }
+}
+
+// src/v9/entry.mjs
+var CAPTCHA_MODES = /* @__PURE__ */ new Set(["manual", "local-command", "external", "disabled"]);
+var EXTENSION_MODES = /* @__PURE__ */ new Set(["auto", "on", "off"]);
+var ctx = null;
+var browserState = null;
+var accounts = /* @__PURE__ */ new Map();
+var exitHookInstalled = false;
+function clampInt(value, fallback, min, max2) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max2, Math.max(min, Math.floor(n)));
+}
+function truthy(value, fallback) {
+  if (value === void 0 || value === null || value === "") return fallback;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  const s = String(value).trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(s)) return true;
+  if (["0", "false", "no", "off"].includes(s)) return false;
+  return fallback;
+}
+function makeLogger(raw) {
+  const safe = (level, event, message, fields) => {
+    try {
+      const fn = raw?.logger?.[level] || raw?.logger?.info;
+      if (typeof fn === "function") fn(event, String(message ?? ""), fields || {});
+    } catch {
+    }
+  };
+  return {
+    debug: (event, message, fields) => {
+      if (raw?.logger?.debug) safe("debug", event, message, fields);
+    },
+    info: (event, message, fields) => safe("info", event, message, fields),
+    warn: (event, message, fields) => safe("warn", event, message, fields),
+    error: (event, message, fields) => safe("error", event, message, fields)
+  };
+}
+function normalizeConfig(raw = {}) {
+  const platform = raw.platform || detectPlatform();
+  const root = import_node_path6.default.resolve(raw.root || process.cwd());
+  const extensionMode = EXTENSION_MODES.has(String(raw.extensionMode)) ? String(raw.extensionMode) : "auto";
+  const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
+  const out = {
+    root,
+    version: String(raw.version || "1.9.0"),
+    gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
+    permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
+    fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
+    fstarApiBase: String(raw.fstarApiBase || "https://fatris.fans/api/fstar-permit").replace(/\/+$/, ""),
+    platform,
+    browser: {
+      auto: truthy(raw.browserAuto, true),
+      autoInstall: truthy(raw.browserAutoInstall, true),
+      headless: truthy(raw.browserHeadless, true),
+      path: String(raw.browserPath || ""),
+      proxy: String(raw.browserProxy || ""),
+      envVary: truthy(raw.browserEnvVary, true),
+      staggerMs: clampInt(raw.browserStaggerMs, 1200, 0, 3e4),
+      extensionMode,
+      extensionDir: String(raw.extensionDir || "")
+    },
+    captcha: {
+      mode: captchaMode,
+      maxAttempts: clampInt(raw.captchaMaxAttempts, 3, 1, 10),
+      backoffBaseMs: clampInt(raw.captchaBackoffMs, 1500, 100, 6e4),
+      maxBackoffMs: 15e3,
+      pauseMs: clampInt(raw.captchaPauseMs, 3e5, 1e3, 864e5),
+      manualTimeoutMs: clampInt(raw.captchaManualTimeoutMs, 18e4, 5e3, 36e5),
+      refreshBeforeRetry: true,
+      localCommand: String(raw.captchaCommand || ""),
+      localArgs: [],
+      localTimeoutMs: clampInt(raw.captchaLocalTimeoutMs, 45e3, 1e3, 6e5),
+      externalEndpoint: raw.captchaExternalUrl ? String(raw.captchaExternalUrl) : null,
+      externalApiKeyEnv: String(raw.captchaExternalKeyEnv || "FTS_CAPTCHA_API_KEY"),
+      allowExternalSolving: captchaMode === "external" && Boolean(raw.captchaExternalUrl),
+      externalTimeoutMs: clampInt(raw.captchaExternalTimeoutMs, 3e4, 1e3, 6e5)
+    },
+    browserTimeouts: {
+      pageMs: clampInt(raw.browserPageTimeoutMs, 2e4, 1e3, 12e4),
+      launchMs: clampInt(raw.browserLaunchTimeoutMs, 45e3, 5e3, 3e5)
+    },
+    logger: makeLogger(raw)
+  };
+  out.captcha.maxBackoffMs = Math.max(out.captcha.maxBackoffMs, out.captcha.backoffBaseMs);
+  out.profiles = {
+    v9: { id: "v9", label: "V9", apiBase: out.permitApiBase, pageUrl: out.gameUrl, captchaRefreshBody: null },
+    fstar: { id: "fstar", label: "FStar", apiBase: out.fstarApiBase, pageUrl: out.fstarGameUrl, captchaRefreshBody: (room) => ({ room }) }
+  };
+  return out;
+}
+function reset() {
+  const old = browserState;
+  browserState = {
+    handle: null,
+    launching: null,
+    disabledUntil: 0,
+    extensionChecked: false,
+    extensionPending: null,
+    lastError: null,
+    pageFailures: 0
+  };
+  accounts = /* @__PURE__ */ new Map();
+  if (old?.handle) {
+    try {
+      old.handle.child?.kill();
+    } catch {
+    }
+  }
+}
+function configure(raw = {}) {
+  reset();
+  ctx = normalizeConfig(raw);
+  return getStatus();
+}
+function extensionDirFor() {
+  const configured = ctx.browser.extensionDir;
+  const candidates = [];
+  if (configured) candidates.push(import_node_path6.default.resolve(ctx.root, configured));
+  candidates.push(import_node_path6.default.join(ctx.root, "extension"), import_node_path6.default.join(ctx.root, "dist", "extension"));
+  const def = defaultExtensionDir({ cwd: ctx.root });
+  if (def) candidates.push(def);
+  for (const dir of candidates) {
+    try {
+      if (import_node_fs7.default.existsSync(import_node_path6.default.join(dir, "manifest.json"))) return dir;
+    } catch {
+    }
+  }
+  return null;
+}
+function browserConfigFor(noSandbox = false) {
+  return {
+    browser: {
+      executablePath: "",
+      headless: ctx.browser.headless,
+      extensionMode: ctx.browser.extensionMode,
+      selectorTimeoutMs: 5e3,
+      pageTimeoutMs: ctx.browserTimeouts.pageMs,
+      launchTimeoutMs: ctx.browserTimeouts.launchMs,
+      noSandbox: Boolean(noSandbox),
+      keepOpen: false,
+      userDataRoot: "browser-profiles"
+    },
+    network: {
+      chainId: 56,
+      permitBaseUrl: ctx.permitApiBase,
+      gameUrl: ctx.gameUrl
+    },
+    logging: {}
+  };
+}
+function installExitHook() {
+  if (exitHookInstalled) return;
+  exitHookInstalled = true;
+  process.once("exit", () => {
+    const child = browserState?.handle?.child;
+    try {
+      if (child && !child.killed) child.kill();
+    } catch {
+    }
+  });
+}
+async function launchManagedBrowser() {
+  const preferExtension = ctx.browser.extensionMode !== "off" && !ctx.platform.isTermux;
+  ctx.logger.info("browser_resolve", "正在定位/准备受管浏览器…", { auto: ctx.browser.auto, platform: ctx.platform.name });
+  const resolved = await ensureManagedBrowser({
+    root: ctx.root,
+    explicitPath: ctx.browser.path || null,
+    autoInstall: ctx.browser.autoInstall,
+    platform: ctx.platform,
+    env: process.env,
+    preferExtension,
+    logger: ctx.logger,
+    fetchImpl: fetch,
+    downloadImpl: downloadFile
+  });
+  if (!resolved.path) {
+    ctx.logger.warn("browser_unavailable", `未找到可用浏览器：${resolved.reason || "未知原因"}；不阻塞 V9 流程，改用 Node 最小请求头（仅 content-type/authorization）。可在 [18] 浏览器自动化 里设置 BROWSER_PATH 或开启自动安装。`);
+    browserState.disabledUntil = Date.now() + 3e5;
+    browserState.lastError = resolved.reason || "browser-unavailable";
+    return null;
+  }
+  const extDir = preferExtension ? extensionDirFor() : null;
+  const extNote = ctx.browser.extensionMode === "off" ? "扩展关闭" : ctx.platform.isTermux ? "Termux 强制禁用扩展" : extDir ? "扩展可用（加载结果启动后校验）" : "未找到扩展文件（auto 自动降级）";
+  ctx.logger.info("browser_selected", `受管浏览器来源: ${resolved.source}${resolved.version ? " " + resolved.version : ""}；${extNote}`);
+  const proxy = ctx.browser.proxy ? { raw: ctx.browser.proxy } : null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const noSandbox = attempt > 0;
+    try {
+      const handle = await launchBrowser({
+        config: browserConfigFor(noSandbox),
+        logger: ctx.logger,
+        platform: ctx.platform,
+        executablePath: resolved.path,
+        extensionDir: extDir,
+        dataDir: ctx.root,
+        profileId: "autofts-v9",
+        proxy,
+        headless: ctx.platform.isTermux ? true : ctx.browser.headless,
+        ephemeral: false
+      });
+      if (noSandbox) ctx.logger.warn("browser_nosandbox_retry", "浏览器首次启动遇到沙箱/zygote 限制，已用 --no-sandbox 重试（仅本进程，受控隔离 profile）");
+      return handle;
+    } catch (err2) {
+      const sandboxIssue = /sandbox|zygote|SUID|setuid|namespace/i.test(String(err2?.message || ""));
+      if (attempt === 0 && sandboxIssue && !ctx.platform.isTermux) {
+        ctx.logger.warn("browser_launch_sandbox_retry", `浏览器启动受沙箱限制，尝试加 --no-sandbox 重试：${String(err2.message).slice(0, 140)}`);
+        continue;
+      }
+      ctx.logger.warn("browser_launch_failed", `受控浏览器启动失败：${String(err2.message || err2).slice(0, 220)}；继续用 Node 最小请求头（不绕过官方校验）。`);
+      browserState.disabledUntil = Date.now() + 3e5;
+      browserState.lastError = String(err2.message || err2);
+      return null;
+    }
+  }
+  return null;
+}
+async function ensureBrowser() {
+  if (!ctx.browser.auto) return null;
+  if (browserState.handle) return browserState.handle;
+  if (browserState.launching) return browserState.launching;
+  if (browserState.disabledUntil && Date.now() < browserState.disabledUntil) return null;
+  browserState.launching = (async () => {
+    try {
+      const handle = await launchManagedBrowser();
+      if (!handle) return null;
+      browserState.handle = handle;
+      installExitHook();
+      return handle;
+    } catch (err2) {
+      ctx.logger.warn("browser_init_failed", `浏览器初始化异常：${String(err2.message || err2).slice(0, 200)}；改用 Node 最小请求头。`);
+      browserState.disabledUntil = Date.now() + 3e5;
+      browserState.lastError = String(err2.message || err2);
+      return null;
+    } finally {
+      browserState.launching = null;
+    }
+  })();
+  return browserState.launching;
+}
+function newAccount(address, profile) {
+  return {
+    profile,
+    address: address.toLowerCase(),
+    page: null,
+    contextId: null,
+    env: null,
+    client: null,
+    clientTransportKind: null,
+    captchaManager: null,
+    pausedUntil: 0,
+    pauseReason: null,
+    pageFailureAt: 0
+  };
+}
+async function ensureAccountPage(acct) {
+  if (!ctx.browser.auto) return;
+  if (acct.page) return;
+  if (acct.pageFailureAt && Date.now() - acct.pageFailureAt < 3e5) return;
+  const handle = await ensureBrowser();
+  if (!handle) return;
+  let page = null;
+  let contextId = null;
+  try {
+    contextId = await handle.createContext();
+    page = await handle.newPage({ contextId });
+    if (ctx.browser.envVary) {
+      const env = createEnvironmentProfile({
+        seed: `autofts-v9:${acct.address}`,
+        platform: ctx.platform.name,
+        chromeMajor: handle.major,
+        index: 0,
+        headless: ctx.browser.headless
+      });
+      await page.applyEnvironment(env, { fullVersion: handle.fullVersion });
+      acct.env = env;
+    }
+    const profile = ctx.profiles[acct.profile];
+    page.baseUrl = profile.apiBase;
+    await page.navigate(profile.pageUrl);
+    await page.waitForOrigin(new URL(profile.pageUrl).origin, { timeoutMs: ctx.browserTimeouts.pageMs });
+    if (!browserState.extensionChecked) {
+      if (!browserState.extensionPending) {
+        browserState.extensionPending = Promise.resolve().then(() => handle.detectExtension(page)).then((extension) => {
+          browserState.extensionChecked = true;
+          const mode = extension?.mode || ctx.browser.extensionMode;
+          if (extension?.requested) ctx.logger.info("browser_extension", `扩展加载结果: ${extension.loaded ? "已加载 " + (extension.id || "") : "未加载明确降级 CDP-only"}`);
+          else if (mode === "on") ctx.logger.warn("browser_extension", "显式要求扩展但未请求加载，将按扩展加载失败处理");
+        }).catch((err2) => {
+          browserState.extensionChecked = true;
+          ctx.logger.warn("browser_extension_failed", `扩展加载失败：${String(err2.message || err2).slice(0, 200)}；继续时按 CDP-only/Node 最小请求头处理`);
+          if (ctx.browser.extensionMode === "on") {
+            browserState.lastError = String(err2.message || err2);
+            browserState.disabledUntil = Date.now() + 3e5;
+          }
+        }).finally(() => {
+          browserState.extensionPending = null;
+        });
+      }
+      await browserState.extensionPending;
+    }
+    if (ctx.browser.extensionMode === "on" && !handle.extension?.loaded) {
+      throw new FatrisError("EXTENSION_LOAD_FAILED", "显式要求加载扩展，但扩展没有加载成功；请检查 EXTENSION_DIR/浏览器是否支持 --load-extension");
+    }
+    acct.page = page;
+    acct.contextId = contextId;
+    ctx.logger.info("browser_page_ready", `${profile.label} 账号浏览器上下文已就绪${acct.env ? `（环境画像 ${acct.env.locale}/${acct.env.timezone}，${acct.env.viewport.width}×${acct.env.viewport.height}）` : ""}`);
+  } catch (err2) {
+    try {
+      await page?.close();
+    } catch {
+    }
+    acct.page = null;
+    acct.contextId = null;
+    acct.pageFailureAt = Date.now();
+    browserState.pageFailures++;
+    ctx.logger.warn("browser_page_failed", `${ctx.profiles[acct.profile].label} 账号浏览器上下文初始化失败：${String(err2.message || err2).slice(0, 220)}；该账号本次改用 Node 最小请求头（不绕过官方校验）。`);
+    if (browserState.pageFailures >= 2 || ctx.browser.extensionMode === "on") {
+      const h = browserState.handle;
+      browserState.handle = null;
+      try {
+        await h?.close();
+      } catch {
+      }
+      browserState.disabledUntil = Date.now() + 3e5;
+    }
+  }
+}
+function buildManualFileStrategy(acct) {
+  const timeoutMs = ctx.captcha.manualTimeoutMs;
+  const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.env.FTS_CAPTCHA_FORCE_FILE !== "1";
+  const tmpDir = import_node_path6.default.join(ctx.root, "logs", "captcha");
+  if (tty) {
+    return createManualStrategy({ broker: null, tty: true, tmpDir, timeoutMs });
+  }
+  const suffix = `${acct.profile}-${acct.address.slice(2, 8)}`;
+  const inbox = import_node_path6.default.join(ctx.root, "logs", `captcha-answer-${suffix}.txt`);
+  const cancelFile = import_node_path6.default.join(ctx.root, "logs", `captcha-cancel-${suffix}.txt`);
+  return {
+    name: "manual-file",
+    async solve({ challenge }) {
+      const file = writeCaptchaTemp(challenge, tmpDir, "manual");
+      try {
+        try {
+          import_node_fs7.default.rmSync(inbox, { force: true });
+          import_node_fs7.default.rmSync(cancelFile, { force: true });
+        } catch {
+        }
+        ctx.logger.warn(
+          "captcha_manual_required",
+          `需要人工验证码（${challenge.prompt}）；图片已保存: ${file}；请将答案写入 ${inbox}（写 r 换图，写 q 暂停）。最多等待 ${Math.round(timeoutMs / 1e3)} 秒。答案文件会在读取后删除，不会写入日志。`
+        );
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (import_node_fs7.default.existsSync(cancelFile)) {
+            try {
+              import_node_fs7.default.rmSync(cancelFile, { force: true });
+            } catch {
+            }
+            return { action: "cancel" };
+          }
+          let raw = null;
+          try {
+            raw = import_node_fs7.default.readFileSync(inbox, "utf8");
+          } catch {
+          }
+          if (raw !== null) {
+            try {
+              import_node_fs7.default.rmSync(inbox, { force: true });
+            } catch {
+            }
+            const text = String(raw).trim().slice(0, 200);
+            if (text.toLowerCase() === "r" || text.toLowerCase() === "refresh") return { action: "refresh" };
+            if (text.toLowerCase() === "q" || text.toLowerCase() === "cancel") return { action: "cancel" };
+            if (text) return { captchaId: challenge.captchaId, captchaAnswer: text };
+          }
+          await sleep(400);
+        }
+        throw new FatrisError("USER_CANCELLED", `等待人工验证码超时（${Math.round(timeoutMs / 1e3)} 秒），该账号本实例已暂停`);
+      } finally {
+        removeCaptchaTemp(file);
+        try {
+          import_node_fs7.default.rmSync(inbox, { force: true });
+          import_node_fs7.default.rmSync(cancelFile, { force: true });
+        } catch {
+        }
+      }
+    }
+  };
+}
+function captchaFor(acct) {
+  if (acct.captchaManager) return acct.captchaManager;
+  const tmpDir = import_node_path6.default.join(ctx.root, "logs", "captcha");
+  const config = { captcha: ctx.captcha };
+  let strategy;
+  if (ctx.captcha.mode === "manual") strategy = buildManualFileStrategy(acct);
+  else if (ctx.captcha.mode === "local-command") strategy = createLocalCommandStrategy({ command: ctx.captcha.localCommand, args: [], timeoutMs: ctx.captcha.localTimeoutMs, tmpDir, logger: ctx.logger });
+  else if (ctx.captcha.mode === "external") strategy = createExternalStrategy({ endpoint: ctx.captcha.externalEndpoint, apiKeyEnv: ctx.captcha.externalApiKeyEnv, allowExternalSolving: ctx.captcha.allowExternalSolving, timeoutMs: ctx.captcha.externalTimeoutMs });
+  else strategy = createDisabledStrategy();
+  const manager = new CaptchaManager({
+    config,
+    logger: ctx.logger,
+    strategy,
+    onState: (state) => {
+      if (state.pausedUntil) {
+        acct.pausedUntil = Number(state.pausedUntil) || acct.pausedUntil;
+        acct.pauseReason = state.pauseReason || acct.pauseReason;
+      } else if (state.lastStatus === "accepted") {
+        acct.pausedUntil = 0;
+        acct.pauseReason = null;
+      }
+    }
+  });
+  acct.captchaManager = manager;
+  return manager;
+}
+function deterministicDelay(address, room, round) {
+  if (!ctx.browser.staggerMs) return 0;
+  const text = `${address}|${room}|${round}`;
+  let h = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return Math.floor((h >>> 0) / 4294967296 * ctx.browser.staggerMs);
+}
+function pageTransportFor(acct) {
+  return {
+    kind: "page",
+    async request({ path: requestPath, body, token = null }) {
+      const res = await acct.page.postPermitApi({
+        path: requestPath,
+        body,
+        token,
+        preferExtension: ctx.browser.extensionMode !== "off"
+      });
+      return { status: res.status, body: res.body };
+    }
+  };
+}
+async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound } = {}) {
+  if (!ctx) throw new FatrisError("V9_NOT_CONFIGURED", "V9/FStar 许可引擎尚未配置");
+  const profileId = String(profile || "v9").toLowerCase();
+  const star = ctx.profiles[profileId];
+  if (!star) throw new FatrisError("PROFILE_INVALID", `未知的许可通道: ${profileId}`);
+  const addr = String(address || "").trim();
+  if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) throw new FatrisError("WALLET_REQUIRED", "缺少有效钱包地址");
+  if (!privateKey) throw new FatrisError("WALLET_REQUIRED", "缺少钱包私钥");
+  const roomNumber = Number(room);
+  if (!Number.isInteger(roomNumber) || roomNumber < 0 || roomNumber > 255) throw new FatrisError("ROOM_INVALID", "房间号无效");
+  const exp = String(expectedRound ?? "");
+  if (!/^\d+$/.test(exp) || BigInt(exp) <= 0n) throw new FatrisError("ROUND_REQUIRED", "缺少当前开放的 expectedRound");
+  const walletKey = addr.toLowerCase();
+  const key = `${profileId}|${walletKey}`;
+  let acct = accounts.get(key);
+  if (!acct) {
+    acct = newAccount(addr, profileId);
+    accounts.set(key, acct);
+  }
+  if (acct.pausedUntil && acct.pausedUntil > Date.now()) {
+    throw new CaptchaPausedError(`${star.label} 验证码暂停窗口内（原因: ${acct.pauseReason || "paused"}），到期后自动恢复`, { pausedUntil: acct.pausedUntil, reason: acct.pauseReason || "paused" });
+  }
+  const delay = deterministicDelay(`${profileId}|${walletKey}`, roomNumber, exp);
+  if (delay > 0) await sleep(delay);
+  if (ctx.browser.auto) await ensureAccountPage(acct);
+  let transport;
+  if (acct.page) transport = pageTransportFor(acct);
+  else transport = createNodeTransport({
+    baseUrl: star.apiBase,
+    fetchImpl: fetch,
+    timeoutMs: 3e4,
+    headersBuilder: ({ token }) => buildMinimalHeaders({ token })
+  });
+  if (!acct.client || acct.clientTransportKind !== transport.kind) {
+    const wallet = new LocalWalletAdapter({ privateKey });
+    if (wallet.address.toLowerCase() !== walletKey) throw new FatrisError("WALLET_ADDRESS_MISMATCH", "私钥与账号地址不一致，拒绝签名");
+    acct.client = new EntryPermitClient({
+      baseUrl: star.apiBase,
+      walletAddress: addr,
+      wallet,
+      transport,
+      logger: ctx.logger,
+      maxAuthRetries: 1,
+      captchaManager: captchaFor(acct),
+      captchaRefreshBody: star.captchaRefreshBody
+    });
+    acct.clientTransportKind = transport.kind;
+  } else {
+    acct.client.transport = transport;
+    acct.client.captchaManager = captchaFor(acct);
+  }
+  let raw;
+  try {
+    raw = await acct.client.getPermit(roomNumber, { captchaManager: captchaFor(acct) });
+  } catch (err2) {
+    if (err2?.code === "CAPTCHA_PAUSED" || err2?.code === "USER_CANCELLED" || err2?.code === "CAPTCHA_STRATEGY_DISABLED" || err2?.code === "MANUAL_UNAVAILABLE") {
+      const snap = acct.captchaManager?.snapshot?.() || {};
+      acct.pausedUntil = Number(err2.pausedUntil || snap.pausedUntil) || Date.now() + ctx.captcha.pauseMs;
+      acct.pauseReason = err2.reason || snap.pauseReason || err2.code || "paused";
+      ctx.logger.warn("captcha_paused_account", `[${star.label}] 账号 ${addr.slice(0, 10)}… 验证码暂停约 ${Math.ceil((acct.pausedUntil - Date.now()) / 1e3)} 秒（原因 ${acct.pauseReason}）；不影响其他账号和其他星。`);
+    }
+    throw err2;
+  }
+  const valid = validatePermit(raw, { wallet: addr, room: roomNumber, expectedRound: exp, nowSec: Math.floor(Date.now() / 1e3) });
+  return { profile: profileId, permit: valid.permit, signature: valid.signature };
+}
+function getStatus() {
+  if (!ctx) return { configured: false };
+  return {
+    configured: true,
+    version: ctx.version,
+    browserAuto: ctx.browser.auto,
+    browserReady: Boolean(browserState?.handle),
+    browserDisabledUntil: browserState?.disabledUntil || 0,
+    extension: browserState?.handle?.extension ? {
+      mode: browserState.handle.extension.mode || ctx.browser.extensionMode,
+      requested: Boolean(browserState.handle.extension.requested),
+      loaded: Boolean(browserState.handle.extension.loaded),
+      id: browserState.handle.extension.id || null,
+      degraded: Boolean(browserState.handle.extension.degraded),
+      degradedReason: browserState.handle.extension.degradedReason || null
+    } : null,
+    accounts: [...accounts.values()].map((a) => ({
+      profile: a.profile,
+      address: a.address,
+      page: Boolean(a.page),
+      transport: a.page ? "page" : "node",
+      pausedUntil: a.pausedUntil || 0,
+      envId: a.env?.id || null
+    })),
+    lastError: browserState?.lastError || null
+  };
+}
+async function close() {
+  const h = browserState?.handle;
+  browserState.handle = null;
+  if (h) {
+    try {
+      await h.close();
+    } catch {
+    }
+  }
+  accounts = /* @__PURE__ */ new Map();
+}
+var _test = {
+  extractZipBuffer,
+  getChromeForTestingInfo,
+  resolveSystemBrowser,
+  ensureManagedBrowser,
+  downloadFile,
+  buildEnvironmentInitScript,
+  createEnvironmentProfile,
+  parseCaptchaDetails,
+  validatePermit,
+  deterministicDelay: (...args) => deterministicDelay(...args)
+};
+globalThis.__FTSV9 = {
+  configure,
+  acquirePermit,
+  getStatus,
+  close,
+  _test
+};
+var entry_default = globalThis.__FTSV9;
+// Annotate the CommonJS export names for ESM import in node:
+0 && (module.exports = {
+  _test,
+  acquirePermit,
+  close,
+  configure,
+  getStatus
+});

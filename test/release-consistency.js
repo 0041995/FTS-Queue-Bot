@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * 发行一致性检查（v1.8.6）
+ * 发行一致性检查（v1.9.0）
  *
  * 保证"源代码、发行版、README"三者对得上：
  *   - VERSION / README / RELEASE_NOTES / core.js 的版本号一致
  *   - 模板占位符与构建产物一致，产物里没有残留占位符或旧引擎版本号
- *   - dist/ 6 个附件齐全，SHA256SUMS.txt 与实际文件哈希逐项一致
- *   - dist 内嵌的引擎/更新器与 src/ 一致
+ *   - dist/ 旧 5 产物 + 5 个扩展附件齐全，SHA256SUMS.txt 与实际哈希逐项一致
+ *   - dist 内嵌的 V9/FStar 引擎与 src/core.js、src/v9.js 一致
  *   - 示例配置的安全默认值与代码默认值一致
  *   - 发版工作流走 tag 触发、跑全量测试、使用统一的 RELEASE_NOTES.md
  *
@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const ROOT = path.dirname(__dirname);
-const VER = '1.8.6';
+const VER = '1.9.0';
 
 let bad = 0;
 function check(name, cond, detail) {
@@ -33,6 +33,10 @@ check('README 标注当前版本 v' + VER, read('README.md').includes('当前版
 check('RELEASE_NOTES.md 标题为 v' + VER, read('RELEASE_NOTES.md').startsWith('# v' + VER));
 const core = read('src/core.js');
 check('core.js 回落版本为 ' + VER, core.includes("|| '" + VER + "'"));
+check('core.js 默认队列为 V9', core.includes("'0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E', 'QUEUE_ADDR'"));
+check('core.js 含 V9/FStar 许可引擎接线', core.includes("V9ENGINE.acquirePermit") && core.includes("profile: 'fstar'"));
+const v9src = read('src/v9.js');
+check('src/v9.js 存在且含 V9+FStar 许可 API', v9src.includes('/api/fstar-permit') && v9src.includes('entry-permit'));
 check('core.js 不再有 2.2-v8 引擎版本号', !core.includes("'2.2-v8'"));
 for (const t of ['templates/autofts.sh.tpl', 'templates/autofts.ps1.tpl']) {
   check(t + ' 使用 @@VERSION@@ 占位符', read(t).includes('@@VERSION@@'));
@@ -63,9 +67,28 @@ check('APPROVE_ROUNDS=1', cfg.APPROVE_ROUNDS === 1);
 check('APPROVE_MAX_ROUNDS=3', cfg.APPROVE_MAX_ROUNDS === 3);
 check('APPROVE_MAX_USD=100', cfg.APPROVE_MAX_USD === 100);
 check('UPDATE_REPO 指向官方仓库', cfg.UPDATE_REPO === '0041995/FTS-Queue-Bot');
+check('BROWSER_AUTO 默认 true', cfg.BROWSER_AUTO === true);
+check('BROWSER_AUTO_INSTALL 默认 true', cfg.BROWSER_AUTO_INSTALL === true);
+check('BROWSER_HEADLESS 默认 true', cfg.BROWSER_HEADLESS === true);
+check('BROWSER_ENV_VARY 默认 true', cfg.BROWSER_ENV_VARY === true);
+check('BROWSER_STAGGER_MS 默认 1200', cfg.BROWSER_STAGGER_MS === 1200);
+check('EXTENSION_MODE 默认 auto', cfg.EXTENSION_MODE === 'auto');
+check('CAPTCHA_MODE 默认 manual', cfg.CAPTCHA_MODE === 'manual');
+check('CAPTCHA_MAX_ATTEMPTS 默认 3', cfg.CAPTCHA_MAX_ATTEMPTS === 3);
+check('CAPTCHA_PAUSE_MS 默认 300000', cfg.CAPTCHA_PAUSE_MS === 300000);
+check('FSTAR_ENABLED 默认 true（同时入场）', cfg.FSTAR_ENABLED === true);
+check('FSTAR_ROOMS 默认 [0,1,2]', Array.isArray(cfg.FSTAR_ROOMS) && cfg.FSTAR_ROOMS.join(',') === '0,1,2');
+check('FSTAR_QUEUE_ADDR 默认官方 FStar 队列', cfg.FSTAR_QUEUE_ADDR === '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1');
+check('FSTAR_API_BASE 默认官方 FStar 许可 API', cfg.FSTAR_API_BASE === 'https://fatris.fans/api/fstar-permit');
+check('FSTAR_DAILY_ENTRY_LIMIT 默认 0', cfg.FSTAR_DAILY_ENTRY_LIMIT === 0);
+check('已移除 CHILD_* 占位设置', !Object.keys(cfg).some(k => k.startsWith('CHILD_')));
 
 console.log('\n--- 发行版产物 ---');
-const assets = ['autofts.sh', 'autofts.ps1', 'update.sh', 'update.ps1', 'update.js'];
+const assets = [
+  'autofts.sh', 'autofts.ps1', 'update.sh', 'update.ps1', 'update.js',
+  'autofts-extension-1.9.0.crx', 'autofts-extension-1.9.0.zip',
+  'extension-id.txt', 'extension-id.json', 'extension-public-key.pem'
+];
 for (const a of assets) check('dist/' + a + ' 存在', exists('dist/' + a));
 check('dist/SHA256SUMS.txt 存在', exists('dist/SHA256SUMS.txt'));
 if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
@@ -77,13 +100,14 @@ if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
   }
   check('dist/autofts.sh 内嵌新授权逻辑', read('dist/autofts.sh').includes('function computeApproveTarget('));
   check('dist/autofts.sh 内嵌资金字段冻结', read('dist/autofts.sh').includes('WEB_SYNC_ALLOW_FUNDS_KEYS'));
+  check('dist/autofts.sh 内嵌 V9/FStar 许可引擎', read('dist/autofts.sh').includes('api/fstar-permit') && read('dist/autofts.sh').includes('enterQueueWithPermit'));
   check('dist/update.js 与 src/update.js 逐字节一致',
     sha('dist/update.js') === sha('src/update.js'));
   check('dist/update.sh 无残留占位符', !read('dist/update.sh').includes('@@'));
   check('dist/update.ps1 无残留占位符', !read('dist/update.ps1').includes('@@'));
 
   const lines = read('dist/SHA256SUMS.txt').trim().split(/\r?\n/);
-  check('SHA256SUMS.txt 恰好 5 行', lines.length === 5, String(lines.length));
+  check('SHA256SUMS.txt 恰好 ' + assets.length + ' 行', lines.length === assets.length, String(lines.length));
   const map = {};
   for (const l of lines) {
     const m = /^([a-fA-F0-9]{64})\s+(\S+)$/.exec(l.trim());
@@ -101,9 +125,9 @@ check('校验 VERSION 与 tag 一致', wf.includes('校验 VERSION 与 tag 一�
 check('Release 正文统一用 RELEASE_NOTES.md', wf.includes('--notes-file RELEASE_NOTES.md'));
 check('同版本可覆盖附件', wf.includes('--clobber'));
 check('用 build.py 生成校验和', wf.includes('python3 build/build.py'));
-for (const t of ['web-sync.js', 'trade.js', 'safety-guards.js', 'update-vercmp.js', 'release-consistency.js', 'perf-guards.js']) {
-  check('CI 跑 test/' + t, wf.includes('node test/' + t));
-}
+check('发版前校验扩展产物', wf.includes('node build/build-extension.mjs --verify'));
+check('发版前跑统一回归入口（含 v9-engine.test.mjs）', wf.includes('node test/run-all.js'));
+check('Release 附件含扩展 CRX/ZIP 与 ID 元数据', wf.includes('autofts-extension-1.9.0.crx') && wf.includes('autofts-extension-1.9.0.zip') && wf.includes('extension-id.json'));
 
 console.log('');
 if (bad === 0) { console.log('✅ 全部通过: 源代码 / 发行版 / README 完全对齐到 v' + VER); process.exit(0); }

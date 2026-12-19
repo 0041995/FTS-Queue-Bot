@@ -33,6 +33,12 @@ jobs:
             exit 1
           fi
 
+      - name: 安装测试/扩展校验依赖
+        run: npm install ethers@6.15.0 ws@8.18.0 fflate@0.8.2 --no-audit --no-fund --ignore-scripts --no-save
+
+      - name: 校验已入库的 1.9.0 扩展产物
+        run: node build/build-extension.mjs --verify
+
       - name: 构建单文件脚本与校验和
         run: python3 build/build.py
 
@@ -57,33 +63,14 @@ jobs:
         run: |
           node --version
           node --check src/core.js
+          node --check src/v9.js
           node --check src/probe.js
           node --check src/update.js
           node --check dist/update.js
           echo "引擎语法 OK"
 
-      - name: 回归测试（全部 19 项）
-        run: |
-          npm install ethers@6.15.0 ws@8.18.0 --no-audit --no-fund --ignore-scripts --no-save
-          node test/sendtx-nonce.js
-          node test/approve-guard.js
-          node test/claims-flex.js
-          node test/semaphore-concurrency.js 8
-          node test/semaphore-concurrency.js 16
-          node test/rate-limits.js
-          node test/node-pool.js
-          node test/node-and-install.js
-          node test/alignment-fatris.js
-          node test/wallet-crypto.js
-          node test/auto-encrypt.js
-          node test/web-sync.js
-          node test/trade.js
-          node test/daily-limit.js
-          node test/safety-guards.js
-          node test/update-vercmp.js
-          node test/dep-install.js
-          node test/release-consistency.js
-          node test/perf-guards.js
+      - name: 回归测试（全部 20 项，含 V9/FStar 本地引擎测试）
+        run: node test/run-all.js
 
       - name: 校验发行版校验和
         run: |
@@ -96,7 +83,10 @@ jobs:
         run: |
           VERSION="$(tr -d ' \r\n' < VERSION)"
           TAG="v${VERSION}"
-          ASSETS=(dist/autofts.sh dist/autofts.ps1 dist/update.sh dist/update.ps1 dist/update.js dist/SHA256SUMS.txt)
+          ASSETS=(dist/autofts.sh dist/autofts.ps1 dist/update.sh dist/update.ps1 dist/update.js \
+            dist/autofts-extension-1.9.0.crx dist/autofts-extension-1.9.0.zip \
+            dist/extension-id.txt dist/extension-id.json dist/extension-public-key.pem \
+            dist/SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在，覆盖附件并更新说明"
             gh release upload "$TAG" "${ASSETS[@]}" --clobber

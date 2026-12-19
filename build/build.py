@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-把 src/core.js、src/probe.js、src/update.js 注入两个模板，生成可直接分发的单文件脚本，
+把 src/core.js、src/v9.js、src/probe.js、src/update.js 注入两个模板，生成可直接分发的单文件脚本，
 并生成 dist/SHA256SUMS.txt（v1.8.0：本地发行版与 CI Release 附件使用同一套生成逻辑）。
 
 产物:
@@ -10,7 +10,7 @@
     dist/update.sh         POSIX 一键更新器
     dist/update.ps1        Windows 一键更新器
     dist/update.js         更新器本体
-    dist/SHA256SUMS.txt    上述 5 个文件的 SHA-256（sha256sum 格式）
+    dist/SHA256SUMS.txt    上述 5 个文件 + 扩展附件的 SHA-256（sha256sum 格式）
 
 为什么 ps1 必须是 CRLF + BOM:
     * 没有 BOM，PowerShell 5.1 会按系统代码页(中文机器是 GBK)解析，中文全部乱码；
@@ -63,12 +63,18 @@ def main():
     if not version:
         sys.exit("错误: VERSION 文件为空")
     core = read_text(os.path.join(SRC_DIR, "core.js"))
+    v9 = read_text(os.path.join(SRC_DIR, "v9.js"))
     probe = read_text(os.path.join(SRC_DIR, "probe.js"))
     updater = read_text(os.path.join(SRC_DIR, "update.js"))
-    for name, body in (("src/core.js", core), ("src/probe.js", probe), ("src/update.js", updater)):
+    for name, body in (("src/core.js", core), ("src/v9.js", v9), ("src/probe.js", probe), ("src/update.js", updater)):
         check_ps_safe(name, body)
     # 模板里占位符独占一行，源码结尾的换行要先去掉，否则会多出一个空行
-    core_inject = core.rstrip("\n")
+    # v1.9.0: 先执行 V9/FStar 许可与受管浏览器引擎（IIFE 避免与旧核心的顶层变量冲突），
+    # 再执行原 core.js。运行时仍然只有 autofts.sh / autofts.ps1 这一个系统脚本。
+    v9_inject = v9.rstrip("\n")
+    if "@@" in v9_inject:
+        sys.exit("错误: src/v9.js 里还有没替换的 @@ 占位符（请重新运行 build/build-v9.mjs）")
+    core_inject = "'use strict';\n(function () {\n" + v9_inject + "\n})();\n" + core.rstrip("\n")
     probe_inject = probe.rstrip("\n")
     update_inject = updater.rstrip("\n")
 
@@ -125,8 +131,18 @@ def main():
             if "@@" in f.read():
                 sys.exit("错误: %s 里还有没替换的占位符" % os.path.basename(path))
 
-    # ---- v1.8.0: 统一生成 SHA256SUMS.txt（逻辑同 v1.7.1）----
+    # ---- v1.9.0: 统一生成 SHA256SUMS.txt（旧 5 个产物 + 可选扩展附件）----
+    # 扩展产物由 build/build-extension.mjs 生成并入库；这里只把它们纳入同一份校验清单。
     summed = ["autofts.sh", "autofts.ps1", "update.sh", "update.ps1", "update.js"]
+    ext_assets = [
+        "autofts-extension-%s.crx" % version,
+        "autofts-extension-%s.zip" % version,
+        "extension-id.txt", "extension-id.json", "extension-public-key.pem",
+    ]
+    if all(os.path.exists(os.path.join(DIST_DIR, n)) for n in ext_assets):
+        summed += ext_assets
+    else:
+        print("警告: dist/ 扩展附件不齐全（请先运行 node build/build-extension.mjs）；本次 SHA256SUMS 只汇总旧 5 个产物")
     sums_path = os.path.join(DIST_DIR, "SHA256SUMS.txt")
     lines = []
     for name in summed:

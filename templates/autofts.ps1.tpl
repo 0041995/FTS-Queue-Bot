@@ -441,6 +441,27 @@ $Script:WizSellOn = '0'; $Script:WizSellMode = 'fixed'; $Script:WizSellPrice = '
 $Script:WizApproveMode = 'rounds'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''
 $Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
 $Script:WizDailyLimit = '0'
+# ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
+# 布尔在向导内用 '0'/'1' 表示，写入 config.json 时统一序列化为 true/false。
+$Script:WizBrowserAuto = '1'
+$Script:WizBrowserAutoInstall = '1'
+$Script:WizBrowserHeadless = '1'
+$Script:WizBrowserPath = ''
+$Script:WizBrowserProxy = ''
+$Script:WizBrowserEnvVary = '1'
+$Script:WizBrowserStaggerMs = '1200'
+$Script:WizExtensionMode = 'auto'
+$Script:WizExtensionDir = ''
+$Script:WizCaptchaMode = 'manual'
+$Script:WizCaptchaMaxAttempts = '3'
+$Script:WizCaptchaPauseMs = '300000'
+$Script:WizCaptchaCommand = ''
+# FStar 已上线子币（星辰计划）: 与 V9 母币同时参与，有自己的房间/每日上限/队列/许可 API
+$Script:WizFstarEnabled = '1'
+$Script:WizFstarRooms = '0,1,2'
+$Script:WizFstarDailyEntryLimit = '0'
+$Script:WizFstarQueueAddr = '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1'
+$Script:WizFstarApiBase = 'https://fatris.fans/api/fstar-permit'
 $Script:WizAccountCount = -1   # -1 = 未缓存；每次重绘都起 node 会明显卡顿
 $Script:WizAccountStamp = [datetime]::MinValue   # 缓存时 wallets.json 的 mtime
 
@@ -483,6 +504,25 @@ console.log("AUTO_UPDATE="+(c.AUTO_UPDATE===true||c.AUTO_UPDATE===1||c.AUTO_UPDA
 put("DAILY_ENTRY_LIMIT",c.DAILY_ENTRY_LIMIT);
 console.log("WEB_SYNC="+(c.WEB_AUTO_SYNC===true||c.WEB_AUTO_SYNC===1||c.WEB_AUTO_SYNC==="true"?"1":"0"));
 console.log("WEB_FUNDS="+(c.WEB_SYNC_ALLOW_FUNDS_KEYS===true||c.WEB_SYNC_ALLOW_FUNDS_KEYS===1||c.WEB_SYNC_ALLOW_FUNDS_KEYS==="true"?"1":"0"));
+// ---- v1.9.0 追加字段: 缺失/空值不输出，向导保持默认；只有 config 里确实有值才覆盖 ----
+put("BROWSER_AUTO",c.BROWSER_AUTO);
+put("BROWSER_AUTO_INSTALL",c.BROWSER_AUTO_INSTALL);
+put("BROWSER_HEADLESS",c.BROWSER_HEADLESS);
+put("BROWSER_PATH",c.BROWSER_PATH);
+put("BROWSER_PROXY",c.BROWSER_PROXY);
+put("BROWSER_ENV_VARY",c.BROWSER_ENV_VARY);
+put("BROWSER_STAGGER_MS",c.BROWSER_STAGGER_MS);
+put("EXTENSION_MODE",c.EXTENSION_MODE);
+put("EXTENSION_DIR",c.EXTENSION_DIR);
+put("CAPTCHA_MODE",c.CAPTCHA_MODE);
+put("CAPTCHA_MAX_ATTEMPTS",c.CAPTCHA_MAX_ATTEMPTS);
+put("CAPTCHA_PAUSE_MS",c.CAPTCHA_PAUSE_MS);
+put("CAPTCHA_COMMAND",c.CAPTCHA_COMMAND);
+put("FSTAR_ENABLED",c.FSTAR_ENABLED);
+put("FSTAR_ROOMS",c.FSTAR_ROOMS);
+put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
+put("FSTAR_QUEUE_ADDR",c.FSTAR_QUEUE_ADDR);
+put("FSTAR_API_BASE",c.FSTAR_API_BASE);
 '@
     $lines = Invoke-NodeJs 'cfg-read' $code
     foreach ($l in $lines) {
@@ -527,6 +567,37 @@ console.log("WEB_FUNDS="+(c.WEB_SYNC_ALLOW_FUNDS_KEYS===true||c.WEB_SYNC_ALLOW_F
                 'APPROVE_MODE'      { if ($v -in @('rounds','usd')) { $Script:WizApproveMode = $v } }
                 'APPROVE_ROUNDS'    { if (Test-IsNum $v) { $Script:WizApproveRounds = $v } }
                 'APPROVE_USD'       { if (Test-IsNum $v) { $Script:WizApproveUsd = $v } }
+                # ---- v1.9.0 新字段: 只在 config.json 里确实有合法值时才覆盖默认 ----
+                'BROWSER_AUTO'         { if ($v -in @('true','1','on')) { $Script:WizBrowserAuto = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserAuto = '0' } }
+                'BROWSER_AUTO_INSTALL' { if ($v -in @('true','1','on')) { $Script:WizBrowserAutoInstall = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserAutoInstall = '0' } }
+                'BROWSER_HEADLESS'     { if ($v -in @('true','1','on')) { $Script:WizBrowserHeadless = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserHeadless = '0' } }
+                'BROWSER_PATH'         { $Script:WizBrowserPath = $v }
+                'BROWSER_PROXY'        { $Script:WizBrowserProxy = $v }
+                'BROWSER_ENV_VARY'     { if ($v -in @('true','1','on')) { $Script:WizBrowserEnvVary = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserEnvVary = '0' } }
+                'BROWSER_STAGGER_MS'   {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0 -and $n -le 30000) { $Script:WizBrowserStaggerMs = [string]$n }
+                }
+                'EXTENSION_MODE'       { if ($v -in @('auto','on','off')) { $Script:WizExtensionMode = $v.ToLowerInvariant() } }
+                'EXTENSION_DIR'        { $Script:WizExtensionDir = $v }
+                'CAPTCHA_MODE'         { if ($v -in @('manual','local-command','external','disabled')) { $Script:WizCaptchaMode = $v.ToLowerInvariant() } }
+                'CAPTCHA_MAX_ATTEMPTS' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 1 -and $n -le 10) { $Script:WizCaptchaMaxAttempts = [string]$n }
+                }
+                'CAPTCHA_PAUSE_MS'     {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 1000) { $Script:WizCaptchaPauseMs = [string]$n }
+                }
+                'CAPTCHA_COMMAND'      { $Script:WizCaptchaCommand = $v }
+                'FSTAR_ENABLED'        { if ($v -in @('true','1','on')) { $Script:WizFstarEnabled = '1' } elseif ($v -in @('false','0','off')) { $Script:WizFstarEnabled = '0' } }
+                'FSTAR_ROOMS'          { if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v } }
+                'FSTAR_DAILY_ENTRY_LIMIT' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0) { $Script:WizFstarDailyEntryLimit = [string]$n }
+                }
+                'FSTAR_QUEUE_ADDR'     { $Script:WizFstarQueueAddr = $v }
+                'FSTAR_API_BASE'       { $Script:WizFstarApiBase = $v }
             }
         }
     }
@@ -691,6 +762,196 @@ function Edit-Daily {
     Start-Sleep -Seconds 1
 }
 
+# ================================================================
+# v1.9.0 追加子菜单: [18] 浏览器自动化 / [19] 验证码兜底 / [20] 子币 / FStar（星辰计划）
+# 只读写新增的 $Script:Wiz* 变量；原 1~17 项的编辑函数一律不动
+# ================================================================
+function Edit-Browser {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 浏览器自动化 ----"
+        Write-Host "      自动选择浏览器: 已安装的 Chrome/Chromium 可直接用；没有时在 [2] 允许的情况下"
+        Write-Host "      自动下载受管 Chromium 到脚本目录 browser-cache；也可以 [4] 指定系统/自定义路径。"
+        Write-Host "      [1] 自动浏览器       : $(Get-OnOff $Script:WizBrowserAuto)（关闭=只用原 HTTP/链上流程）"
+        Write-Host "      [2] 自动安装浏览器   : $(Get-OnOff $Script:WizBrowserAutoInstall)（允许自动下载受管浏览器）"
+        Write-Host "      [3] 无头模式         : $(Get-OnOff $Script:WizBrowserHeadless)（关闭=有界面，便于调试）"
+        $bp = $Script:WizBrowserPath
+        if ([string]::IsNullOrWhiteSpace($bp)) { $bp = '自动（受管下载或系统浏览器）' }
+        Write-Host "      [4] 浏览器路径       : $bp（留空=自动）"
+        Write-Host "      [5] 可选代理         : $(Get-ProxyText)（留空=直连；代理失败默认降级直连并告警）"
+        Write-Host "      [6] 环境差异化       : $(Get-OnOff $Script:WizBrowserEnvVary)（各账号使用不同环境/指纹参数）"
+        Write-Host "      [7] 许可申请错峰     : $($Script:WizBrowserStaggerMs) ms（0~30000，多账号许可申请错开）"
+        Write-Host "      [8] 扩展模式         : $($Script:WizExtensionMode)（auto=有扩展就用，加载失败自动降级为无扩展；on/off=强制开/关）"
+        $ed = $Script:WizExtensionDir
+        if ([string]::IsNullOrWhiteSpace($ed)) { $ed = '自动' }
+        Write-Host "      [9] 扩展目录         : $ed（留空=自动）"
+        Write-Host "      [0] 返回"
+        Write-Host "      说明: [5] 的代理地址/账号密码只显示“直连/已配置（隐藏）”，输入不回显，也不写进摘要；"
+        Write-Host "            Termux 下浏览器自动化强制关闭（不下载也不启动浏览器）；扩展 auto 不可用时降级到纯 CDP。"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { $Script:WizBrowserAuto = Ask-Bool "启用自动浏览器?" $Script:WizBrowserAuto }
+            '2' { $Script:WizBrowserAutoInstall = Ask-Bool "允许自动下载/安装浏览器?" $Script:WizBrowserAutoInstall }
+            '3' { $Script:WizBrowserHeadless = Ask-Bool "使用无头模式?" $Script:WizBrowserHeadless }
+            '4' {
+                Write-Host "      填 Chrome/Chromium 可执行文件的完整路径；留空=自动选择/下载。"
+                $v = Read-Menu "    浏览器路径 (留空=自动)"
+                $Script:WizBrowserPath = "$v".Trim()
+                if ($Script:WizBrowserPath) { Write-Ok "已设置自定义浏览器路径" } else { Write-Ok "已清空路径，使用自动选择" }
+            }
+            '5' {
+                Write-Host "    当前代理: $(Get-ProxyText)"
+                Write-Host "      支持 http://host:port 或 http://用户名:密码@host:port；凭据输入不显示、不回显。"
+                Write-Host "      代理不可用时默认降级为直连并告警。留空=清除代理，改为直连。"
+                $v = Read-SecretMenu "    代理地址 (留空=直连，输入不显示)"
+                $Script:WizBrowserProxy = "$v".Trim()
+                if ($Script:WizBrowserProxy) { Write-Ok "已保存代理（已配置（隐藏），不在摘要/界面显示）" } else { Write-Ok "已清空代理，改为直连" }
+            }
+            '6' { $Script:WizBrowserEnvVary = Ask-Bool "启用环境差异化?" $Script:WizBrowserEnvVary }
+            '7' { $Script:WizBrowserStaggerMs = Ask-Int "许可申请错峰(毫秒)" $Script:WizBrowserStaggerMs 0 30000 }
+            '8' {
+                Write-Host "      扩展模式: [1] auto(推荐: 有扩展就用，失败自动降级) [2] on(强制使用扩展) [3] off(不使用扩展)"
+                $v = Read-Menu "    请选择 [1/2/3，回车保持]"
+                switch ($v) {
+                    '1' { $Script:WizExtensionMode = 'auto' }
+                    'auto' { $Script:WizExtensionMode = 'auto' }
+                    '2' { $Script:WizExtensionMode = 'on' }
+                    'on' { $Script:WizExtensionMode = 'on' }
+                    '3' { $Script:WizExtensionMode = 'off' }
+                    'off' { $Script:WizExtensionMode = 'off' }
+                    '' { }
+                    default { Write-WarnMsg "无效选择，保持原值" }
+                }
+            }
+            '9' {
+                Write-Host "      留空=自动查找随包/已安装的扩展目录；也可填自定义扩展目录。"
+                $v = Read-Menu "    扩展目录 (留空=自动)"
+                $Script:WizExtensionDir = "$v".Trim()
+                if ($Script:WizExtensionDir) { Write-Ok "已设置自定义扩展目录" } else { Write-Ok "已清空扩展目录，自动查找" }
+            }
+            '0' { return }
+            default { }
+        }
+    }
+}
+
+function Edit-Captcha {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 验证码兜底 ----"
+        Write-Host "      默认 manual=人工处理，不自动识别；超限后按暂停时间冷却，不会无限重试刷接口。"
+        Write-Host "      [1] 验证码模式       : $($Script:WizCaptchaMode)"
+        Write-Host "          manual=人工处理（默认）; local-command=调用本地识别命令;"
+        Write-Host "          external=外部识别服务（需在 config.json 显式配置安全字段）; disabled=关闭处理"
+        Write-Host "      [2] 最大尝试次数     : $($Script:WizCaptchaMaxAttempts)（1~10）"
+        Write-Host "      [3] 超限暂停         : $(Get-CaptchaPauseSeconds) 秒（至少 1 秒，保存为毫秒）"
+        $cmdText = $Script:WizCaptchaCommand
+        if ([string]::IsNullOrWhiteSpace($cmdText)) { $cmdText = '未配置（选 local-command 前必须先配置）' }
+        Write-Host "      [4] 本地识别命令     : $cmdText"
+        Write-Host "      [0] 返回"
+        Write-Host "      说明: local-command 会把验证码临时图片路径传给命令，只读取 stdout 最后一行作为答案；"
+        Write-Host "            命令留空时 local-command 不可用，需在此或 config.json 里配置 CAPTCHA_COMMAND。"
+        Write-Host "            external 必须在 config.json 中显式填写安全字段，向导不收集/不显示任何密钥。"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' {
+                Write-Host "      请选择模式: [1] manual [2] local-command [3] external [4] disabled"
+                $v = Read-Menu "    请选择 [1/2/3/4，回车保持]"
+                switch ($v) {
+                    '1' { $Script:WizCaptchaMode = 'manual' }
+                    'manual' { $Script:WizCaptchaMode = 'manual' }
+                    '2' { $Script:WizCaptchaMode = 'local-command' }
+                    'local-command' { $Script:WizCaptchaMode = 'local-command' }
+                    '3' { $Script:WizCaptchaMode = 'external' }
+                    'external' { $Script:WizCaptchaMode = 'external' }
+                    '4' { $Script:WizCaptchaMode = 'disabled' }
+                    'disabled' { $Script:WizCaptchaMode = 'disabled' }
+                    '' { }
+                    default { Write-WarnMsg "无效选择，保持原值" }
+                }
+                if ($Script:WizCaptchaMode -eq 'local-command' -and [string]::IsNullOrWhiteSpace($Script:WizCaptchaCommand)) {
+                    Write-WarnMsg "local-command 模式还没有配置本地识别命令，请选择 [4] 填写"
+                }
+            }
+            '2' { $Script:WizCaptchaMaxAttempts = Ask-Int "最大尝试次数" $Script:WizCaptchaMaxAttempts 1 10 }
+            '3' {
+                $pauseLong = [long]0
+                if ([long]::TryParse("$($Script:WizCaptchaPauseMs)", [ref]$pauseLong)) { $def = [string][long]($pauseLong / 1000) } else { $def = '300' }
+                if ([long]$def -lt 1) { $def = '1' }
+                $secs = Ask-Int "暂停时间(秒，超过最大尝试后冷却)" $def 1 86400
+                $Script:WizCaptchaPauseMs = [string]([long]$secs * 1000)
+            }
+            '4' {
+                Write-Host "      命令会在调用时收到验证码临时图片路径作为参数，并需把答案写到 stdout 最后一行。"
+                $v = Read-Menu "    本地识别命令 (留空=清除；local-command 模式需先配置)"
+                $Script:WizCaptchaCommand = "$v".Trim()
+                if ($Script:WizCaptchaCommand) {
+                    Write-Ok "已保存本地识别命令"
+                    if ($Script:WizCaptchaMode -ne 'local-command') { Write-Host "    提示: 当前模式是 $($Script:WizCaptchaMode)，切换到 local-command 后才会使用命令" }
+                } else {
+                    Write-WarnMsg "命令已清空；local-command 模式需要先配置命令才能识别"
+                }
+            }
+            '0' { return }
+            default { }
+        }
+    }
+}
+
+function Edit-Fstar {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 子币 / FStar（星辰计划） ----"
+        Write-Host "      FStar 是已上线子币，与 V9 母币在同一份单脚本里同时参与；共用浏览器/环境/错峰/验证码/抢位区间/延迟。"
+        Write-Host "      FStar 有独立房间列表、每日上限（与 V9 分开计数）和独立许可 API；门票以 FTS 支付，需先 approve FTS 给 FStar 队列。"
+        Write-Host "      [1] FStar 同时入场   : $(Get-OnOff $Script:WizFstarEnabled)（默认开；FTS 不足/熔断/未开场自动跳过，不影响 V9 母币）"
+        Write-Host "      [2] FStar 房间       : $($Script:WizFstarRooms)（0/1/2 已开放: 门票 3/10/30 FTS；3/4/5 暂未开放）"
+        Write-Host "      [3] FStar 每日上限   : $($Script:WizFstarDailyEntryLimit)（0=不额外限制；链上每日额度始终生效；与 V9 分开计数）"
+        $queueText = $Script:WizFstarQueueAddr
+        if ([string]::IsNullOrWhiteSpace($queueText)) { $queueText = '官方默认（留空）' }
+        $apiText = $Script:WizFstarApiBase
+        if ([string]::IsNullOrWhiteSpace($apiText)) { $apiText = '官方默认（留空）' }
+        Write-Host "      [4] FStar 队列地址   : $queueText"
+        Write-Host "      [5] FStar 许可 API   : $apiText"
+        Write-Host "      [0] 返回"
+        Write-Host "      说明: FStar 官方门户 https://fatris.fans/fstar/ ；每房 100 席、2 名赢家、每地址每轮 1 席。"
+        Write-Host "            [4][5] 是高级项，留空=回落官方默认；FStar 也有自己的 circuitTripped 熔断与每日额度。"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { $Script:WizFstarEnabled = Ask-Bool "启用 FStar 子币同时入场?" $Script:WizFstarEnabled }
+            '2' {
+                Write-Host "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
+                Write-Host "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
+                Write-Host "      当前: $($Script:WizFstarRooms)"
+                $v = Read-Menu "    请输入(如 0 或 0,1,2；留空保持)"
+                if ([string]::IsNullOrWhiteSpace($v)) { $v = $Script:WizFstarRooms }
+                $v = $v -replace '\s', ''
+                if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v }
+                else { Write-WarnMsg "只能填 0~5，用英文逗号分隔，本次修改已放弃" }
+            }
+            '3' { $Script:WizFstarDailyEntryLimit = Ask-Int "FStar 每日场次上限(0=不额外限制，链上每日额度始终生效)" $Script:WizFstarDailyEntryLimit 0 100000 }
+            '4' {
+                Write-Host "      当前: $queueText"
+                Write-Host "      官方默认 FStar lotteryQueue: 0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
+                Write-Host "      高级项: 只有确认过的 FStar 队列地址才填；留空=回落官方默认。"
+                $v = Read-Menu "    FStar 队列地址 (留空=官方默认)"
+                $Script:WizFstarQueueAddr = "$v".Trim()
+                if ($Script:WizFstarQueueAddr) { Write-Ok "已设置 FStar 队列地址" } else { Write-Ok "已清空，使用官方默认 FStar 队列地址" }
+            }
+            '5' {
+                Write-Host "      当前: $apiText"
+                Write-Host "      官方默认 FStar 许可 API: https://fatris.fans/api/fstar-permit"
+                Write-Host "      高级项: 许可流程 challenge -> session -> permit；留空=回落官方默认。"
+                $v = Read-Menu "    FStar 许可 API 基础地址 (留空=官方默认)"
+                $Script:WizFstarApiBase = "$v".Trim()
+                if ($Script:WizFstarApiBase) { Write-Ok "已设置 FStar 许可 API" } else { Write-Ok "已清空，使用官方默认 FStar 许可 API" }
+            }
+            '0' { return }
+            default { }
+        }
+    }
+}
+
 function Get-WebText {
     $a = '关'; $b = '关'
     if ($Script:WizWebSync -eq '1') { $a = '开(启动时后台检测)' }
@@ -766,6 +1027,59 @@ function Get-AccountCount {
     return $Script:WizAccountCount
 }
 
+# ---- v1.9.0 追加: 浏览器 / 扩展 / 验证码 / FStar 子币 摘要文本 ----
+function Get-OnOff {
+    param([string]$v)
+    if ($v -eq '1') { return '开' }
+    return '关'
+}
+
+# 注意: 代理地址可能带 user:pass 凭据，这里只返回状态，绝不返回 $Script:WizBrowserProxy 的内容
+function Get-ProxyText {
+    if ([string]::IsNullOrWhiteSpace($Script:WizBrowserProxy)) { return '直连' }
+    return '已配置（隐藏）'
+}
+
+function Get-BrowserText {
+    $sw = '关闭'
+    if ($Script:WizBrowserAuto -eq '1') { $sw = '自动' }
+    $hd = '无头'
+    if ($Script:WizBrowserHeadless -ne '1') { $hd = '有界面' }
+    $ins = '自动安装'
+    if ($Script:WizBrowserAutoInstall -ne '1') { $ins = '不自动安装' }
+    $path = '自动路径'
+    if (-not [string]::IsNullOrWhiteSpace($Script:WizBrowserPath)) { $path = '自定义路径' }
+    return "$sw · $hd · $ins / $path · 代理=$(Get-ProxyText)"
+}
+
+function Get-ExtensionText {
+    $dir = '自动目录'
+    if (-not [string]::IsNullOrWhiteSpace($Script:WizExtensionDir)) { $dir = '自定义目录' }
+    return "$($Script:WizExtensionMode) · $dir"
+}
+
+# 把毫秒显示成秒；不是整秒时保留最多 3 位小数（默认 300000 -> 300）
+function Get-CaptchaPauseSeconds {
+    $ms = [long]0
+    if (-not [long]::TryParse("$($Script:WizCaptchaPauseMs)", [ref]$ms) -or $ms -lt 0) { return '300' }
+    if ($ms % 1000 -eq 0) { return [string][long]($ms / 1000) }
+    $d = [double]$ms / 1000.0
+    return $d.ToString('0.###', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-CaptchaText {
+    return "$($Script:WizCaptchaMode) · 最多 $($Script:WizCaptchaMaxAttempts) 次 · 暂停 $(Get-CaptchaPauseSeconds) 秒"
+}
+
+function Get-FstarText {
+    if ($Script:WizFstarEnabled -ne '1') { return '关' }
+    $out = "开 · 房间 $($Script:WizFstarRooms)"
+    if ($Script:WizFstarDailyEntryLimit -and $Script:WizFstarDailyEntryLimit -ne '0') {
+        $out += " · 每日上限 $($Script:WizFstarDailyEntryLimit)"
+    }
+    return $out
+}
+
 function Show-WizHeader {
     # 输出被重定向时(比如写日志)不要清屏，否则会刷一堆空行
     if (-not [Console]::IsOutputRedirected) { try { Clear-Host } catch { } }
@@ -789,6 +1103,10 @@ function Show-WizHeader {
     Write-Host "    网页合约   : $(Get-WebText)"
     Write-Host "    每日场次   : $(Get-DailyText)"
     Write-Host "    自动更新   : $(Get-UpdateText)"
+    Write-Host "    浏览器     : $(Get-BrowserText)"
+    Write-Host "    扩展       : $(Get-ExtensionText)"
+    Write-Host "    验证码     : $(Get-CaptchaText)"
+    Write-Host "    FStar 联动 : $(Get-FstarText)"
     Write-Host "  ----------------------------------------------------"
 }
 
@@ -816,6 +1134,37 @@ function Ask-Dec {
         if ($d -lt $Min -or $d -gt $Max) { Write-WarnMsg "取值范围 $Min ~ $Max"; continue }
         return $v
     }
+}
+
+function Ask-Bool {
+    # 返回 '1'/'0'；直接回车保持当前值，y/n 明确开关
+    param([string]$Prompt, [string]$Cur)
+    $hint = 'y/N'
+    if ($Cur -eq '1') { $hint = 'Y/n' }
+    while ($true) {
+        $v = Read-Menu "    $Prompt [$hint]"
+        if ([string]::IsNullOrWhiteSpace($v)) { return $Cur }
+        if ($v -match '^[Yy]') { return '1' }
+        if ($v -match '^[Nn]') { return '0' }
+        Write-WarnMsg "请输入 y 或 n"
+    }
+}
+
+function Read-SecretMenu {
+    # 敏感输入(如带账号密码的代理地址): 交互式用 SecureString 不回显；
+    # 重定向/管道输入不能走 Read-Host(会把输入回显到输出)，改从 stdin 直接读，
+    # EOF 返回 $null 时同样按 EOF 退出，绝不无限重试。
+    param([string]$Prompt)
+    if ([Console]::IsInputRedirected) {
+        Write-Host $Prompt
+        $v = [Console]::In.ReadLine()
+        if ($null -eq $v) { Write-Die "输入已结束(EOF)，配置向导退出" }
+        return $v
+    }
+    $sec = Read-Host $Prompt -AsSecureString
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 }
 
 function Edit-Rooms {
@@ -918,12 +1267,19 @@ function Get-AutoReferrer {
     $code = @'
 const { JsonRpcProvider, Contract } = require("ethers");
 (async () => {
-  const addr = require("fs").readFileSync(0, "utf8").trim();
+  const fs = require("fs");
+  const addr = fs.readFileSync(0, "utf8").trim();
   const abi = ["function referrerOfV2(address) view returns (address)"];
+  // V9 队列仍保留 referrerOfV2；默认查 V9。若 config.json 里显式配置了 QUEUE_ADDR，则跟随它。
+  let queue = "0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E";
+  try {
+    const cfg = JSON.parse(fs.readFileSync("config.json", "utf8"));
+    if (typeof cfg.QUEUE_ADDR === "string" && /^0x[a-fA-F0-9]{40}$/.test(cfg.QUEUE_ADDR)) queue = cfg.QUEUE_ADDR;
+  } catch (e) {}
   for (const u of ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed3.bnbchain.org", "https://rpc-bsc.48.club"]) {
     try {
       const p = new JsonRpcProvider(u, 56, { staticNetwork: true });
-      const c = new Contract("0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF", abi, p);
+      const c = new Contract(queue, abi, p);
       const r = await Promise.race([
         c.referrerOfV2(addr),
         new Promise((_, j) => setTimeout(() => j(new Error("timeout")), 12000))
@@ -1115,6 +1471,13 @@ function Reset-Defaults {
         $Script:WizApproveMode = 'rounds'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''
 $Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
 $Script:WizDailyLimit = '0'
+        $Script:WizBrowserAuto = '1'; $Script:WizBrowserAutoInstall = '1'; $Script:WizBrowserHeadless = '1'
+        $Script:WizBrowserPath = ''; $Script:WizBrowserProxy = ''; $Script:WizBrowserEnvVary = '1'; $Script:WizBrowserStaggerMs = '1200'
+        $Script:WizExtensionMode = 'auto'; $Script:WizExtensionDir = ''
+        $Script:WizCaptchaMode = 'manual'; $Script:WizCaptchaMaxAttempts = '3'; $Script:WizCaptchaPauseMs = '300000'; $Script:WizCaptchaCommand = ''
+        $Script:WizFstarEnabled = '1'; $Script:WizFstarRooms = '0,1,2'; $Script:WizFstarDailyEntryLimit = '0'
+        $Script:WizFstarQueueAddr = '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1'
+        $Script:WizFstarApiBase = 'https://fatris.fans/api/fstar-permit'
         Write-Ok "已恢复默认(尚未保存)"
     } else {
         Write-Host "    已取消"
@@ -1156,6 +1519,24 @@ function Save-Wiz {
     $env:WIZ_WEB_SYNC = $Script:WizWebSync
     $env:WIZ_DAILY_LIMIT = $Script:WizDailyLimit
     $env:WIZ_WEB_FUNDS = $Script:WizWebFunds
+    $env:WIZ_BROWSER_AUTO = $Script:WizBrowserAuto
+    $env:WIZ_BROWSER_AUTO_INSTALL = $Script:WizBrowserAutoInstall
+    $env:WIZ_BROWSER_HEADLESS = $Script:WizBrowserHeadless
+    $env:WIZ_BROWSER_PATH = $Script:WizBrowserPath
+    $env:WIZ_BROWSER_PROXY = $Script:WizBrowserProxy
+    $env:WIZ_BROWSER_ENV_VARY = $Script:WizBrowserEnvVary
+    $env:WIZ_BROWSER_STAGGER_MS = $Script:WizBrowserStaggerMs
+    $env:WIZ_EXTENSION_MODE = $Script:WizExtensionMode
+    $env:WIZ_EXTENSION_DIR = $Script:WizExtensionDir
+    $env:WIZ_CAPTCHA_MODE = $Script:WizCaptchaMode
+    $env:WIZ_CAPTCHA_MAX_ATTEMPTS = $Script:WizCaptchaMaxAttempts
+    $env:WIZ_CAPTCHA_PAUSE_MS = $Script:WizCaptchaPauseMs
+    $env:WIZ_CAPTCHA_COMMAND = $Script:WizCaptchaCommand
+    $env:WIZ_FSTAR_ENABLED = $Script:WizFstarEnabled
+    $env:WIZ_FSTAR_ROOMS = $Script:WizFstarRooms
+    $env:WIZ_FSTAR_DAILY_ENTRY_LIMIT = $Script:WizFstarDailyEntryLimit
+    $env:WIZ_FSTAR_QUEUE_ADDR = $Script:WizFstarQueueAddr
+    $env:WIZ_FSTAR_API_BASE = $Script:WizFstarApiBase
 
     $code = @'
 const fs=require("fs");
@@ -1200,13 +1581,35 @@ if(String(e.WIZ_APPROVE_MODE)==="usd"){
   if(u>0){c.APPROVE_USD=u;delete c.APPROVE_ROUNDS;}else{c.APPROVE_ROUNDS=1;delete c.APPROVE_USD;}
 }
 else{c.APPROVE_ROUNDS=Math.max(1,Math.floor(Number(e.WIZ_APPROVE_ROUNDS||1)));delete c.APPROVE_USD;}
+// ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
+// 布尔写 true/false，数字写 number，字符串原样；只写这些新键，旧字段与未知字段保留
+c.BROWSER_AUTO=String(e.WIZ_BROWSER_AUTO)==="1";
+c.BROWSER_AUTO_INSTALL=String(e.WIZ_BROWSER_AUTO_INSTALL)==="1";
+c.BROWSER_HEADLESS=String(e.WIZ_BROWSER_HEADLESS)==="1";
+c.BROWSER_PATH=String(e.WIZ_BROWSER_PATH||"").trim();
+c.BROWSER_PROXY=String(e.WIZ_BROWSER_PROXY||"").trim();
+c.BROWSER_ENV_VARY=String(e.WIZ_BROWSER_ENV_VARY)==="1";
+const wizInt=(v,d,lo,hi)=>{const n=Math.floor(Number(v));if(!Number.isFinite(n))return d;if(n<lo)return lo;if(n>hi)return hi;return n;};
+c.BROWSER_STAGGER_MS=wizInt(e.WIZ_BROWSER_STAGGER_MS,1200,0,30000);
+c.EXTENSION_MODE=["auto","on","off"].indexOf(String(e.WIZ_EXTENSION_MODE))>=0?String(e.WIZ_EXTENSION_MODE):"auto";
+c.EXTENSION_DIR=String(e.WIZ_EXTENSION_DIR||"").trim();
+c.CAPTCHA_MODE=["manual","local-command","external","disabled"].indexOf(String(e.WIZ_CAPTCHA_MODE))>=0?String(e.WIZ_CAPTCHA_MODE):"manual";
+c.CAPTCHA_MAX_ATTEMPTS=wizInt(e.WIZ_CAPTCHA_MAX_ATTEMPTS,3,1,10);
+c.CAPTCHA_PAUSE_MS=wizInt(e.WIZ_CAPTCHA_PAUSE_MS,300000,1000,Number.MAX_SAFE_INTEGER);
+c.CAPTCHA_COMMAND=String(e.WIZ_CAPTCHA_COMMAND||"").trim();
+c.FSTAR_ENABLED=String(e.WIZ_FSTAR_ENABLED)==="1";
+// FSTAR_ROOMS 与 ROOMS 一样存成数字数组；load 时 node 的 put 会转成逗号字符串
+c.FSTAR_ROOMS=String(e.WIZ_FSTAR_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>=0&&n<=5);
+c.FSTAR_DAILY_ENTRY_LIMIT=wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT,0,0,Number.MAX_SAFE_INTEGER);
+c.FSTAR_QUEUE_ADDR=String(e.WIZ_FSTAR_QUEUE_ADDR||"").trim();
+c.FSTAR_API_BASE=String(e.WIZ_FSTAR_API_BASE||"").trim();
 const tmp="config.json.tmp";
 fs.writeFileSync(tmp,JSON.stringify(c,null,2)+"\n");
 try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch(e){} } }
 '@
     $null = Invoke-NodeJs 'cfg-write' $code
     $rc = $Script:LastNodeExit
-    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_UPDATE_TOKEN','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT') {
+    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_UPDATE_TOKEN','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT','WIZ_BROWSER_AUTO','WIZ_BROWSER_AUTO_INSTALL','WIZ_BROWSER_HEADLESS','WIZ_BROWSER_PATH','WIZ_BROWSER_PROXY','WIZ_BROWSER_ENV_VARY','WIZ_BROWSER_STAGGER_MS','WIZ_EXTENSION_MODE','WIZ_EXTENSION_DIR','WIZ_CAPTCHA_MODE','WIZ_CAPTCHA_MAX_ATTEMPTS','WIZ_CAPTCHA_PAUSE_MS','WIZ_CAPTCHA_COMMAND','WIZ_FSTAR_ENABLED','WIZ_FSTAR_ROOMS','WIZ_FSTAR_DAILY_ENTRY_LIMIT','WIZ_FSTAR_QUEUE_ADDR','WIZ_FSTAR_API_BASE') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     if ($rc -ne 0) { Write-WarnMsg "写入 config.json 失败"; Start-Sleep -Seconds 1; return $false }
@@ -1253,6 +1656,8 @@ function Invoke-Wizard {
         Write-Host "      [13] FTS自动买入      [14] FTS自动卖出"
         Write-Host "      [15] 授权额度       [16] 网页合约同步"
         Write-Host "      [17] 每日场次限制"
+        Write-Host "      [18] 浏览器自动化     [19] 验证码兜底"
+        Write-Host "      [20] 子币 / FStar（星辰计划）"
         Write-Host "      [0] 不保存退出"
         Write-Host "  ----------------------------------------------------"
         $ch = Read-Menu "    请选择"
@@ -1273,6 +1678,9 @@ function Invoke-Wizard {
             '15' { Edit-Approve }
             '16' { Edit-WebSync }
             '17' { Edit-Daily }
+            '18' { Edit-Browser }
+            '19' { Edit-Captcha }
+            '20' { Edit-Fstar }
             '12' { if (Save-Wiz) { return $true } }
             '0' { Write-Host ""; Write-Host "  已退出，未做任何修改"; return $false }
         }
