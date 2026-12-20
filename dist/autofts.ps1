@@ -8272,6 +8272,11 @@ $UpdateJs = @'
  * 配置: config.json 里 UPDATE_REPO / UPDATE_TOKEN；也可用环境变量
  *   FTS_UPDATE_REPO / FTS_UPDATE_TOKEN
  *
+ * v1.10.0:
+ *   - 私有仓库实测：github.com/.../releases/download/... 即使带 PAT 也返回 404；
+ *     下载改为先试 browser_download_url（公开仓库直链），失败回退 API asset 端点
+ *     （asset.url + Accept: application/octet-stream，302 到签名 CDN URL）
+ *   - 鉴权头改用 Authorization: Bearer <token>（API 与 asset 端点均接受）
  * v1.7.1:
  *   - cmpVer 正确处理预发布版本号（1.8.0-beta < 1.8.0）
  *   - 403 区分"限流"与"需要 token"，限流后退避而不是每 10 秒刷 API
@@ -8361,7 +8366,8 @@ function writeCache(patch) {
 
 async function api(url, accept) {
   const headers = { 'User-Agent': 'fts-updater', Accept: accept || 'application/vnd.github+json' };
-  if (TOKEN) headers.Authorization = 'token ' + TOKEN;
+  // v1.10.0: 用 Bearer（GitHub API 与 release asset 端点均接受；undici 跟随即签名 CDN 跳转时也更稳）
+  if (TOKEN) headers.Authorization = 'Bearer ' + TOKEN;
   const ac = new AbortController();
   const t = setTimeout(() => { try { ac.abort(); } catch (e) { } }, 20000);
   try {
@@ -8439,16 +8445,31 @@ function expectHash(sumsTxt, name) {
     if (!asset) { out('ERROR_NO_ASSET ' + ASSET); return; }
     if (!sums) { out('ERROR_NO_SUMS'); return; }
 
-    // v1.7.1: 优先走 browser_download_url（公开 CDN，不需要 API 鉴权）。
-    // 旧版一律请求 API asset 端点，未认证时很容易撞 403 rate limit。
+    // v1.7.1: 优先走 browser_download_url（公开仓库的 CDN 直链，不需要 API 鉴权）。
+    // v1.10.0: 实测本仓库为私有仓库时，github.com/.../releases/download/... 即使带 PAT 也返回 404；
+    // 此时回退到 API asset 端点（asset.url + Accept: application/octet-stream，302 到签名 CDN URL）。
+    // 公开仓库走第一跳；私有仓库第一跳 404 后第二跳成功（2026-12-20 对 v1.10.0 Release 实测）。
     const dl = url => api(url, 'application/octet-stream');
+    const fetchAsset = async (a) => {
+      if (!a) return null;
+      try {
+        const r1 = await dl(a.browser_download_url || a.url);
+        if (r1.ok) return r1;
+      } catch (e) { /* fall through to API asset endpoint */ }
+      if (a.url && a.url !== a.browser_download_url) {
+        try { return await dl(a.url); } catch (e) { /* both attempts failed */ }
+      }
+      return null;
+    };
     say('下载 ' + ASSET + ' ...');
     let buf, sumsBuf;
     try {
-      const r1 = await dl(asset.browser_download_url || asset.url);
+      const r1 = await fetchAsset(asset);
+      if (!r1) { out('ERROR_DOWNLOAD'); return; }
       if (!r1.ok) { out('ERROR_DOWNLOAD ' + r1.status); return; }
       buf = Buffer.from(await r1.arrayBuffer());
-      const r2 = await dl(sums.browser_download_url || sums.url);
+      const r2 = await fetchAsset(sums);
+      if (!r2) { out('ERROR_DOWNLOAD_SUMS'); return; }
       if (!r2.ok) { out('ERROR_DOWNLOAD_SUMS ' + r2.status); return; }
       sumsBuf = Buffer.from(await r2.arrayBuffer());
     } catch (e) { out('ERROR_NETWORK'); return; }

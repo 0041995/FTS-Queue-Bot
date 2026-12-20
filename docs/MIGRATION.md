@@ -4,7 +4,7 @@
 
 - **必须升级**：v1.9.0 的 V9 `enterQueueWithPermit` ABI 少了 `address referrer` 参数（误用 FStar 的 3 参数签名），ethers 编码 4 个实参会抛错，真实 V9 live 入场在 v1.9.0 里永远发不出去；v1.10.0 已修复并加回归断言（详见 [RELEASE_NOTES.md](../RELEASE_NOTES.md) 与 [TEST-REPORT.md](TEST-REPORT.md)）。
 - **不需要改任何配置或钱包文件**：`config.json` / `wallets.json` / `entry-counter.json` / `fstar-entry-counter.json` 原样保留；向导、命令、`QUEUE_ADDR` 的 V9 默认值不变。
-- **升级方式**：`--update`（自动更新会下载 v1.10.0 的 `autofts.sh` / `autofts.ps1` 并校验 SHA256）、或从 [Releases](https://github.com/0041995/FTS-Queue-Bot/releases/latest) 下载 v1.10.0 的 `autofts.ps1` / `autofts.sh` 覆盖旧脚本。**不要拷贝**旧运行目录里的 `core.js` / `probe.js` / `update.js`（启动器每次会从内嵌代码重写）。
+- **升级方式（先手动覆盖一次）**：从 [Releases](https://github.com/0041995/FTS-Queue-Bot/releases/latest) 下载 v1.10.0 的 `autofts.ps1` / `autofts.sh` 覆盖旧脚本。原因：旧脚本（≤ v1.9.0）内嵌的更新器下载本私有仓库 Release 资产走 `browser_download_url` 会返回 404（`ERROR_DOWNLOAD 404`，实测）；v1.10.0 已把更新器改为回退 API asset 端点并实测能从本私有仓库 Release 下载、校验并替换脚本，所以**升级到 v1.10.0 之后 `--update` 自动升级即可正常使用**。不要拷贝旧运行目录里的 `core.js` / `probe.js` / `update.js`（启动器每次会从内嵌代码重写）。
 - **扩展附件**：名称变为 `autofts-extension-1.10.0.zip` / `.crx`；扩展 ID、公钥与 `manifest.key` 不变（固定 `ngpbbjlfpnheagpianioeohabfhgheld`）。如果你把扩展解压在运行目录，优先放到 `dist/extension/`（或重建 v1.10.0 的 `dist/extension/`）——v1.10.0 起自动查找顺序为 `EXTENSION_DIR` → `dist/extension` → `extension`。
 - **行为变化**：V9 官方每日场次上限（UTC+8 日界）满额时直接跳过（不再申请许可）；链上业务终态（已入场/已满/每日上限等）本轮不再重复申请许可；`--dry-run` 会打印完整的 `[DRY-RUN] 将发送 … V9 许可入场`（仍会真实调用许可 API，但不上链）。
 - **仍未验证**：真实链上 live 入场交易（V9 / FStar）没有发送过；真实 Termux 设备、真实 TokenPocket 原生行为、真实触发的图形验证码 / OCR。见 [UNVERIFIED.md](UNVERIFIED.md)。

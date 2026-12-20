@@ -64,6 +64,12 @@ check('相似文件名不误匹配', U.expectHash(sums, 'autofts.sh.bak') === H2
 check('不存在的资产返回空', U.expectHash(sums, 'update.js') === '');
 check('非法 hex 行被忽略', U.expectHash('notahash  autofts.sh', 'autofts.sh') === '');
 
+console.log('\n--- v1.10.0 私有仓库下载回退(源码断言) ---');
+check('鉴权头使用 Bearer（API 与 release asset 端点均接受）', text.includes("headers.Authorization = 'Bearer ' + TOKEN") && !text.includes("'token ' + TOKEN"));
+check('下载先试 browser_download_url，失败回退 API asset 端点(asset.url, octet-stream)',
+  text.includes('const fetchAsset = async (a) =>') && text.includes('await dl(a.browser_download_url || a.url)') && text.includes('await dl(a.url)') && text.includes("api(url, 'application/octet-stream')"));
+check('资产缺失/下载失败仍输出明确错误码', text.includes("out('ERROR_DOWNLOAD ' + r1.status)") && text.includes("out('ERROR_DOWNLOAD')"));
+
 console.log('');
 if (bad === 0) { console.log('✅ 全部通过: 版本比较 / 限流分类 / 校验和匹配正常'); process.exit(0); }
 console.log(`❌ ${bad} 项失败`); process.exit(1);

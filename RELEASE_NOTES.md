@@ -17,6 +17,7 @@
 - **`--dry-run` 演练完整走通**：演练不会真正发送前置 USDT 授权，原先 `estimateGas` 因 allowance=0 失败会跳过 `[DRY-RUN] 将发送 … V9 许可入场`；现在演练仍打印该行（附预检原因）并走完真实许可链（**`--dry-run` 会真实调用许可 API，但不上链、不广播交易**）。
 - **扩展目录优先 `dist/extension`**：`extensionDirFor()` / `defaultExtensionDir()` 先找 `<root>/dist/extension`（构建时注入公钥 `key`，固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`），源码 `extension/`（故意无 key，路径派生 ID）只作兜底。
 - `src/v9/util.mjs` 遗留的 `VERSION = '2.0.0'` 改为 `1.10.0`；`src/v9/entry.mjs` 版本回落默认改为 `1.10.0`。
+- **`--update` 自更新器修复私有仓库下载**：实测旧更新器（v1.7.1～v1.9.0 同款）下载私有仓库 Release 资产时，`browser_download_url`（`github.com/…/releases/download/…`）即使带 PAT 也返回 404 → `ERROR_DOWNLOAD 404`。v1.10.0 的 `src/update.js` 改为：先试 `browser_download_url`（公开仓库直链），失败自动回退 **API asset 端点**（`asset.url` + `Accept: application/octet-stream`，302 到签名 CDN URL），鉴权头改用 `Authorization: Bearer <token>`。**实测**（2026-12-20，本私有仓库真实 Release v1.10.0）：新更新器 `--apply --current=1.9.0` 成功下载 `autofts.sh` 与 `autofts.ps1`，SHA256SUMS 与 GitHub asset digest 双重校验通过并替换文件；v1.10.0 脚本自身 `--update` 输出 `UP_TO_DATE 1.10.0`。**注意**：旧脚本（≤ v1.9.0）里内嵌的是旧更新器，在私有仓库上会 `ERROR_DOWNLOAD 404`——从 v1.8.6 / v1.9.0 升到 v1.10.0 请**手动下载 Release 的 `autofts.sh` / `autofts.ps1` 覆盖一次**（之后即可用 `--update`；公开仓库不受影响）。
 - 向导 `[18]` 帮助文案修正 Termux 描述：Termux 下强制无头 Chromium、扩展强制禁用（`pkg install chromium` 自动补装，失败不阻塞，改用 Node 最小请求头），与引擎实际行为一致。
 
 ## 3. 模拟链升级到 V9 / FStar 与新增端到端场景（`test/sim/`）
@@ -46,6 +47,7 @@
 | Chrome for Testing 真实下载/解压/启动 | **通过**：脚本安装器从 `googlechromelabs.github.io` 元数据取 win64 `159.0.8154.112`，下载 208.3 MB zip（约 16.4 秒）到 `browser-cache/`，解压并成功启动无头实例 | 仅 win64 实测；Linux x64 路径未在真实网络复测；Termux `pkg install chromium` 未在真机验证 |
 | 真实受管浏览器 + 真实官网页面上下文 | **通过**：无头 CFT 打开真实 `https://fatris.fans/dapp/game` 与 `https://fatris.fans/fstar/`，按账号环境画像（如 `ru-RU/Europe/Moscow`）取得真实 V9 许可（round 940）与真实 FStar 许可（round 240） | 通过页面上下文（Node 最小请求头传输未使用）；耗时约 7.1 秒 / 累计 11.3 秒 |
 | 真实浏览器加载扩展（`dist/extension`） | **通过**：`EXTENSION_MODE=auto` 下加载成功，`extension.id = ngpbbjlfpnheagpianioeohabfhgheld`（固定 ID）、`loaded=true`、`degraded=false` | 同一 CFT 浏览器、真实 fatris 页面；`--load-extension` 在 Chrome for Testing 上可用（品牌 Chrome 137+ 可能忽略，见 UNVERIFIED） |
+| 真实升级（私有仓库 Release）：修复后的 `update.js` / 外壳 `--update` | **通过**：`--apply --current=1.9.0` 从 v1.10.0 Release 下载 `autofts.sh` 与 `autofts.ps1`（`UPDATED 1.10.0`，SHA256SUMS 与 GitHub digest 校验通过，落盘哈希与 `dist/` 一致）；v1.10.0 脚本 `--update` → `UP_TO_DATE 1.10.0`；旧 v1.9.0 更新器 → `ERROR_DOWNLOAD 404`（本轮已修复） | 私有仓库需要 `FTS_UPDATE_TOKEN` 或 `config.json` 的 `UPDATE_TOKEN`；旧脚本需手动覆盖一次（见第 6 节） |
 | 真实 live 链上入场交易（V9 / FStar） | **未执行** | 交付环境没有可用的资金钱包；遵守“测试不发真实交易”。入场链条除链上成交外均已实测/模拟验证 |
 | 真实 Termux 设备 / 真实 TokenPocket 原生 / 真实触发的图形验证码与 OCR | **未验证** | 见 `docs/UNVERIFIED.md` |
 
@@ -55,13 +57,14 @@
 - 模拟链场景 `node test/sim/scenarios.js`：**30 个场景（S1–S30）全部通过**（见 `docs/TEST-REPORT.md` 的计数）；耗时约 3 分钟。
 - V9/FStar 许可链门禁 `node test/v9-sim-e2e.js`：**8/8 场景通过**（S23–S30，约 45–55 秒）。
 - `node test/sim/modes.js`：**9 个模式（M1–M9）全部通过**（约 50 秒）。
-- `node --test test/v9-engine.test.mjs`：**6/6 通过**；扩展自身测试 `node --test extension/test/*.test.mjs`：**37/37 通过**。
-- `node build/build-v9.mjs`、`node build/build-extension.mjs`（v1.10.0，固定 ID，zip 38,087 B / crx 38,680 B）、`python build/build.py`、`node build/build-extension.mjs --verify`、`bash -n dist/autofts.sh`、`node --check src/core.js src/v9.js src/probe.js src/update.js dist/update.js`：**全部通过**；`dist/SHA256SUMS.txt` 10/10 条匹配（最终构建与哈希见 `docs/TEST-REPORT.md`）。
+- `node --test test/v9-engine.test.mjs`：**6/6 通过**；扩展自身测试 `node --test extension/test/*.test.mjs`：**37/37 通过**；`test/update-vercmp.js` 新增更新器私有仓库回退断言后全部通过。
+- **真实升级测试**：用 v1.10.0 的 `update.js` 对真实私有仓库 Release 执行 `--apply --current=1.9.0`，`autofts.sh` 与 `autofts.ps1` 均 `UPDATED 1.10.0` 且落盘 SHA256 与 `dist/` 一致；v1.10.0 外壳 `--update` 输出 `UP_TO_DATE 1.10.0`。
+- `node build/build-v9.mjs`、`node build/build-extension.mjs`（v1.10.0，固定 ID，zip 38,087 B / crx 38,680 B）、`python build/build.py`、`node build/build-extension.mjs --verify`、`bash -n dist/autofts.sh`、`node --check src/core.js src/v9.js src/probe.js src/update.js dist/update.js`、PowerShell 5.1 Parser（`dist/autofts.ps1` errors=0）：**全部通过**；`dist/SHA256SUMS.txt` 10/10 条匹配（最终构建与哈希见 `docs/TEST-REPORT.md`）。
 - `test/alignment-fatris.js`：新增 V9 4 参数编码断言后全部通过（92 项）。
 
 ## 6. 升级注意
 
-- v1.9.0 → v1.10.0：`--update` 或手动覆盖 `autofts.sh` / `autofts.ps1`；**不要拷贝**旧生成的 `core.js` / `probe.js` / `update.js`（启动器每次会重写）。`config.json` / `wallets.json` 无需修改；`QUEUE_ADDR` 的 V9 默认值不变（旧配置显式写 V8 地址的仍需手动改，见 [docs/MIGRATION.md](docs/MIGRATION.md)）。
+- v1.9.0 → v1.10.0：请**手动下载** v1.10.0 Release 的 `autofts.sh` / `autofts.ps1` 覆盖旧脚本一次（旧更新器在本私有仓库上下载 Release 资产会 `ERROR_DOWNLOAD 404`，见第 2 节）；升级到 v1.10.0 后 `--update` 已修复并实测可用。**不要拷贝**旧生成的 `core.js` / `probe.js` / `update.js`（启动器每次会重写）。`config.json` / `wallets.json` 无需修改；`QUEUE_ADDR` 的 V9 默认值不变（旧配置显式写 V8 地址的仍需手动改，见 [docs/MIGRATION.md](docs/MIGRATION.md)）。
 - 扩展附件名称随版本变为 `autofts-extension-1.10.0.zip` / `.crx`；扩展 ID、公钥与 `manifest.key` 不变（固定 `ngpbbjlfpnheagpianioeohabfhgheld`）。
 - **真实链上 live 入场交易仍未由本项目执行验证**；请只用专用小额钱包按 `--probe → --selftest → --dry-run → --run` 谨慎验证。`--dry-run` 会真实调用许可 API（不上链）。
 - 已知限制与未验证项见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)，本轮真实环境记录见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。

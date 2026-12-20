@@ -10,7 +10,7 @@
 |---|---|---|
 | `node build/build-v9.mjs` | **成功**：`src/v9.js` 140,769 B（esbuild 0.25.x，CJS，external ethers/ws，fflate 已打包） | 由 `src/v9/**` 重新生成（含版本回落 1.10.0、扩展目录优先 `dist/extension` 等改动） |
 | `node build/build-extension.mjs` | **成功**：v1.10.0，固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；zip 38,087 B、sha256 `307597be12252d438f4cd3a3bd6646a4ae1e2b5da0e6e12fcbd9391e74b512a5`；crx 38,680 B、sha256 `6bbce6a952c4462fe1d016b2c674e09ec233236581f67d3cb96a0ea068c84bd0`；crx_id `d6f119b5fd7406f80d8e4e70157674b3` | 自校验通过（CRX3 签名、crx_id、ZIP 清单版本/key、文件集、ID 锁定、无私钥材料）；旧 `autofts-extension-1.9.0.*` 已从 `dist/` 删除 |
-| `python build/build.py` | **成功**：`autofts.sh` 488387 B（sha256 `cefeff5cfcda08f44ded28d4b3f7a3a4248f541b568e2480f4021c7289caa0dc`）、`autofts.ps1` 512762 B（sha256 `9bf83f9f43aaf3a0fe3950de194a4918a1a1661545ae13b12f3e3c4098acb387`）、`update.sh` 2,946 B（`f22bfbac…c61`）、`update.ps1` 3,468 B（`855507da…207`）、`update.js` 9,702 B（`9e065fda…02d`）、`SHA256SUMS.txt` 832 B（10 条） | 扩展附件：crx、zip、`extension-id.txt`（`928f8f6b…495`）、`extension-id.json`（`b9ee892e…977`）、`extension-public-key.pem`（`cae74ee4…032`） |
+| `python build/build.py` | **成功**：`autofts.sh` 489638 B（sha256 `6e848b1b6568b2935f7e4de0065dc67258d4879997c6c1ec7d9cafd00edb6dc8`）、`autofts.ps1` 514034 B（sha256 `307dd9d50d0b4bdb8ab074de1f63a911c9966d5a2686043c5524642230b14918`）、`update.sh` 2,946 B（`f22bfbac…c61`）、`update.ps1` 3,468 B（`855507da…207`）、`update.js` 10,953 B（`79e5ed04bdfd4c53daa591f99e90bb23d481ee464625fa33ba26a555914f714e`）、`SHA256SUMS.txt` 832 B（10 条） | 扩展附件：crx、zip、`extension-id.txt`（`928f8f6b…495`）、`extension-id.json`（`b9ee892e…977`）、`extension-public-key.pem`（`cae74ee4…032`） |
 | `cd dist && sha256sum -c SHA256SUMS.txt` | **10/10 OK** | 与上表哈希逐项一致 |
 | `node build/build-extension.mjs --verify` | **OK**：v1.10.0、固定 ID、zip/crx 哈希同上 | 不需要签名私钥 |
 | `bash -n dist/autofts.sh`；`node --check src/core.js src/v9.js src/probe.js src/update.js dist/update.js`；PowerShell 5.1 Parser（`dist/autofts.ps1`） | **全部通过**（bash/node exit 0；PS Parser errors=0） | 语法检查不等同于功能测试；CI 在 `ubuntu-latest` 的 pwsh 上再跑一次 Parser 校验 |
@@ -21,6 +21,8 @@
 | `node --test test/v9-engine.test.mjs` | **6 tests / 6 pass / 0 fail / 0 skipped**（6.7 秒；含真实系统受管浏览器同进程完成 V9+FStar 页面上下文许可 4.2 秒） | 本地 mock 服务 |
 | `node --test extension/test/*.test.mjs` | **37 tests / 37 pass / 0 fail**（0.2 秒） | 扩展 protocol / background / manifest |
 | `node test/alignment-fatris.js` | **92 项全部通过**（含新增 V9 4 参数编码 / FStar 3 参数 selector / 源码实参个数断言） | 源码/配置级断言 + ethers 本地编码 |
+| `node test/update-vercmp.js` | **全部通过**（新增更新器私有仓库回退断言：Bearer 鉴权、browser_download_url → API asset 端点回退、错误码） | 纯源码/纯函数断言 |
+| 真实升级测试（私有仓库 Release） | **通过**：v1.10.0 的 `update.js --apply --current=1.9.0` 从真实 Release v1.10.0 下载 `autofts.sh`（489,638 B）与 `autofts.ps1`（514,034 B）→ `UPDATED 1.10.0`，SHA256SUMS 与 GitHub digest 校验通过、落盘哈希与 `dist/` 一致；v1.10.0 外壳 `bash autofts.sh --update` → `UP_TO_DATE 1.10.0`（exit 0）；旧 v1.9.0 脚本内嵌旧更新器 → `ERROR_DOWNLOAD 404`（已修复，旧脚本需手动覆盖一次） | 需要 `FTS_UPDATE_TOKEN`；证据目录 `research-now/upgrade-test/`（工作区外） |
 | `node test/release-consistency.js` | **全部通过**（VERSION 1.10.0、README 当前版本、RELEASE_NOTES 标题、10 个 dist 产物与 SHA256SUMS 一致、工作流引用 `v9-sim-e2e.js`） | 需先执行 `python build/build.py` |
 
 ## 2. 本轮修复与对应证据
@@ -45,6 +47,7 @@
 | `extensionDirFor()` / `defaultExtensionDir()` 优先 `dist/extension`（带 `key` → 固定 ID），源码 `extension/` 仅兜底 | 真实 CFT 浏览器加载 `dist/extension` → `extension.id=ngpbbjlfpnheagpianioeohabfhgheld`、`loaded=true`、`degraded=false`（第 4.4 节） |
 | `src/v9/util.mjs` `VERSION='2.0.0'` → `1.10.0`；`entry.mjs` 版本回落 `1.10.0` | `release-consistency.js` 版本一致性；`getStatus().version === "1.10.0"`（真实浏览器探针 STATUS 输出） |
 | 向导 `[18]` Termux 文案修正（不再写“强制关闭浏览器”） | 模板与 `dist/autofts.sh` / `.ps1` 重新生成；`release-consistency.js` |
+| `src/update.js`：`Authorization: token` → `Bearer`；下载先试 `browser_download_url`，失败回退 API asset 端点（`Accept: application/octet-stream`） | `test/update-vercmp.js` 源码断言；真实私有仓库 Release 升级测试（第 4.6 节） |
 
 ## 3. 模拟链端到端（`test/sim/`，本地回环，零联网零真实交易）
 
@@ -116,15 +119,27 @@ M1 `--help`（10 项）、M2 `--init` 非交互拒绝（2）、M3 `--install` �
   - `V9.getStatus()`：`version:"1.10.0"`、`browserReady:true`、`extension:{mode:"auto",requested:true,loaded:true,id:"ngpbbjlfpnheagpianioeohabfhgheld",degraded:false}`、两个账号 `page:true, transport:"page"`、`lastError:null`。
 - 说明：随机钱包没有资金、没有上链；真实链只读 `expectedRound` 与许可 `round` 一致。旧一轮（v1.9.0 `src/v9.js`）在相同环境下曾用源码 `extension/` 目录加载得到路径派生 ID `admccjkmockfdflocggjgfgdacdodkdf`——v1.10.0 已改为优先 `dist/extension` 得到固定 ID。
 
-### 4.5 真实测试脚本留存（工作区外 `research-now/`，不随仓库/Release 分发）
+### 4.5 真实升级测试（私有仓库 Release，2026-12-20）
 
-`probe-permit.cjs`（生产许可 POST 探针）、`probe-chain.cjs`（链上只读/selector）、`cft-download-test.cjs`（Chrome for Testing 下载/解压/启动）、`real-browser-probe.cjs`（受管浏览器 + 真实页面 + 扩展），以及对应日志。它们只是验证用一次性脚本，不属于产品代码。
+- **发现的缺陷**：旧更新器（v1.7.1 起）下载 Release 资产使用 `browser_download_url`（`https://github.com/0041995/FTS-Queue-Bot/releases/download/v1.10.0/autofts.sh`）。实测本仓库为私有仓库时，该 URL 无论是否携带 `Authorization: token/Bearer` 都返回 **404**（`ERROR_DOWNLOAD 404`）；而 API asset 端点（`https://api.github.com/repos/…/releases/assets/<id>` + `Accept: application/octet-stream` + `Authorization: Bearer <token>`）返回 302 到签名 CDN URL 并成功下载（200）。
+- **修复**（`src/update.js`）：鉴权头改为 `Bearer`；下载先试 `browser_download_url`（公开仓库仍走 CDN 直链），失败自动回退 API asset 端点；仍保留 SHA256SUMS 精确行匹配与 GitHub API `digest` 双重校验。
+- **实测结果**：
+  - 用 v1.10.0 的 `update.js` 在临时目录执行 `node update.js --apply --current=1.9.0 --asset=autofts.sh`（`FTS_UPDATE_TOKEN` 为任务提供的 token）：`NEWER 1.10.0` → `下载 autofts.sh ...` → `UPDATED 1.10.0 autofts.sh`；落盘 `autofts.sh` 大小 489,638 B、sha256 `6e848b1b…6dc8`，与 `dist/autofts.sh` 一致。
+  - 同样对 `--asset=autofts.ps1`：`UPDATED 1.10.0 autofts.ps1`；落盘 514,034 B、sha256 `307dd9d5…4918`，与 `dist/autofts.ps1` 一致。
+  - 覆盖为 v1.10.0 脚本后执行外壳 `bash autofts.sh --update`：更新器重写、`UP_TO_DATE 1.10.0`、exit 0（不下载不覆盖）。
+  - 旧 v1.9.0 脚本（`git show HEAD~1:dist/autofts.sh`，sha256 `7df74246…`）在 `--update` 时因内嵌旧更新器输出 `ERROR_DOWNLOAD 404`、未替换文件 → 已在 MIGRATION/README/RELEASE_NOTES 注明：从 ≤ v1.9.0 升级到 v1.10.0 需**手动下载 Release 脚本覆盖一次**，之后 `--update` 可用。
+- 另有 `test/v9-sim-e2e.js` / `test/sim/modes.js` 的 M8 模式在本机（公开网络可达时）验证 `--update` 遇到“当前版本不低于线上”时输出 `UP_TO_DATE`。
+
+### 4.6 真实测试脚本留存（工作区外 `research-now/`，不随仓库/Release 分发）
+
+`probe-permit.cjs`（生产许可 POST 探针）、`probe-chain.cjs`（链上只读/selector）、`cft-download-test.cjs`（Chrome for Testing 下载/解压/启动）、`real-browser-probe.cjs`（受管浏览器 + 真实页面 + 扩展）、`upgrade-test/`（真实私有仓库 Release 升级测试），以及对应日志。它们只是验证用一次性脚本，不属于产品代码。
 
 ## 5. 未运行 / 未验证 / 跳过
 
 - **真实链上 live 入场交易（V9 / FStar）未执行**：交付环境没有可用的资金钱包，且自动测试不发真实交易。真实 `enterQueueWithPermit` 成交、扣款、退款、开奖等待链上状态变化未验证。
 - **真实生产 `/captcha/refresh` 未取样；真实 `CAPTCHA_REQUIRED` / `CAPTCHA_FAILED` 未触发**：验证码策略仅在本地 mock 与官方 bundle 层面验证（S29/S30、`v9-engine.test.mjs`）；真实图片/OCR 准确率未知。
 - **真实 Termux 设备未运行**：`pkg install -y chromium`、无头 Chromium/CDP、Termux 强制禁用扩展路径只在代码/单元层面覆盖。
+- **旧脚本（≤ v1.9.0）无法用自身 `--update` 自动升级到 v1.10.0**：旧更新器在私有仓库 Release 上下载资产返回 404（本轮已在新更新器修复并实测）；旧脚本需手动下载 v1.10.0 脚本覆盖一次，公开仓库不受影响。
 - **真实 TokenPocket 原生**未采集；本地 EIP-191 签名已被真实 `/session` 接受，但不等于 TP 行为。
 - **Linux x64 的真实 Chrome for Testing 下载**未在本次网络复测（仅 win64 真实下载；linux64 同源逻辑由单元测试与 CI 覆盖）；品牌 Chrome 137+ 的 `--load-extension` 行为未测。
 - **Windows PowerShell 运行时行为**（`autofts.ps1` 的 `--probe` / `--run` 等）本次未实测：本机只对生成的 `dist/autofts.ps1` 做了 PowerShell 5.1 Parser 语法校验（errors=0）；功能测试（M1–M9）走的是 `dist/autofts.sh`（Git Bash）。
