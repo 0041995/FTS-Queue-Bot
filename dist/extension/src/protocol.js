@@ -22,7 +22,7 @@
  *     to a whitelisted, size-bounded public page-status object built below.
  */
 
-export const EXTENSION_VERSION = '1.10.0';
+export const EXTENSION_VERSION = '1.11.0';
 
 /** window.postMessage source tag for page-bridge -> content requests. */
 export const EXT_REQUEST_SOURCE = 'fatris-ext:request';

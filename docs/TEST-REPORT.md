@@ -1,4 +1,153 @@
-# 测试报告 v1.10.0
+# 测试报告 v1.11.0
+
+日期：2026-12-21（Asia/Shanghai）。目标版本：v1.11.0（基于 v1.10.0，原仓库原地升级）。环境：Windows 11 开发机，Node v25.2.1，Git Bash（bash 5.x）/ PowerShell 7.7.1（pwsh）/ Windows PowerShell 5.1（仅 Parser），Python 3.14。**本报告取代 v1.10.0 的测试报告；以下数字均为 2026-12-21 在本机最终构建（v1.11.0）上实际执行所得。** v1.10.0 的历史记录保留在下方（标题标注“历史”）。
+
+> 原则：所有自动测试都不发送真实链上交易、不访问真实生产接口；v1.11.0 本轮没有做任何真实网络 / 真实链上探测。新功能全部在本地模拟链、单元测试、发行脚本模式测试（含 mock GitHub API）中验证。没有执行 / 没有验证的事项列在“6. 未运行 / 未验证 / 跳过”，不写成通过。
+
+## 1. 最终命令与结果
+
+| 命令 | 最终结果 | 说明 |
+|---|---|---|
+| `node build/build-v9.mjs` | **成功**：`src/v9.js` 148.6 KB（esbuild，CJS，external ethers/ws，fflate 已打包） | 由 `src/v9/**` 重新生成（含登录竞态重试、验证码自动求解 `auto-solver.mjs`、版本 1.11.0） |
+| `node build/build-extension.mjs` | **成功**：v1.11.0，固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；zip 38,088 B、sha256 `5ad69b0e1bfb49f2ca2da2f3c27f9dfeff81f7cef801cd6d519ba4e575e7ab15`；crx 38,681 B、sha256 `dd10f5cefa0a2a89e173dc60041573c05dd48ba2b6112055818ae4de86901c5f`；crx_id `d6f119b5fd7406f80d8e4e70157674b3` | 自校验通过（CRX3 RSA-SHA256 签名、crx_id、ZIP 清单版本/key、文件集、ID 锁定、无私钥材料）；旧 `dist/autofts-extension-1.10.0.*` 已从 `dist/` 删除 |
+| `python build/build.py` | **成功**：`autofts.sh` 561,295 B（sha256 `4d184af1111fb1b76cbc4d23fe49c4f1d6492dfabe719e4b8574554a315ee148`）、`autofts.ps1` 586,625 B（`df782288bc6a91c150e321eee8f7fef2e1e3a152e730962491d218bb1ce0b112`）、`update.sh` 10,566 B（`8bc4f4c2901aa2f7fcd147e5465b2c925cddb9b61bf10c67aec681898a0ba170`）、`update.ps1` 10,853 B（`97ff325fb1093a9321ac67ec2283e5b4ba477f65774afeef84ab73e48554ef7a`）、`update.js` 13,002 B（`b3fde3d8e0ac7cfef423cdce9799e4a61c22f766f4e8e609f95a6ec5a3092151`）、`SHA256SUMS.txt` 832 B（10 条） | 扩展附件：crx、zip、`extension-id.txt`（`928f8f6b…3495`）、`extension-id.json`（`96bdbb47…f984`）、`extension-public-key.pem`（`cae74ee4…4032`） |
+| `cd dist && sha256sum -c SHA256SUMS.txt` | **10/10 OK** | 与上表哈希逐项一致 |
+| `node build/build-extension.mjs --verify` | **OK**：v1.11.0、固定 ID、zip/crx 哈希同上 | 不需要签名私钥 |
+| `bash -n dist/autofts.sh`、`bash -n dist/update.sh`；`node --check src/core.js src/v9.js src/probe.js src/update.js dist/update.js`；PowerShell Parser（`dist/autofts.ps1`、`dist/update.ps1`，pwsh 7.7.1） | **全部通过**（bash/node exit 0；PS Parser errors=0） | 语法检查不等同于功能测试；CI 在 `ubuntu-latest` 的 pwsh 上再跑一次 Parser 校验 |
+| `node test/run-all.js` | **22/22 项全部 PASS**（exit 0） | 22 项统一回归入口（CI 同款） |
+| `node --test test/v9-engine.test.mjs` | **13/13 通过**（约 3.5 秒） | 含同一钱包新挑战覆盖旧挑战（`BAD_LOGIN_SIGNATURE`）重试、FStar 验证码 refresh、受管浏览器 V9+FStar、验证码求解器自动准备/复用/兜底安装、ZIP 安全、版本 1.11.0 |
+| `node --test extension/test/*.test.mjs` | **37/37 通过** | background / manifest / protocol（版本号 1.11.0） |
+| `node test/update-mock.js` | **27/27 通过** | mock GitHub API 下 `update.js` / `scripts/update.sh` / `scripts/update.ps1` 端到端（Token 解密、下载回退、校验和替换、pwsh） |
+| `node test/v9-sim-e2e.js` | **8/8 场景通过（47 秒）**：S23 15 项、S24 4 项、S25 6 项、S26 6 项、S27 17 项、S28 6 项、S29 9 项、S30 10 项（共 73 项断言） | S23–S30 门禁（73 项断言） |
+| `node test/sim/scenarios.js` | **37 个场景（S1–S37）全部通过：285 项通过 / 0 失败，用时 242 秒** | 见第 3 节 |
+| `node test/sim/modes.js` | **11 个模式（M1–M11）全部通过：85 项通过 / 0 失败，用时 127 秒** | 见第 4 节；M10 bash 管道向导 24 项、M11 PowerShell 7 管道向导 22 项 |
+
+## 2. 单元 / 集成测试（`test/*.js` 除模拟链外）
+
+| 文件 | 结果 | 说明 |
+|---|---|---|
+| `sendtx-nonce.js` | 通过 | nonce 断档 / 加价替换 |
+| `approve-guard.js` | 通过（47 个 ✅） | v1.11.0 授权模式：`APPROVE_MODE=infinite` 默认、webpage 回落、rounds/usd 旧模式、`FSTAR_APPROVE_WEB_ROUNDS`、先归零再试 |
+| `claims-flex.js` | 通过（36 项） | 含 v1.11.0 FTS 凑单（子币门票）用例 |
+| `semaphore-concurrency.js 8` / `16` | 均通过 | 并发闸门 |
+| `rate-limits.js` | 通过（8 个 ✅） | 修正：`validateCfg` 对缺省 `APPROVE_MODE` / `DAILY_ENTRY_LIMIT` 静默补默认值（与 `APPROVE_MAX_ROUNDS` 同一约定），不再对部分字段单测桩报无意义告警 |
+| `node-pool.js` | 通过（6 个 ✅） | 节点分层池 |
+| `node-and-install.js` | 通过（78 项） | v1.11.0：系统过旧 / 无 npm 时自动装 Node/npm（主脚本与 update 脚本），Chrome for Testing 安装器 |
+| `alignment-fatris.js` | 通过（105 项） | 官网对齐：V9 4 参数 ABI、FStar 3 参数、推荐人三级解析、`wadmin detect-referrer`、授权/验证码新字段 |
+| `wallet-crypto.js` | 通过（20 个 ✅） | 自动加密 v2（secret.key）与 `ftssec1:` Token 加解密、旧 v1 兼容 |
+| `auto-encrypt.js` | 通过（12 项） | 免密码自动加密：明文 → v2、已是 v2 不动、v1 + 密码迁移、v1 无密码保持可读提示、`cmdAutoEncrypt` |
+| `web-sync.js` | 通过（9 个 ✅） | 站点探测：FStar 子币键、派生字段（许可 API / 门户）、许可方式（V9 4 参数 / FStar 3 参数）、同源校验、资金字段冻结 |
+| `trade.js` | 通过（4 个 ✅） | FTS 买卖（既有） |
+| `daily-limit.js` | 通过（21 项） | v1.11.0 新语义：ENABLED+0 = 0 场、关闭 = 不限、旧配置兼容、单账号覆盖 |
+| `safety-guards.js` | 通过（23 个 ✅） | v1.7.1 安全护栏 |
+| `update-vercmp.js` | 通过（24 个 ✅） | 版本比较 / 限流分类 / 校验和匹配 / 私有仓库回退 |
+| `dep-install.js` | 通过（18 项） | 依赖安装脚本 |
+| `release-consistency.js` | 通过 | **v1.11.0 重写**：版本号（VERSION/README/RELEASE_NOTES/docs/扩展 manifest/util/entry）、v1.11.0 源码能力标记（自动加密、wadmin、推荐人三级、FStar 领取、claimWin 最小输出、无限授权、每日场次新语义、FTS 灵活资金、并行入场、站点探测、验证码单开关、登录竞态重试、更新器解密）、模板/更新脚本标记、README 陈述、config.example.json 默认值、dist 10 产物与 SHA256SUMS、无旧 1.10.0 扩展残留、发版工作流 |
+| `perf-guards.js` | 通过（6 个 ✅） | 资源时序 |
+
+## 3. 模拟链端到端（`test/sim/scenarios.js`，37 个场景 / 285 项 / 242 秒）
+
+全部本地回环（本地 mock 链节点 + mock 许可 API + mock 官网绑定 API），不访问外网、不发真实交易。
+
+| 场景 | 断言数 | 覆盖点 |
+|---|---|---|
+| S1 正常链路 | 11 | 推荐人自动识别（`referrerOfV2`）→ **默认无限授权 `approve(MaxUint256)`** → V9 许可入场 → 领返利；账目/计数/日志 |
+| S2 中奖 claimWin | 5 | **v1.11.0：`minFtsOut` = 路由报价 × 97%（与官网口径一致，非固定 0）**；入账；不误领退款 |
+| S3 超时轮次 | 2 | `claimRefundOnly` |
+| S4 瞬态 revert | 3 | 不标记已领，恢复后补领 |
+| S5 终态 revert | 2 | 永久标记不再重发 |
+| S6 USDT 不足 + 灵活决策 | 3 | 自动凑单并入场 |
+| S7 授权策略（3 子场景） | 9 | 默认无限；**代币拒绝无限 → 回落官网页面金额（10U = 1 场）**；旧 `rounds=50` 收敛到 `APPROVE_MAX_ROUNDS=3`（30U） |
+| S8 每日场次新语义（5 子场景） | 16 | 开启 1 场拦截第 2 次；**开启 0 场零交易 + 日志 `全局每日场次限制为 0 场`**；关闭 0 = 不限；账号级 0 场；FStar 0 场而 V9 可入场 |
+| S9 半残节点 | 5 | 启动探测筛除 + 运行期冷却切换 |
+| S10 429 限流 | 5 | 冷却限流节点并切换 |
+| S11 矿机产出领取 | 4 | pending>0 立即 claim |
+| S12 组矿机（老系统） | 4 | 授权 → formLP → 扣额度 |
+| S13 FTS 买卖 | 6 | 吃单 / 不吃自有单 / 累计落盘 / 卖单闸门 |
+| S14 多账号多节点 | 7 | 6 账号 3 节点分摊、6 份许可互不相同 |
+| S15 dry-run | 5 | 零上链 + 走真实许可链 |
+| S16 selftest | 8 | 健康 exit 0 / 缺 BNB exit 1；`V9 expectedRound=1` |
+| S17 极限 | 5 | 满员 / 无轮次 / 50 块风暴 |
+| S18 nonce 断档自愈 | 4 | 填坑交易恢复 |
+| S19 WS 重连 | 6 | 断线重连 + 轮询兜底 |
+| S20 全节点黑洞 | 2 | exit 22 |
+| S21 钱包自动加密（3 子场景） | 13 | **免环境变量自动加密（secret.key）后正常运行**；旧版 v1 密码加密无密码 exit 21；有密码迁移；迁移后无密码重启 |
+| S22 终态短路 | 4 | 已领轮次不再重复领取 |
+| S23 V9 许可链端到端 | 15 | challenge → 签名 → session → permit → 4 参数入场；最小请求头；一次性许可重放被链上拒绝；日志无 token/签名 |
+| S24 V9 链上业务终态 | 4 | 已入场不重复申请许可 |
+| S25 V9 官方每日上限 / 跨日 | 6 | 满额零交易零许可请求；跨日不误判 |
+| S26 V9 风控 fail-closed | 6 | 熔断 / 读取失败零交易；恢复后入场 |
+| S27 FStar 端到端 | 17 | **FTS 无限授权（MaxUint256）+ 日志**；FStar 许可 API；3 参数无 referrer 入场；FTS 余额；计数落盘 |
+| S28 双星互不阻塞（2 子场景） | 6 | FStar 门票不足不挡 V9；V9 许可 API 不可用时（等待 `V9 许可申请失败` 日志最多 12 秒）FStar 仍入场 |
+| S29 验证码自动识别通过 | 9 | 自动调用 `solver.cjs` 答 `AB12` → 入场；`required=1 failed=0 refresh=0 permits=1`；答案不落日志；临时文件清理 |
+| S30 验证码自动识别连续错误（含 S30b） | 10 | 错误答案 `ZZZZ` → 达上限暂停（`required=1 failed=2 refresh=1 permits=0`）；S30b `CAPTCHA_AUTO_SOLVE=false` → 暂停、不提交答案、不创建求解器目录 |
+| S31 V9 claimWin 最小输出 | 4 | `minFtsOut = max(winClaimFloorFts, 路由报价×(1−滑点))` |
+| S32 FStar 子币自动领取 | 14 | state2 未中奖返利+空投；state2 中奖 `claimWin(minOut=90e18×97%)`；state3 超时 `claimRefundOnly`；未结算/未参与不领；已领不重复（11.5 秒后仍不重复）；余额核对 |
+| S33 灵活资金 FTS 凑单 | 7 | 富余账号 B 转 3 FTS 给 A → 无限授权 → 入场；余额 A=0 / B=97 |
+| S34 V9 + FStar 并行入场 | 8 | `permitDelayMs=900` 下 `peakConcurrentPermits>=2`、`permits=2`、`challenges=2`、`sessions=2` |
+| S35 并发登录竞态 + 会话过期自愈 | 7 | `raceSessions=2` + `expireSessionOnPermit=1` → 仍入场成功；`races=2 badLoginSignature=2 sessionExpired=1 permits=1`；日志 |
+| S36 推荐人三级识别（MockSite） | 8 | V9 链上 > FStar adapter > 官网绑定 API > 零地址；4 个钱包按关系入场 |
+| S37 `wadmin` 全量 CLI | 35 | add 规范化/EIP-55/重复 exit 2/不匹配 exit 3/格式错误 exit 4；count/list/list-text；limit 0/7/off/非法 exit 2；del/clear；token-status/set-update-token/get-update-token/缺 secret.key/清除；旧版 v1 count（无密码/有 `FTS_WALLET_PASSWORD`）与 clear |
+
+**合计：37 场景，285 项断言通过，0 失败，242 秒（< 5 分钟门禁）。**
+
+## 4. 发行脚本模式（`test/sim/modes.js`，11 个模式 / 85 项 / 127 秒）
+
+| 模式 | 断言数 | 覆盖点 |
+|---|---|---|
+| M1 `--help` | 10 | 用法输出 |
+| M2 `--init` 非交互拒绝 | 2 | 无 TTY 且无 `FTS_ALLOW_PIPE_INIT=1` 时拒绝 |
+| M3 `--install` | 2 | 镜像可达时真实安装 ethers 6.15.0 |
+| M4 `--probe` | 8 | 网页探测 + 链上探针；`roomCount=3`；资金字段冻结 |
+| M5 `--selftest` | 4 | 发行脚本只读体检 |
+| M6 `--dry-run` + SIGINT | 3 | 演练零上链 |
+| M7 `--run` + SIGINT | 4 | V9 许可入场 + 退出收尾 |
+| M8 `--update` | 3 | 当前版本不低于线上（不下载不覆盖） |
+| M9 引擎崩溃自愈 | 3 | 外壳自动重启 |
+| **M10** bash 管道 `--init`（`dist/autofts.sh`） | **24** | 7 大分类菜单；账号管理（添加/删除单个/单账号 0 场/off）；授权模式 webpage + 清理旧有限额度字段；验证码单开关 + 清除旧字段；`GAME_URL` 任意页面 + `MARKET_URL` 同源派生；`SITE_DISCOVERY` 默认 true（初始配置删掉该键以测默认值）；FStar 旧手填字段清除；明文 Token 迁移 `UPDATE_TOKEN_ENC`（`ftssec1:`）且不回显；`wallets.json` 自动加密 v2、生成 `secret.key`、不含私钥/地址；EIP-55 推荐人；空推荐人自动检测（无绑定 → 零地址）；全程无密码提示 |
+| **M11** PowerShell（pwsh 7.7.1）管道 `--init`（`dist/autofts.ps1`） | **22** | 与 M10 同一套夹具和断言（菜单/账号管理/加密/Token/站点/验证码/0 场/删除单个） |
+
+## 5. v1.11.0 需求 → 测试对应
+
+| 需求 / 修复 | 测试证据 |
+|---|---|
+| FStar 子币自动领取（同 V9 机制） | S32、S2、S31 |
+| 每日场次 0 = 0 场，不限用开关 | S8（5 子场景）、`daily-limit.js`（21 项）、M10/M11 |
+| 账号管理删除单个账号 | S37、M10、M11 |
+| 自动加密（不索要密码；私钥/地址/GitHub Token） | S21、S37、`auto-encrypt.js`、`wallet-crypto.js`、`update-mock.js`、M10/M11 |
+| 验证码仅一个开关，自动安装/调用 OCR | S29、S30（含 S30b）、`v9-engine.test.mjs`（求解器准备/复用/兜底安装） |
+| FStar 与 V9 统一（设置、领取、授权、灵活资金、并行） | S27、S32、S33、S34、M10/M11、`web-sync.js` |
+| 站点/合约自动探测（主域名或任意页面） | `web-sync.js`、`node-and-install.js`、S36、M4、M10/M11 |
+| 灵活资金决策包含 FTS | S33、`claims-flex.js` |
+| 设置向导重排 | M10、M11、`release-consistency.js`（菜单标记） |
+| 旧系统/缺 npm 自动装依赖（含 update.sh/ps1） | `node-and-install.js`（78 项）、`update-mock.js`（27 项）、M10/M11 |
+| 同钱包多浏览器登录竞态修复 | S34、S35、`v9-engine.test.mjs` |
+| 授权无限优先，被拒回落官网页面金额 | S1、S7、S27、`approve-guard.js` |
+| V9 与 FStar 并行处理 | S34 |
+| 旧脚本可自动更新到新版本 | `update-mock.js`（27 项）、M8、`update-vercmp.js`、`release-consistency.js` |
+| `1.txt`：添加账号写入失败 | S37、M10、M11 |
+| `1.txt`：推荐人检测异常 | S36、S37、`alignment-fatris.js`、`web-sync.js` |
+| `validateCfg` 部分字段缺省不再误报（本轮测试发现并修复） | `rate-limits.js` |
+
+## 6. 未运行 / 未验证 / 跳过
+
+- **真实链上 live 入场与领取交易（V9 / FStar）未执行**：遵守“测试不发真实交易”。FStar 自动领取、V9/FStar `claimWin` 最小输出、无限授权、FTS 凑单只在模拟链/单元测试验证。
+- **真实图形验证码的 ddddocr / tesseract.js 识别准确率未验证**：本轮没有取得真实 `CAPTCHA_REQUIRED` 图片；只验证了自动调用/重试/暂停链路（自绘 `solver.cjs`）与求解器准备/安装逻辑（注入桩）。真实 pip/npm 自动安装未在干净旧系统上实测。
+- **真实 Termux 设备未运行**；**Windows PowerShell 5.1 交互向导未实测**（5.1 仅 Parser 校验 errors=0；M11 与 `update.ps1` 端到端在 pwsh 7.7.1 上通过）。
+- **旧版 v1 密码加密 `wallets.json` 的真实旧文件未取得**：用同格式夹具验证迁移（S21）。
+- **真实官网页面上的 `SITE_DISCOVERY` 全链路未复测**：用本地仿站与单元测试验证（v1.10.0 曾对真实 bundle 做过只读核对）。
+- **真实私有仓库 Release 的 v1.10.0 → v1.11.0 `--update` 未在发布前执行**：发布前无法预跑；更新器逻辑用 `update-mock.js` 的 mock GitHub API 端到端覆盖，v1.10.0→v1.11.0 发布后可按 README 复核。旧脚本（≤ v1.9.0）仍建议手动覆盖一次。
+- **真实受管浏览器 / 扩展加载未在 v1.11.0 重跑**（相关代码本次未改，仅版本号与许可登录重试日志变化）；v1.10.0 记录见下方历史报告。
+- **`test/real/bench.js` / `test/real/stress-real.js`** 为 v1.8.6 时期的 V8 基准/压测脚本，本次未运行、不作为 v1.11.0 证据。
+- 未做 `npm audit` / SBOM。
+
+## 7. 复核建议
+
+若修改代码后重建：`node build/build-v9.mjs`（改了 `src/v9/**` 时）→ `node build/build-extension.mjs`（改了 `extension/**` 或版本号时，需要本地签名私钥 `build/extension-key.pem`；随后删除旧版本扩展附件）→ `python build/build.py` → `node build/build-extension.mjs --verify` → `node test/run-all.js`（22 项，含较慢的 `v9-sim-e2e.js` 与 `update-mock.js`）→ `cd dist && sha256sum -c SHA256SUMS.txt` → `node test/sim/scenarios.js`（37 场景约 4 分钟）→ `node test/sim/modes.js`（11 模式约 2 分钟），并更新本报告中的哈希与数字。
+
+---
+
+# 测试报告 v1.10.0（历史，2026-12-20）
 
 日期：2026-12-20（Asia/Shanghai）。目标版本：v1.10.0（基于 v1.9.0，原仓库原地修复版）。环境：Windows 11 开发机，Node v25.2.1，Git Bash / PowerShell 5.1 可用，Python 3。**v1.9.0 的测试报告（20/20、旧模拟链未运行等）已被本报告取代；本报告所有结果均为 2026-12-20 在本机最终构建上实际执行所得。**
 

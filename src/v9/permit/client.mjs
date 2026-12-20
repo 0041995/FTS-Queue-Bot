@@ -3,9 +3,17 @@ import { validatePermit } from '../chain/guards.mjs';
 import { parseCaptchaDetails, normalizeCaptchaResponse } from '../captcha/parse.mjs';
 
 const DEFAULT_MAX_AUTH_RETRIES = 1;
+const DEFAULT_MAX_LOGIN_RETRIES = 4;
+// 同一钱包在其它浏览器/网页同时登录时，新的 POST /challenge 会让旧 challenge 失效:
+// 生产实测(2026-12-20) 旧签名的 /session 返回 401 BAD_LOGIN_SIGNATURE 或 CHALLENGE_EXPIRED。
+// 这些错误都属于"重新拿一个全新挑战即可恢复"的登录竞态，不能直接当成授权失败。
+const RETRYABLE_LOGIN_CODES = new Set([
+  'BAD_LOGIN_SIGNATURE', 'CHALLENGE_EXPIRED', 'INVALID_SIGNATURE', 'SESSION_EXPIRED',
+  'CHALLENGE_RESPONSE_INVALID', 'PERMIT_NETWORK_ERROR', 'PAGE_FETCH_FAILED'
+]);
 
 export class EntryPermitClient {
-  constructor({ baseUrl, profilePaths = { challenge: '/challenge', session: '/session', permit: '/permit', captchaRefresh: '/captcha/refresh' }, walletAddress, wallet, transport, logger = null, maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES, clock = () => Date.now(), captchaManager = null, captchaRefreshBody = null } = {}) {
+  constructor({ baseUrl, profilePaths = { challenge: '/challenge', session: '/session', permit: '/permit', captchaRefresh: '/captcha/refresh' }, walletAddress, wallet, transport, logger = null, maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES, maxLoginRetries = DEFAULT_MAX_LOGIN_RETRIES, loginBackoffBaseMs = 150, loginBackoffMaxMs = 1500, clock = () => Date.now(), captchaManager = null, captchaRefreshBody = null, sleepFn = null } = {}) {
     if (!baseUrl) throw new FatrisError('PERMIT_BASE_URL_REQUIRED', '缺少许可服务 baseUrl');
     if (!walletAddress) throw new FatrisError('WALLET_REQUIRED', '缺少钱包地址');
     if (!wallet || typeof wallet.signMessage !== 'function') throw new FatrisError('WALLET_REQUIRED', '缺少可签名钱包适配器');
@@ -17,13 +25,26 @@ export class EntryPermitClient {
     this.transport = transport;
     this.logger = logger;
     this.maxAuthRetries = maxAuthRetries;
+    this.maxLoginRetries = Math.max(1, Math.floor(Number(maxLoginRetries) || DEFAULT_MAX_LOGIN_RETRIES));
+    this.loginBackoffBaseMs = Math.max(0, Number(loginBackoffBaseMs) || 0);
+    this.loginBackoffMaxMs = Math.max(this.loginBackoffBaseMs, Number(loginBackoffMaxMs) || 1500);
+    this.sleepFn = typeof sleepFn === 'function' ? sleepFn : (ms) => new Promise((r) => setTimeout(r, ms));
     this.clock = clock;
     this.captchaManager = captchaManager;
     // V9 accepts {} for captcha refresh; FStar requires {room}. The caller can supply the body
     // builder without duplicating the whole challenge/session/permit client.
     this.captchaRefreshBody = typeof captchaRefreshBody === 'function' ? captchaRefreshBody : null;
     this.session = null; // { token, expiresAt } kept in memory only
-    this.metrics = { challenges: 0, sessions: 0, permitRequests: 0, sessionRefreshes: 0, captchas: 0 };
+    this.metrics = { challenges: 0, sessions: 0, permitRequests: 0, sessionRefreshes: 0, captchas: 0, loginRetries: 0 };
+  }
+
+  _isRetryableLoginError(err) {
+    if (!err) return false;
+    if (RETRYABLE_LOGIN_CODES.has(String(err.code || ''))) return true;
+    if (err.status === 401 || err.status === 409 || err.status === 425 || err.status === 429) return true;
+    if (err.retryable === true) return true;
+    const msg = String(err.message || '');
+    return /BAD_LOGIN_SIGNATURE|CHALLENGE_EXPIRED|challenge.*(expired|invalid|superseded|replaced)|login/i.test(msg);
   }
 
   _clearSession(expected = null) {
@@ -53,29 +74,54 @@ export class EntryPermitClient {
     return data.message;
   }
 
+  // v1.11.0: 登录(挑战→签名→会话)带有限重试 —— 兼容"同一钱包在其它浏览器/网页同时登录"场景:
+  // 并发登录会用新 /challenge 覆盖旧挑战(生产实测返回 401 BAD_LOGIN_SIGNATURE / CHALLENGE_EXPIRED)，
+  // 这不是授权失败；丢弃旧挑战、换全新挑战重试(最多 maxLoginRetries 次，退避+抖动)。
   async createSession() {
-    const message = await this.createChallenge();
-    let signature;
-    try {
-      signature = await this.wallet.signMessage(message);
-    } catch (err) {
-      if (err?.code) throw err;
-      throw new FatrisError('SIGN_FAILED', '登录消息签名失败', { cause: err });
+    let lastErr = null;
+    for (let attempt = 1; attempt <= this.maxLoginRetries; attempt++) {
+      try {
+        this.metrics.challenges++;
+        const data = await this._post(this.paths.challenge, { wallet: this.walletAddress });
+        if (typeof data.message !== 'string' || data.message.length === 0 || data.message.length > 20000) {
+          throw new FatrisError('CHALLENGE_RESPONSE_INVALID', '挑战响应缺少有效的 message');
+        }
+        this.logger?.info?.('permit_challenge', '已获取登录挑战', { messageLength: data.message.length, attempt });
+        let signature;
+        try {
+          signature = await this.wallet.signMessage(data.message);
+        } catch (err) {
+          if (err?.code) throw err;
+          throw new FatrisError('SIGN_FAILED', '登录消息签名失败', { cause: err });
+        }
+        if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]+$/.test(signature)) {
+          throw new FatrisError('SIGNATURE_INVALID', '钱包返回的签名格式无效');
+        }
+        const sess = await this._post(this.paths.session, { wallet: this.walletAddress, signature });
+        if (typeof sess.token !== 'string' || sess.token.length < 8) {
+          throw new FatrisError('SESSION_RESPONSE_INVALID', '会话响应缺少有效的 token');
+        }
+        this.metrics.sessions++;
+        const rawExpiresAt = Number(sess.expiresAt);
+        // FStar returns unix seconds (the portal converts it); V9 uses milliseconds. Normalize both.
+        const expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 && rawExpiresAt < 1e12 ? rawExpiresAt * 1000 : rawExpiresAt;
+        this.session = { token: sess.token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
+        this.logger?.info?.('permit_session', '已换取 Bearer 会话', { expiresAt: this.session.expiresAt, attempt });
+        return { token: this.session.token, expiresAt: this.session.expiresAt };
+      } catch (err) {
+        lastErr = err;
+        if (!this._isRetryableLoginError(err) || attempt >= this.maxLoginRetries) throw err;
+        this.metrics.loginRetries++;
+        const delay = Math.min(this.loginBackoffMaxMs, this.loginBackoffBaseMs * attempt) + Math.floor(Math.random() * this.loginBackoffBaseMs);
+        const isNetErr = err?.code === 'PERMIT_NETWORK_ERROR' || err?.code === 'PAGE_FETCH_FAILED';
+        this.logger?.warn?.('permit_login_retry', isNetErr
+          ? '登录请求网络异常，换新挑战重试'
+          : '登录挑战被其它浏览器/页面的并发登录覆盖或过期，换新挑战重试', { attempt, maxRetries: this.maxLoginRetries, code: err?.code || null, delayMs: delay });
+        this.session = null;
+        await this.sleepFn(delay);
+      }
     }
-    if (typeof signature !== 'string' || !/^0x[0-9a-fA-F]+$/.test(signature)) {
-      throw new FatrisError('SIGNATURE_INVALID', '钱包返回的签名格式无效');
-    }
-    const data = await this._post(this.paths.session, { wallet: this.walletAddress, signature });
-    if (typeof data.token !== 'string' || data.token.length < 8) {
-      throw new FatrisError('SESSION_RESPONSE_INVALID', '会话响应缺少有效的 token');
-    }
-    this.metrics.sessions++;
-    const rawExpiresAt = Number(data.expiresAt);
-    // FStar returns unix seconds (the portal converts it); V9 uses milliseconds. Normalize both.
-    const expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 && rawExpiresAt < 1e12 ? rawExpiresAt * 1000 : rawExpiresAt;
-    this.session = { token: data.token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
-    this.logger?.info?.('permit_session', '已换取 Bearer 会话', { expiresAt: this.session.expiresAt });
-    return { token: this.session.token, expiresAt: this.session.expiresAt };
+    throw lastErr;
   }
 
   async ensureSession() {

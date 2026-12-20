@@ -26,7 +26,7 @@ const mapSrc = ex('const WEB_CONTRACT_MAP', '// ABI 特征 ->');
 const approveSrc = ex('function computeApproveTarget(', 'async function ensureFunds(');
 const spotSrc = ex('function computeFtsSpotPrice(', '// 读 FTS 真实价格');
 const fingerprintSrc = ex('function findAddressByFingerprint(', '// 校验地址在链上有代码');
-const filterSrc = ex('// v1.7.1: 决定哪些网页地址允许写回', '// 把探测到的地址写回 config.json');
+const filterSrc = ex('// v1.7.1: 决定哪些网页地址允许写回', '// 把探测到的地址与派生字段写回 config.json');
 
 const all = [mapSrc, approveSrc, spotSrc, fingerprintSrc, filterSrc].join('\n');
 const G = new Function(all + `

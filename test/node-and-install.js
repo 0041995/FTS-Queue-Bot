@@ -19,6 +19,8 @@ const ROOT = path.dirname(__dirname);
 const core = fs.readFileSync(path.join(ROOT, 'src', 'core.js'), 'utf8');
 const sh = fs.readFileSync(path.join(ROOT, 'templates', 'autofts.sh.tpl'), 'utf8');
 const ps = fs.readFileSync(path.join(ROOT, 'templates', 'autofts.ps1.tpl'), 'utf8');
+const shUpdate = fs.readFileSync(path.join(ROOT, 'scripts', 'update.sh'), 'utf8');
+const psUpdate = fs.readFileSync(path.join(ROOT, 'scripts', 'update.ps1'), 'utf8');
 let pass = 0, fail = 0;
 const check = (n, c, d) => { if (c) { pass++; console.log('  ✅ ' + n); } else { fail++; console.log('  ❌ ' + n + (d ? ' -> ' + d : '')); } };
 
@@ -116,11 +118,19 @@ const shNpm = sh.split('\n').filter(l => l.includes('npm install --yes'));
 check('sh npm install 带 --yes', shNpm.length > 0);
 check('sh npm install 带 CI=1', shNpm.some(l => l.includes('CI=1')));
 check('sh npm install 带 npm_config_yes', shNpm.some(l => l.includes('npm_config_yes=true')));
-const psNpm = ps.split('\n').filter(l => l.includes('.Source install --yes'));
+const psNpm = ps.split('\n').filter(l => l.includes('install --yes --registry='));
 check('ps1 npm install 带 --yes', psNpm.length > 0);
 check('ps1 设 CI=1', ps.includes("$env:CI = '1'"));
 check('ps1 设 npm_config_yes', ps.includes("$env:npm_config_yes = 'true'"));
 check('ps1 用 try/finally 恢复环境变量', ps.includes('finally') && ps.includes('$env:CI = $oldCI'));
+
+// 6) v1.11.0: 系统过旧/无 npm 时自动安装 Node/npm(更新脚本也要有)
+check('sh 模板: 缺 Node/npm 自动安装(ensure_node_npm)', sh.includes('ensure_node_npm()') && sh.includes('ensure_node_npm; then'));
+check('sh 模板: 覆盖 Termux / 各 Linux 包管理器 / 官方 Node 二进制兜底', sh.includes('termux_install_node') && sh.includes('linux_pkg_update_install') && sh.includes('install_node_binary'));
+check('sh 模板: 二进制兜底含国内镜像(npmmirror/tuna/官方)', sh.includes('https://npmmirror.com/mirrors/node') && sh.includes('https://mirrors.tuna.tsinghua.edu.cn/nodejs-release') && sh.includes('https://nodejs.org/dist'));
+check('ps1 模板: 缺 Node 自动安装(winget + Node zip 国内镜像下载到 runtime\\node)', ps.includes('function Ensure-Node') && ps.includes('Expand-Archive') && ps.includes('npmmirror.com/mirrors/node'));
+check('update.sh: 自带 Node 自动安装(不依赖主脚本)', shUpdate.includes('ensure_node_npm()') && shUpdate.includes('install_node_binary'));
+check('update.ps1: 自带 Node 自动安装', psUpdate.includes('function Test-NodeOk') && psUpdate.includes('Expand-Archive'));
 
 console.log('');
 if (fail === 0) { console.log('✅ 全部通过 (' + pass + ' 项)'); process.exit(0); }

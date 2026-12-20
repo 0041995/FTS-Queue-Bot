@@ -9,6 +9,11 @@
  * 配置: config.json 里 UPDATE_REPO / UPDATE_TOKEN；也可用环境变量
  *   FTS_UPDATE_REPO / FTS_UPDATE_TOKEN
  *
+ * v1.11.0:
+ *   - GitHub 更新 Token 自动加密：config.json 的 UPDATE_TOKEN_ENC（ftssec1:…，scrypt + AES-256-GCM，
+ *     密钥为本目录 secret.key）；兼容旧明文 UPDATE_TOKEN 与环境变量 FTS_UPDATE_TOKEN
+ *   - 支持 FTS_GITHUB_API_BASE 覆盖 API 基址（自建镜像 / 测试）
+ *   - 配套 scripts/update.sh / update.ps1 在缺 Node/npm 时自动安装运行时与依赖
  * v1.10.0:
  *   - 私有仓库实测：github.com/.../releases/download/... 即使带 PAT 也返回 404；
  *     下载改为先试 browser_download_url（公开仓库直链），失败回退 API asset 端点
@@ -39,8 +44,40 @@ function readJson(p) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch (e) { return null; }
 }
 const cfg = readJson(path.join(DIR, 'config.json')) || {};
+// v1.11.0: GitHub 更新 Token 自动加密存储(config.json 的 UPDATE_TOKEN_ENC, 密钥为本目录 secret.key)。
+// 兼容旧的明文 UPDATE_TOKEN 与环境变量 FTS_UPDATE_TOKEN。
+function readSecretKey(dir) {
+  try {
+    const raw = fs.readFileSync(path.join(dir, 'secret.key'), 'utf8').trim();
+    if (/^[0-9a-fA-F]{64,}$/.test(raw) && raw.length % 2 === 0) return raw.toLowerCase();
+  } catch (e) { }
+  return null;
+}
+function decryptConfigSecret(blob, dir) {
+  if (typeof blob !== 'string' || !blob.startsWith('ftssec1:')) return '';
+  const secret = readSecretKey(dir);
+  if (!secret) return '';
+  try {
+    const env = JSON.parse(Buffer.from(blob.slice('ftssec1:'.length), 'base64').toString('utf8'));
+    const key = crypto.scryptSync(secret, Buffer.from(env.salt, 'hex'), 32, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(env.tag, 'hex'));
+    const dec = Buffer.concat([decipher.update(Buffer.from(env.data, 'hex')), decipher.final()]);
+    key.fill(0);
+    return dec.toString('utf8');
+  } catch (e) { return ''; }
+}
+function getUpdateToken() {
+  if (process.env.FTS_UPDATE_TOKEN) return process.env.FTS_UPDATE_TOKEN;
+  const enc = decryptConfigSecret(cfg.UPDATE_TOKEN_ENC, DIR);
+  if (enc) return enc;
+  if (typeof cfg.UPDATE_TOKEN === 'string' && cfg.UPDATE_TOKEN) return cfg.UPDATE_TOKEN;
+  return '';
+}
 const REPO = process.env.FTS_UPDATE_REPO || cfg.UPDATE_REPO || '0041995/FTS-Queue-Bot';
-const TOKEN = process.env.FTS_UPDATE_TOKEN || cfg.UPDATE_TOKEN || '';
+const TOKEN = getUpdateToken();
+// 测试/镜像可覆盖 GitHub API 基址(默认官方)；下载仍使用 API 返回的 asset.url / browser_download_url
+const API_BASE = String(process.env.FTS_GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
 const ASSET = argOf('asset') || (process.platform === 'win32' ? 'autofts.ps1' : 'autofts.sh');
 const CURRENT = (argOf('current') || '0.0.0').replace(/^v/i, '');
 const TARGET = path.join(DIR, ASSET);
@@ -141,7 +178,7 @@ function expectHash(sumsTxt, name) {
 
   let rel;
   try {
-    const r = await api(`https://api.github.com/repos/${REPO}/releases/latest`);
+    const r = await api(`${API_BASE}/repos/${REPO}/releases/latest`);
     if (r.status === 404) { out('SKIP_PRIVATE_OR_NOT_FOUND'); return; }
     if (r.status === 401 || r.status === 403 || r.status === 429) {
       // 公开仓库未认证请求撞上限流也是 403，不能一律提示"需要 token"

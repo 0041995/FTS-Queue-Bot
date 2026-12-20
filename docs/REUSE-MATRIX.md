@@ -1,17 +1,17 @@
-# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.10.0
+# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.11.0
 
-本文件回答一个问题：**v1.10.0 里哪些是原仓库 v1.8.6 已有的模式/代码，哪些是本次新增或改动的？** v1.10.0 是原仓库的原地升级，不是新项目：仍然是 `src/core.js` + 新增的 `src/v9.js`（V9 / FStar 入场、浏览器、验证码引擎，构建时内嵌）、`templates/`、`build/build.py`、`dist/` 的旧五个发行产物 + `SHA256SUMS.txt`，运行时仍是一个系统脚本。新增的 V9/FStar 模块是**原仓库的新增源码**，放在 `src/v9/` 并由 `build/build-v9.mjs` 打包成 `src/v9.js` 入库；不是另起一个 CLI、管理面板或仓库。
+本文件回答一个问题：**v1.11.0 里哪些是原仓库 v1.8.6 已有的模式/代码，哪些是新增或改动的？** v1.11.0 是原仓库的原地升级（基于 v1.10.0），不是新项目：仍然是 `src/core.js` + 新增的 `src/v9.js`（V9 / FStar 入场、浏览器、验证码引擎，构建时内嵌）、`templates/`、`build/build.py`、`dist/` 的旧五个发行产物 + `SHA256SUMS.txt`，运行时仍是一个系统脚本。新增的 V9/FStar 模块是**原仓库的新增源码**，放在 `src/v9/` 并由 `build/build-v9.mjs` 打包成 `src/v9.js` 入库；不是另起一个 CLI、管理面板或仓库。
 
-> 最后核对：2026-12-20。v1.10.0 是基于 v1.9.0 的原地修复版（V9 `enterQueueWithPermit` 4 参数 ABI 修复、V9 每日上限与业务终态不重复申请许可、`--dry-run` 演练修复、模拟链升级到 V9/FStar 并新增 S23–S30 与 `test/v9-sim-e2e.js`、扩展目录优先 `dist/extension`），仓库结构、文件去处与复用关系与下表一致（版本号/附件名已更新为 1.10.0）。测试数字与最终结果以 [TEST-REPORT.md](TEST-REPORT.md) 为准。
+> 最后核对：2026-12-21。**v1.11.0 是基于 v1.10.0 的原地升级**（下表的“去处/语义”列中的 v1.10.0 内容仍成立，v1.11.0 的增量见文末第 5 节：FStar 自动领取、每日场次新语义、删单账号 + `wadmin`、免密码自动加密、验证码单开关自动 OCR、双币统一与 `SITE_DISCOVERY`、FTS 灵活资金、无限授权优先、登录竞态重试、V9/FStar 并行、向导重排、旧系统自动装 Node、旧脚本自动更新兼容）。仓库结构、文件去处与复用关系不变（版本号/附件名已更新为 1.11.0）。测试数字与最终结果以 [TEST-REPORT.md](TEST-REPORT.md) 为准。
 
-## 1. 原仓库资产 → v1.10.0 去处
+## 1. 原仓库资产 → v1.11.0 去处（v1.10.0 基线表）
 
-| 原 FTS-Queue-Bot 模式 / 资产 | v1.10.0 去处 | 复用 / 改动 / 新增 | 语义调整与边界 | 对应测试（以最终仓库为准） |
+| 原 FTS-Queue-Bot 模式 / 资产 | v1.11.0 去处 | 复用 / 改动 / 新增 | 语义调整与边界 | 对应测试（以最终仓库为准） |
 |---|---|---|---|---|
 | 单文件脚本 + 模板 + `build/build.py` + `SHA256SUMS.txt` + 更新器（`update.sh/ps1/js`） | 同一构建链；`build.py` 把 `src/core.js`、`src/v9.js`、`src/probe.js`、`src/update.js` 注入 `templates/autofts.sh.tpl` / `autofts.ps1.tpl` | **复用并扩展** | 产物仍是旧五个 + `SHA256SUMS.txt`（扩展附件齐全时一并汇总 `.crx` / `.zip` / `extension-id.*` / 扩展公钥）；新增扩展产物 `dist/autofts-extension-1.10.0.zip/.crx`、`dist/extension/`（不是系统脚本依赖）。`src/v9.js` 是构建产物，仓库入库，普通用户运行不需要 esbuild | `release-consistency` 等（见 TEST-REPORT） |
 | 8 个命令与编号式 `--init` 向导（原 1–17 项） | 命令不变；菜单末尾追加 `[18] 浏览器自动化`、`[19] 验证码兜底`、`[20] 子币 / FStar（星辰计划）` | **复用 + 追加** | 原 1–17 项流程、编号、文案风格不变；新设置全部有默认值，不跑向导也能工作 | 向导/发行一致性检查（以最终仓库为准） |
 | `CFG` 配置加载与 `validateCfg()` 校验 | `src/core.js` 配置区新增 `BROWSER_*` / `EXTENSION_*` / `CAPTCHA_*` / `FSTAR_*` 及 V9 默认值 | **复用 + 扩展** | **`QUEUE_ADDR` 默认从 V8 改为 V9**；旧 `config.json` 显式写旧值不会被自动覆盖（迁移见 MIGRATION）。旧字段全部保留；`FSTAR_ROOMS` 与 `ROOMS` 独立 | 配置/发行测试（见 TEST-REPORT） |
-| `wallets.json` + 可选 `FTS_WALLET_PASSWORD`（scrypt + AES-256-GCM） | 原样保留 | **复用，未改格式** | 不读取也不写入新格式；本地私钥仍只来自 `wallets.json` | 旧 `wallet-crypto` / `auto-encrypt` 等 |
+| `wallets.json` + 可选 `FTS_WALLET_PASSWORD`（scrypt + AES-256-GCM） | v1.11.0 起自动加密 v2（`secret.key`，AES-256-GCM + scrypt，私钥与地址都在密文里）；`config.json` 的 `UPDATE_TOKEN_ENC` 同密钥加密 | **改动（向后兼容）** | 仍然本地私钥只来自 `wallets.json`；明文文件首次运行自动迁移；旧版 v1 密码文件设一次 `FTS_WALLET_PASSWORD` 自动迁移；不再有密码提示。详见第 5 节 | `wallet-crypto` / `auto-encrypt` / S21 / S37 / M10 / M11 |
 | `RpcManager` / `NodePool`（15 节点、独立闸门、冷却分级、`contractFor(p,addr,abi)`） | 继续为 V9 与 FStar 的链上读取/发送服务 | **复用** | 节点清单与调度参数本次未改；V9 读写走同一套 `mgr.rpc`；FStar 每块多读一组 FStar 房间（`getFStarSharedState`，独立缓存） | 旧 `node-pool` / `node-and-install` 等 + 新测试 |
 | `getSharedState` / WS `newHeads` / 每块刷新 | V9 的 `getSharedState` 改为 V9 字段；新增 `getFStarSharedState` | **改动 + 新增** | V9 与 FStar 的 expectedRound / 房间配置 / 今日场次 / 风控分开缓存；任何一路失败不拖垮另一路 | 旧模拟链 + 新测试 |
 | `QUEUE_ABI`（V8 函数） | 保留并新增 `expectedRound`、`enterQueueWithPermit(room, (player,room,round,expiry,nonce), bytes)` | **改动** | `enterQueue` 仍在 ABI 中供兼容/只读，但**不再作为入场调用**；旧领取/退款/组机函数仍在 ABI 中，但不在 V9 上验证 | 旧 `alignment-fatris` + 新 V9 测试 |
@@ -24,7 +24,7 @@
 | FStar 子币（v1.8.6 时官方未公布，旧 README 只是观察） | 新增：官方门户 `/fstar/` 已上线；`FSTAR_*` 配置、FStar ABI、`getFStarSharedState`、`snipeFStarWithState`、`ensureFStarFunds`、FStar 许可通道（`profile='fstar'`） | **新增（原仓库新源码）** | FStar 用 `FSTAR_ROOMS`（默认 0,1,2）与独立队列/API，门票用 FTS 支付并对 FStar 队列精确授权；`enterQueueWithPermit(room, permit, signature)` **无 referrer**；仅自动入场，FStar 其它玩法不在范围；真实 FStar 入场未验证 | 新测试 / 只读（见 TEST-REPORT） |
 | 受管浏览器、CDP、环境画像、错峰（新增能力） | `src/v9/entry.mjs` + `src/v9/browser/{installer,launcher,page,cdp}.mjs` + `environment/profiles.mjs` + `network/proxy.mjs` | **新增（原仓库新源码）** | 默认 `BROWSER_AUTO=true`；`BROWSER_PATH` / 系统浏览器 → `browser-cache/` → 自动下载 Chrome for Testing（Windows/Linux x64）；Termux 尝试 `pkg install -y chromium`；失败/`BROWSER_AUTO=false` 告警并降级 Node 最小请求头。按账号确定性生成自洽环境画像；`BROWSER_STAGGER_MS` 错峰。一个受管浏览器进程服务全部账号，按通道+账号隔离页面上下文；**不是新 CLI，也不是独立浏览器管理器进程** | 新测试（安装器/浏览器集成如已覆盖，见 TEST-REPORT） |
 | 验证码兜底（新增能力） | `src/v9/captcha/{manager,parse,strategies}.mjs` + `entry.mjs` 接入；`CAPTCHA_*` 配置 | **新增（原仓库新源码）** | `manual` 默认（TTY 交互；无 TTY 用 `logs/captcha-answer-<通道>-<地址前6位>.txt`，最多等 180 秒后暂停该账号）；`local-command` 用 `CAPTCHA_COMMAND`（图片路径参数，stdout 最后一行）；`external` 显式 `CAPTCHA_MODE=external` + `CAPTCHA_EXTERNAL_URL`；`disabled` 立即暂停。最多尝试/退避/暂停；答案不写日志/状态 | 新测试 |
-| 可选 MV3 扩展（新增可选产物） | `extension/` 源码、`build/build-extension.mjs`、`dist/autofts-extension-1.10.0.{zip,crx}`、`dist/extension/` | **新增（原仓库新源码/可选产物）** | 固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；只提供页面状态线索与白名单同源页面上下文请求，不持私钥、不签名、不广播；`EXTENSION_MODE=auto` 失败明确降级 CDP-only，Termux 强制禁用。旧仓库没有扩展，因此没有旧扩展兼容问题 | `node build/build-extension.mjs --verify`（无需私钥）+ 扩展自测 |
+| 可选 MV3 扩展（新增可选产物） | `extension/` 源码、`build/build-extension.mjs`、`dist/autofts-extension-1.11.0.{zip,crx}`、`dist/extension/` | **新增（原仓库新源码/可选产物）** | 固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；只提供页面状态线索与白名单同源页面上下文请求，不持私钥、不签名、不广播；`EXTENSION_MODE=auto` 失败明确降级 CDP-only，Termux 强制禁用。旧仓库没有扩展，因此没有旧扩展兼容问题 | `node build/build-extension.mjs --verify`（无需私钥）+ 扩展自测 |
 | 旧 V8 领取 / 退票（`claimRefundAndAirdrop` / `claimRefundOnly` / `claimWin`） | `claimLoop` 等保留 | **保留，未在 V9 验证** | V9 队列 ABI 里保留了若干同名函数，但本次没有验证它们在 V9 上的行为/额度/领取窗口；默认逻辑未改，不承诺 V9 兼容 | 旧测试仅证明旧 V8 行为；新测试不声称 V9 领取 |
 | 旧矿机 / 组机 / 矿机领取（`formLP`、`claimWin`、V8 矿机额度、`miningVault`） | `minerLoop` / `miningClaimLoop` 等保留 | **保留，未在 V9 验证** | 继续按旧 V8 地址/ABI/开关；README 不声称 V9 已支持，FStar 矿机 / 分红更不在自动范围 | 旧测试 |
 | FTS 自动买卖（市场合约 `createOrder` / `fillOrder`） | `startTrading` 等保留 | **保留，未在 V9 验证** | 市场合约地址默认值未改；默认关闭；不纳入 V9 入场验证范围 | 旧 `trade` 测试 |
@@ -65,3 +65,26 @@
 - 运行环境：Node.js 18+（原仓库要求不变）；受管浏览器/扩展相关能力需要本机 Chromium/Chrome/Edge 或允许自动下载。
 - `src/v9.js` 已入库；维护者改 `src/v9/**` 后需在仓库根安装 `esbuild@0.25.12` 并运行 `node build/build-v9.mjs` 重新生成，再运行 `python build/build.py`。
 - `build-extension.mjs` 需要本机签名私钥 `build/extension-key.pem`（不入库）；只校验已有产物用 `node build/build-extension.mjs --verify`（不需要私钥）。
+
+
+## 5. v1.11.0 增量（基于 v1.10.0，2026-12-21）
+
+v1.11.0 仍然只改原仓库源码/模板/构建链/测试，没有新增仓库、CLI 框架或服务进程。增量全部落在既有文件里：
+
+| 能力 | 代码去处 | 复用 / 改动 / 新增 | 边界与说明 | 对应测试 |
+|---|---|---|---|---|
+| FStar 子币自动领取 | `src/core.js`（`fstarClaimLoop`、`claimFStar* / computeFStarClaimMinOut / computeV9ClaimWinMinOut`、FStar 队列 ABI 的 `claimRefundAndAirdrop / claimWin / claimRefundOnly / getUserRoundStatus / getRoundInfo`、`buybackBps / router / winClaimFloorFts`） | **复用 V9 领取机制 + 新增 FStar 分支** | 与 V9 `claimLoop` 同构（节流/预检/终态短路/确认）；`CLAIM_WIN_SLIPPAGE_BPS=300`；`FSTAR_ERC20_ABI` 补 `transfer`；真实链上领取未验证 | S31/S32、`claims-flex.js` |
+| 每日场次 0 = 0 场 | `src/core.js`（`DAILY_ENTRY_LIMIT_ENABLED / FSTAR_DAILY_ENTRY_LIMIT_ENABLED`、`checkEntryLimit / checkFStarEntryLimit`、`snipeV9WithState` 检查前置）、模板向导 | **语义改动（兼容旧数值）** | 开关开启时 0 = 0 场；不限 = 关闭开关；达到上限零交易；单账号覆盖 | S8（5 子场景）、`daily-limit.js`（21 项）、M10/M11 |
+| 账号管理删单账号 + `wadmin` | `src/core.js`（`cmdWalletAdmin`：count/list/list-text/check/add/del/clear/limit/detect-referrer/set-update-token/token-status/get-update-token/legacy-snipe-*/encrypt）、两个模板向导 `[1] 账号管理` | **新增内部子命令 + 向导改动** | 自动解密/加密、原子写入、EIP-55 规范化；exit 2 重复 / 3 不匹配 / 4 格式；修“添加账号写入失败” | S37（35 项）、M10/M11 |
+| 免密码自动加密 | `src/core.js`（`AUTO_ENC_VERSION=2`、`getOrCreateSecretKey/readSecretKey`、`autoEncryptWallets`、`encryptConfigSecret/decryptConfigSecret`、`TOKEN_ENC_PREFIX='ftssec1:'`）、模板向导 Token 保存、`src/update.js` / `scripts/update.sh` / `scripts/update.ps1` 解密 | **新增机制 + 兼容旧格式** | 只加密私钥/钱包地址（wallets.json 整体）与 GitHub Token（UPDATE_TOKEN_ENC）；无密码提示；v1 旧文件设一次 `FTS_WALLET_PASSWORD` 迁移 | S21/S37、`auto-encrypt.js`（12 项）、`wallet-crypto.js`、`update-mock.js`（27 项） |
+| 验证码单开关 + 自动 OCR | `src/v9/captcha/auto-solver.mjs`（新增）、`src/v9/captcha/manager.mjs / strategies.mjs / parse.mjs`、`src/v9/entry.mjs`、`src/v9.js`（重建）、模板向导 `[6]` | **改动（移除用户命令/外部/人工配置）** | 只有 `CAPTCHA_AUTO_SOLVE` 开关；ddddocr 优先、tesseract.js 兜底，自动装到 `captcha-solver/`；有界重试后暂停；真实 OCR 准确率未验证 | S29/S30（含 S30b 关闭）、`v9-engine.test.mjs`（13/13） |
+| FStar 与 V9 统一 + 站点自动探测 | `src/core.js`（`WEB_CONTRACT_MAP / WEB_DERIVED_MAP` 扩 FStar 键、`probeWebContracts / extractDerivedAndPermitInfo / discoverSiteConfig / validateContractAddresses / validateDerivedUrls`、`SITE_DISCOVERY`）、模板向导 `[3]/[6]` | **复用 V9 探测 + 扩展 FStar 字段与许可方式** | `GAME_URL` 主域名或任意页面；只内存覆盖，不写文件；`getCode` + 同源校验；向导清旧手填 FStar 字段 | `web-sync.js`、`node-and-install.js`（78 项）、S36、M4/M10/M11 |
+| 灵活资金 FTS | `src/core.js`（`tryFlexTopUp(inst, 0n, 0n, ticketFts)`、`FLEX_DONOR_KEEP_FTS`） | **扩展现有 USDT/BNB 调拨** | `FLEX_DECISION + FLEX_FUND_AGGREGATION`，独立节流 | S33、`claims-flex.js` |
+| 无限授权优先 + 回落官网页面金额 | `src/core.js`（`computeApprovePlan / approveEntryAllowance / MAX_UINT256 / APPROVE_MODE=infinite|webpage|rounds|usd`、`FSTAR_APPROVE_WEB_ROUNDS`） | **改动 `ensureFunds` / `ensureFStarFunds` 授权策略** | 无限被拒 → 官网页面金额；非零授权预检失败先归零；旧有限模式保留 | S1/S7/S27、`approve-guard.js`、`claims-flex.js` |
+| 登录竞态重试 | `src/v9/permit/client.mjs`（`permit_login_retry`、`BAD_LOGIN_SIGNATURE / CHALLENGE_EXPIRED / SESSION_EXPIRED` 处理、同账号同通道串行）、`src/v9.js`（重建） | **改动登录重试策略** | 换全新挑战最多 4 次（退避+抖动）；`SESSION_EXPIRED` 重认证一次；网络错误日志区分 | S28b/S34/S35、`v9-engine.test.mjs` |
+| V9/FStar 并行入场 | `src/core.js`（`await Promise.all([runV9, runFstar])`） | **改动 tick 调度** | 同账号交易仍 nonce 互斥串行 | S34 |
+| 向导重排 7 大分类 | `templates/autofts.sh.tpl`、`templates/autofts.ps1.tpl` | **重构菜单层级** | bash / PowerShell 一致；支持 `FTS_ALLOW_PIPE_INIT=1` 管道输入 | M10（24 项）/M11（22 项） |
+| 旧系统 / 缺 npm 自动装依赖 | 两个模板（`ensure_node_npm / install_node_binary / linux_pkg_update_install`、`Ensure-Node / Find-NodeExe`）、`scripts/update.sh`、`scripts/update.ps1` | **新增启动前引导** | Termux pkg；Linux 包管理器；官方 Node 二进制到 `runtime/node`；Windows winget / zip；再装 ethers/ws | `node-and-install.js`（78 项）、`update-mock.js`（27 项） |
+| 推荐人三级解析 | `src/core.js`（`detectReferrerFor`：`referrerOfV2` → `referralAdapterOf().referrerOf` → `fetchBindingReferrer` `/api/game-stats/bindings/user/`）、模板向导添加账号 | **改动检测顺序** | 与官网前端 `uC()` 一致；修“显示无关系/推荐人检测异常” | S36、S37、`alignment-fatris.js`（105 项） |
+| 旧脚本自动更新兼容 | `src/update.js`（`UPDATE_TOKEN_ENC` 解密、`FTS_GITHUB_API_BASE`）、`scripts/update.sh` / `update.ps1`（Node 引导 + Token 解密） | **兼容扩展** | 仍兼容明文 `UPDATE_TOKEN` / `FTS_UPDATE_TOKEN`；v1.10.0 可直接 `--update` | `update-mock.js`（27 项）、`update-vercmp.js`、M8 |
+| 模拟链 / 测试 | `test/sim/mock-chain.js`（Router、FStar referral adapter、buybackBps、claimWin 校验、approve 拒绝注入、MockPermitApi 生产同款挑战/竞态/过期/延迟/并发统计、MockSite）、`test/sim/scenarios.js`（S31–S37）、`test/sim/modes.js`（M10/M11）、`test/update-mock.js`（新增）、`test/run-all.js`（22 项） | **复用 + 新增** | 全部本地回环，不联网、不发真实交易 | 见 [TEST-REPORT.md](TEST-REPORT.md) |

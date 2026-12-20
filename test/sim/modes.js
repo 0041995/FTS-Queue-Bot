@@ -39,12 +39,13 @@ const BASE_CONFIG = {
   CLAIM_INTERVAL_MS: 5000, MIN_BNB_GAS: 0.005, APPROVE_ROUNDS: 1,
   RPC_MIN_SPACING_MS: 20, ACCOUNT_STAGGER_MS: 50, NODE_POOL_ENABLED: true,
   WEB_AUTO_SYNC: false, WEB_SYNC_ALLOW_FUNDS_KEYS: false, AUTO_UPDATE: false,
-  BROWSER_AUTO: false, EXTENSION_MODE: 'off', CAPTCHA_MODE: 'manual', FSTAR_ENABLED: false
+  BROWSER_AUTO: false, EXTENSION_MODE: 'off', CAPTCHA_AUTO_SOLVE: false, FSTAR_ENABLED: false, SITE_DISCOVERY: false
 };
 const BASE_ENV = {
   FTS_POLL_MS: '300', FTS_TX_WAIT_MS: '5000', FTS_DRAIN_MS: '1500',
   FTS_RPC_TIMEOUT_MS: '4000', FTS_PROBE_TIMEOUT_MS: '2000', FTS_BROWSER_AUTO: 'false'
 };
+const DIST_PS1 = path.join(REPO, 'dist', 'autofts.ps1');
 const DEAD_PERMIT_BASE = { FTS_PERMIT_API_BASE: 'http://127.0.0.1:1/api/entry-permit', FTS_FSTAR_API_BASE: 'http://127.0.0.1:1/api/fstar-permit' };
 
 class ShellSim {
@@ -85,19 +86,28 @@ class ShellSim {
     fs.writeFileSync(path.join(this.dir, 'wallets.json'), JSON.stringify({ wallets: list }, null, 2));
     return list;
   }
-  run(args, { env = {}, stdin = 'ignore', timeout = 60000 } = {}) {
+  run(args, { env = {}, stdin = 'ignore', input = null, timeout = 60000 } = {}) {
     return new Promise(resolve => {
+      const pipe = stdin === 'pipe' || input !== null;
       const child = cp.spawn('bash', [path.join(this.dir, 'autofts.sh'), ...args], {
         cwd: this.dir, env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, this._permitEnv(), env),
-        stdio: [stdin === 'pipe' ? 'pipe' : stdin, 'pipe', 'pipe'], detached: false
+        stdio: [pipe ? 'pipe' : stdin, 'pipe', 'pipe'], detached: false
       });
       this.child = child;
       const push = d => this.lines.push(...String(d).split('\n'));
       child.stdout.on('data', push); child.stderr.on('data', push);
-      if (stdin === 'pipe') { try { child.stdin.end(); } catch (e) { } }
+      if (pipe) { try { child.stdin.end(input !== null ? input : ''); } catch (e) { } }
       const killer = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { } }, timeout);
       child.on('exit', (code, sig) => { clearTimeout(killer); this.exited = { code, sig }; resolve(this.exited); });
     });
+  }
+  // 直接调用生成出来的 core.js wadmin 子命令(检查加密存储/账号列表)
+  wadmin(args, input = '', env = {}) {
+    const r = cp.spawnSync(process.execPath, [path.join(this.dir, 'core.js'), 'wadmin', ...args], {
+      cwd: this.dir, encoding: 'utf8', input,
+      env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, env), timeout: 30000
+    });
+    return { code: r.status, stdout: String(r.stdout || ''), stderr: String(r.stderr || ''), out: String(r.stdout || '') + String(r.stderr || '') };
   }
   // 长跑模式: 启动后不等待退出
   spawn(args, { env = {} } = {}) {
@@ -305,6 +315,150 @@ mode('M9 引擎崩溃外壳自动重启', async () => {
     check('SIGINT 后外壳退出', sim.exited !== null);
   } finally { await sim.stop(); sim.cleanup(); }
 }, 90000);
+
+// ---------- v1.11.0: 配置向导(管道输入)共用夹具 ----------
+const ZADDR = '0x0000000000000000000000000000000000000000';
+function wizardFixture() {
+  return {
+    wA: ethers.Wallet.createRandom(), wB: ethers.Wallet.createRandom(), wC: ethers.Wallet.createRandom(),
+    REF: ethers.Wallet.createRandom().address
+  };
+}
+function legacyConfig() {
+  return {
+    ROOMS: [0, 1], SNIPE_MIN_COUNT: 30, SNIPE_MAX_COUNT: 60, SNIPE_DELAY_MS: 0, GAS_GWEI: 0.05,
+    CLAIM_INTERVAL_MS: 20000, MIN_BNB_GAS: 0.005, APPROVE_MODE: 'infinite', APPROVE_ROUNDS: 1,
+    DAILY_ENTRY_LIMIT: 5,                 // 旧版字段(无 ENABLED): 向导应识别为"开启 5 场"
+    FSTAR_ENABLED: true, FSTAR_ROOMS: [0, 1, 2], FSTAR_DAILY_ENTRY_LIMIT: 0,
+    FSTAR_QUEUE_ADDR: '0x1111111111111111111111111111111111111111',
+    FSTAR_API_BASE: 'https://old.example/api/fstar-permit', FSTAR_GAME_URL: 'https://old.example/fstar/',
+    CAPTCHA_MODE: 'manual', CAPTCHA_COMMAND: 'python old_solver.py', CAPTCHA_EXTERNAL_URL: 'https://old.example/cap',
+    CAPTCHA_MANUAL_TIMEOUT_MS: 15000,
+    UPDATE_TOKEN: 'ghp_legacy_plain_token_abcdefghijklmnop',
+    BROWSER_AUTO: false, AUTO_UPDATE: false, WEB_AUTO_SYNC: false, WEB_SYNC_ALLOW_FUNDS_KEYS: false,
+    GAME_URL: 'http://127.0.0.1:1/dapp/game', HTTP_POOL: ['http://127.0.0.1:1'], WSS_POOL: ['ws://127.0.0.1:1']
+  };
+}
+// 与 sh / ps1 两套向导完全相同的分组菜单/提示顺序:
+//   账号管理(添加 A[带推荐人] / 添加 B[空推荐人→自动检测] / 删除第 2 个 / 添加 C[零地址] / 单账号场次 A=0 场, C=off)
+//   入场与房间 → 每日场次(开启 y + 0 场)
+//   子币 FStar → FStar 每日场次(开启 y + 0 场)
+//   资金与授权 → 授权额度(2=跟随官网页面) / 灵活资金(1=开启)
+//   网站与自动化 → 验证码自动识别(n=关闭) / 网站地址与探测 → 网站地址(任意网页 URL)
+//   保存并退出
+function wizardInput(f) {
+  return [
+    '1', '1', f.wA.privateKey.slice(2), f.wA.address, f.REF,
+    '1', f.wB.privateKey, f.wB.address, '',
+    '2', '2', 'y',
+    '1', f.wC.privateKey, f.wC.address, ZADDR,
+    '4', '0', 'off',
+    '0',
+    '2', '4', 'y', '0', '0',
+    '3', '3', 'y', '0', '0',
+    '4', '1', '2', '2', '1', '0',
+    '6', '4', 'n', '1', '1', 'https://example.com/some/page', '0', '0',
+    '9'
+  ].join('\n') + '\n';
+}
+function verifyWizard(sim, f, outText, label) {
+  const cfg = JSON.parse(fs.readFileSync(path.join(sim.dir, 'config.json'), 'utf8'));
+  check(`${label}: V9 房间 = [0,1]`, Array.isArray(cfg.ROOMS) && cfg.ROOMS.join(',') === '0,1', JSON.stringify(cfg.ROOMS));
+  check(`${label}: 授权模式 = 跟随官网页面(webpage), 旧有限额度字段已清除`, cfg.APPROVE_MODE === 'webpage' && cfg.APPROVE_USD === undefined && cfg.APPROVE_ROUNDS === undefined, JSON.stringify({ m: cfg.APPROVE_MODE, r: cfg.APPROVE_ROUNDS, u: cfg.APPROVE_USD }));
+  check(`${label}: 灵活资金=开(总开关 + 两个子项同步)`, cfg.FLEX_DECISION === true && cfg.FLEX_GAS_POOLING === true && cfg.FLEX_FUND_AGGREGATION === true, JSON.stringify({ d: cfg.FLEX_DECISION, g: cfg.FLEX_GAS_POOLING, f: cfg.FLEX_FUND_AGGREGATION }));
+  check(`${label}: 每日场次 V9 = 开启 + 数值 0(0 场, 不是不限)`, cfg.DAILY_ENTRY_LIMIT_ENABLED === true && cfg.DAILY_ENTRY_LIMIT === 0, JSON.stringify({ e: cfg.DAILY_ENTRY_LIMIT_ENABLED, v: cfg.DAILY_ENTRY_LIMIT }));
+  check(`${label}: 每日场次 FStar = 开启 + 数值 0`, cfg.FSTAR_DAILY_ENTRY_LIMIT_ENABLED === true && cfg.FSTAR_DAILY_ENTRY_LIMIT === 0, JSON.stringify({ e: cfg.FSTAR_DAILY_ENTRY_LIMIT_ENABLED, v: cfg.FSTAR_DAILY_ENTRY_LIMIT }));
+  check(`${label}: 验证码唯一开关 CAPTCHA_AUTO_SOLVE=false, 旧命令/外部/手动字段全部清除`,
+    cfg.CAPTCHA_AUTO_SOLVE === false && cfg.CAPTCHA_MODE === undefined && cfg.CAPTCHA_COMMAND === undefined && cfg.CAPTCHA_EXTERNAL_URL === undefined && cfg.CAPTCHA_MANUAL_TIMEOUT_MS === undefined,
+    JSON.stringify(Object.keys(cfg).filter(k => k.startsWith('CAPTCHA'))));
+  check(`${label}: GAME_URL 可填站点下任意网页, MARKET_URL 同源派生`, cfg.GAME_URL === 'https://example.com/some/page' && cfg.MARKET_URL === 'https://example.com/dapp/market', cfg.GAME_URL + ' | ' + cfg.MARKET_URL);
+  check(`${label}: SITE_DISCOVERY=true, FStar 开关/房间保留`, cfg.SITE_DISCOVERY === true && cfg.FSTAR_ENABLED === true && Array.isArray(cfg.FSTAR_ROOMS) && cfg.FSTAR_ROOMS.join(',') === '0,1,2', JSON.stringify({ sd: cfg.SITE_DISCOVERY, fe: cfg.FSTAR_ENABLED, fr: cfg.FSTAR_ROOMS }));
+  check(`${label}: 旧的手填 FStar 队列/API/门户字段已清除(改由站点自动探测)`, cfg.FSTAR_QUEUE_ADDR === undefined && cfg.FSTAR_API_BASE === undefined && cfg.FSTAR_GAME_URL === undefined);
+  check(`${label}: 旧版明文 GitHub Token 自动迁移为加密 UPDATE_TOKEN_ENC(ftssec1), 不留明文`,
+    typeof cfg.UPDATE_TOKEN_ENC === 'string' && cfg.UPDATE_TOKEN_ENC.startsWith('ftssec1:') && cfg.UPDATE_TOKEN === undefined && !JSON.stringify(cfg).includes('ghp_legacy_plain_token'),
+    JSON.stringify({ enc: typeof cfg.UPDATE_TOKEN_ENC, plain: cfg.UPDATE_TOKEN }));
+  check(`${label}: 向导输出未回显 Token`, !outText.includes('ghp_legacy_plain_token'));
+  const wf = JSON.parse(fs.readFileSync(path.join(sim.dir, 'wallets.json'), 'utf8'));
+  check(`${label}: wallets.json 自动加密(v2 免密码)且不含私钥/地址, secret.key 已生成`,
+    wf.encrypted === true && wf.auto === true && wf.v === 2 && !JSON.stringify(wf).includes(f.wA.privateKey.slice(2)) && !JSON.stringify(wf).toLowerCase().includes(f.wA.address.toLowerCase().slice(2)) && fs.existsSync(path.join(sim.dir, 'secret.key')));
+  const listR = sim.wadmin(['list']);
+  let list = [];
+  try { list = JSON.parse(listR.stdout.trim().split('\n').pop()); } catch (e) { }
+  check(`${label}: 账号 2 个(A、C; B 已被单账号删除)`, list.length === 2 && list[0].address === f.wA.address && list[1].address === f.wC.address, JSON.stringify(list.map(x => x.address)));
+  check(`${label}: A 推荐人按 EIP-55 校验和保存`, !!list[0] && list[0].referrer === ethers.getAddress(f.REF.toLowerCase()), list[0] && list[0].referrer);
+  check(`${label}: B 空推荐人自动检测(无绑定→零地址), C 显式零地址`, !!list[1] && list[1].referrer === ZADDR, list[1] && list[1].referrer);
+  check(`${label}: 单账号场次: A=开启 0 场, C=off(不限)`,
+    !!list[0] && list[0].dailyLimitEnabled === true && list[0].dailyLimit === 0 && !!list[1] && list[1].dailyLimitEnabled === false && list[1].dailyLimit === undefined,
+    JSON.stringify(list));
+  check(`${label}: 全程没有任何索要密码/输入密码的提示`, !/请输入密码|输入密码|输入旧密码|Password:/i.test(outText));
+  check(`${label}: 输出包含 GitHub Token 已迁移为加密保存`, /GitHub Token 已迁移为自动加密保存/.test(outText), outText.split('\n').filter(l => /Token/.test(l)).slice(-3).join(' | ').replace(/\x1b\[[0-9;]*m/g, ''));
+  check(`${label}: 输出包含账号已自动加密保存提示`, /已自动加密保存|wallets\.json 已自动加密/.test(outText));
+}
+
+mode('M10 --init 配置向导(管道输入): 分组菜单 / 账号增删 / 0 场限制 / 授权模式 / 验证码开关 / 站点 / Token 自动加密', async () => {
+  const sim = new ShellSim('M10');
+  try {
+    const f = wizardFixture();
+    sim.writeConfig(legacyConfig());
+    // 旧版 config 里没有 SITE_DISCOVERY: 向导应默认开启(true)
+    {
+      const p = path.join(sim.dir, 'config.json');
+      const c0 = JSON.parse(fs.readFileSync(p, 'utf8')); delete c0.SITE_DISCOVERY;
+      fs.writeFileSync(p, JSON.stringify(c0, null, 2));
+    }
+    fs.writeFileSync(path.join(sim.dir, 'wallets.json'), JSON.stringify({ wallets: [] }, null, 2));
+    const ex = await sim.run(['--init'], { input: wizardInput(f), env: { FTS_ALLOW_PIPE_INIT: '1', FTS_WALLET_PASSWORD: '' }, timeout: 90000 });
+    const out = sim.text();
+    check('sh 管道向导正常完成 exit 0', ex.code === 0, 'exit=' + JSON.stringify(ex) + ' tail=' + sim.lines.slice(-8).join(' | ').replace(/\x1b\[[0-9;]*m/g, ''));
+    verifyWizard(sim, f, out, 'sh');
+    check('sh 向导: 顶层菜单为重排后的 7 大分类', ['[1] 账号管理', '[2] 入场与房间', '[3] 子币 FStar', '[4] 资金与授权', '[5] 市场与领取', '[6] 网站与自动化', '[7] 手续费'].every(s => out.includes(s)));
+    check('sh 向导: 子菜单包含 删除单个账号 / 单账号每日场次限制', out.includes('删除单个账号') && out.includes('单账号每日场次限制'));
+    check('sh 向导: 账号 B 自动检测推荐人提示出现(无绑定→零地址)', /链上和官网绑定记录里都没有该地址的推荐人/.test(out), out.split('\n').filter(l => /推荐人/.test(l)).slice(0, 6).join(' | ').replace(/\x1b\[[0-9;]*m/g, ''));
+    check('sh 向导: 提示 0 场=当天不允许入场(不是不限)', out.includes('0 = 当天 0 场，不允许入场'));
+  } finally { await sim.stop(); sim.cleanup(); }
+}, 120000);
+
+mode('M11 --init PowerShell 配置向导(管道输入): 与 bash 版同一套菜单/账号管理/加密存储', async () => {
+  const hasPwsh = cp.spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8' }).status === 0;
+  if (!hasPwsh) { console.log('    (跳过: 未找到 pwsh)'); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fts-pswiz-'));
+  let outText = '';
+  const sim = {
+    dir,
+    wadmin(args, input = '', env = {}) {
+      const r = cp.spawnSync(process.execPath, [path.join(dir, 'core.js'), 'wadmin', ...args], { cwd: dir, encoding: 'utf8', input, env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, env), timeout: 30000 });
+      return { code: r.status, stdout: String(r.stdout || ''), stderr: String(r.stderr || ''), out: String(r.stdout || '') + String(r.stderr || '') };
+    },
+    cleanup() { try { fs.rmSync(path.join(dir, 'node_modules'), { recursive: true, force: true }); } catch (e) { } try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { } }
+  };
+  try {
+    fs.copyFileSync(DIST_PS1, path.join(dir, 'autofts.ps1'));
+    try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(dir, 'node_modules'), 'junction'); } catch (e) { try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(dir, 'node_modules'), 'dir'); } catch (e2) { } }
+    const f = wizardFixture();
+    const psCfg = Object.assign({}, BASE_CONFIG, legacyConfig());
+    delete psCfg.SITE_DISCOVERY;   // 旧版 config 没有该字段: 向导应默认开启(true)
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(psCfg, null, 2));
+    fs.writeFileSync(path.join(dir, 'wallets.json'), JSON.stringify({ wallets: [] }, null, 2));
+    const r = await new Promise(resolve => {
+      const child = cp.spawn('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'autofts.ps1'), '--init'], {
+        cwd: dir,
+        env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, { FTS_ALLOW_PIPE_INIT: '1', FTS_WALLET_PASSWORD: '', FTS_BROWSER_AUTO: 'false' }),
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      child.stdout.on('data', d => { outText += String(d); });
+      child.stderr.on('data', d => { outText += String(d); });
+      try { child.stdin.end(wizardInput(f)); } catch (e) { }
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { } }, 110000);
+      child.on('close', code => { clearTimeout(t); resolve({ code }); });
+      child.on('error', e => { outText += String(e); clearTimeout(t); resolve({ code: -1 }); });
+    });
+    const clean = outText.replace(/\x1b\[[0-9;]*m/g, '');
+    check('PowerShell 管道向导正常完成 exit 0', r.code === 0, 'exit=' + r.code + ' tail=' + clean.split('\n').slice(-10).join(' | '));
+    verifyWizard(sim, f, outText, 'ps1');
+    check('ps1 向导: 顶层菜单为重排后的 7 大分类', ['[1] 账号管理', '[2] 入场与房间', '[3] 子币 FStar', '[4] 资金与授权', '[5] 市场与领取', '[6] 网站与自动化', '[7] 手续费'].every(s => clean.includes(s)));
+    check('ps1 向导: 子菜单包含 删除单个账号 / 单账号每日场次限制', clean.includes('删除单个账号') && clean.includes('单账号每日场次限制'));
+  } finally { sim.cleanup(); }
+}, 150000);
 
 // ---------------- 主入口 ----------------
 (async () => {

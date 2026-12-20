@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { FatrisError } from '../errors.mjs';
 import { ensureDir } from '../util.mjs';
 import { extensionForMime } from './parse.mjs';
+import { createAutoStrategy } from './auto-solver.mjs';
 
 export function writeCaptchaTemp(challenge, tmpDir, prefix = 'captcha') {
   ensureDir(tmpDir);
@@ -226,9 +227,14 @@ export function createDisabledStrategy() {
   return { name: 'disabled', async solve() { throw new FatrisError('CAPTCHA_STRATEGY_DISABLED', '验证码兜底已禁用'); } };
 }
 
-export function buildCaptchaStrategy({ config, broker = null, tty, tmpDir, logger, fetchImpl, env }) {
+export function buildCaptchaStrategy({ config, broker = null, tty, tmpDir, logger, fetchImpl, env, solverDir = null }) {
   const cap = config.captcha;
-  if (cap.mode === 'disabled') return createDisabledStrategy();
+  // v1.11.0: 自动识别(默认/唯一用户开关 autoSolve)；关闭则立即暂停(有界)
+  if (cap.autoSolve === true || cap.mode === 'auto' || (cap.mode === undefined && cap.autoSolve !== false)) {
+    const dir = solverDir || cap.solverDir || (tmpDir ? path.join(tmpDir, '..', '..', 'captcha-solver') : process.cwd());
+    return createAutoStrategy({ solverDir: dir, logger });
+  }
+  if (cap.autoSolve === false || cap.mode === 'disabled') return createDisabledStrategy();
   if (cap.mode === 'local-command') return createLocalCommandStrategy({ command: cap.localCommand, args: cap.localArgs || [], timeoutMs: cap.localTimeoutMs, tmpDir, logger });
   if (cap.mode === 'external') return createExternalStrategy({ endpoint: cap.externalEndpoint, apiKeyEnv: cap.externalApiKeyEnv, allowExternalSolving: cap.allowExternalSolving, timeoutMs: cap.externalTimeoutMs, fetchImpl, env });
   return createManualStrategy({ broker, tty, tmpDir, promptImpl: null, write: (s) => process.stdout.write(s), timeoutMs: config.captcha.manualTimeoutMs });

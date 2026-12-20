@@ -1,22 +1,25 @@
 #!/usr/bin/env node
 /**
- * 发行一致性检查（v1.10.0）
+ * 发行一致性检查（v1.11.0）
  *
- * 保证"源代码、发行版、README"三者对得上：
- *   - VERSION / README / RELEASE_NOTES / core.js 的版本号一致
+ * 保证"源代码、发行版、README、文档"对得上：
+ *   - VERSION / README / RELEASE_NOTES / docs / core.js / v9 / 扩展 manifest 的版本号一致
  *   - 模板占位符与构建产物一致，产物里没有残留占位符或旧引擎版本号
  *   - dist/ 旧 5 产物 + 5 个扩展附件齐全，SHA256SUMS.txt 与实际哈希逐项一致
- *   - dist 内嵌的 V9/FStar 引擎与 src/core.js、src/v9.js 一致
- *   - 示例配置的安全默认值与代码默认值一致
- *   - 发版工作流走 tag 触发、跑全量测试、使用统一的 RELEASE_NOTES.md
+ *   - dist 内嵌的 V9/FStar 引擎与更新器和 src/update.js、src/v9.js 一致
+ *   - 示例配置的安全默认值与代码默认值一致（v1.11.0：APPROVE_MODE=infinite、CAPTCHA_AUTO_SOLVE=true、
+ *     DAILY/FSTAR_DAILY_ENTRY_LIMIT_ENABLED=false、SITE_DISCOVERY=true 等）
+ *   - v1.11.0 关键能力标记在源码/模板/更新脚本里确实存在（自动加密、wadmin、推荐人三级解析、FStar 领取、
+ *     无限授权、登录竞态重试、并行入场、站点探测、验证码自动求解、Node 自动安装）
+ *   - 发版工作流走 tag 触发、跑全量测试（22 项）、使用统一的 RELEASE_NOTES.md
  *
- * 用法: node test/release-consistency.js   （需先执行 python3 build/build.py）
+ * 用法: node test/release-consistency.js   （需先执行 python build/build.py）
  */
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const ROOT = path.dirname(__dirname);
-const VER = '1.10.0';
+const VER = '1.11.0';
 
 let bad = 0;
 function check(name, cond, detail) {
@@ -31,19 +34,65 @@ console.log('--- 版本号 ---');
 check('VERSION = ' + VER, read('VERSION').trim() === VER, read('VERSION').trim());
 check('README 标注当前版本 v' + VER, read('README.md').includes('当前版本：v' + VER));
 check('RELEASE_NOTES.md 标题为 v' + VER, read('RELEASE_NOTES.md').startsWith('# v' + VER));
+check('docs/TEST-REPORT.md 标题为 v' + VER, read('docs/TEST-REPORT.md').startsWith('# 测试报告 v' + VER));
+check('docs/UNVERIFIED.md 标注 v' + VER, read('docs/UNVERIFIED.md').split('\n')[0].includes('（v' + VER + '）'));
+check('docs/MIGRATION.md 含 v' + VER + ' 迁移章节', read('docs/MIGRATION.md').includes('v' + VER));
+check('docs/REUSE-MATRIX.md 含 v' + VER, read('docs/REUSE-MATRIX.md').includes('v' + VER));
+check('extension/manifest.json version = ' + VER, JSON.parse(read('extension/manifest.json')).version === VER);
+check('extension 已同步版本号', ['extension/content.js', 'extension/page-bridge.js', 'extension/src/protocol.js'].every(f => read(f).includes(VER)));
 const core = read('src/core.js');
 check('core.js 回落版本为 ' + VER, core.includes("|| '" + VER + "'"));
+const util = read('src/v9/util.mjs');
+check("src/v9/util.mjs VERSION = '" + VER + "'", util.includes("export const VERSION = '" + VER + "'"));
+check("src/v9/entry.mjs 版本回落 '" + VER + "'", read('src/v9/entry.mjs').includes("|| '" + VER + "'"));
 check('core.js 默认队列为 V9', core.includes("'0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E', 'QUEUE_ADDR'"));
-check('core.js 含 V9/FStar 许可引擎接线', core.includes("V9ENGINE.acquirePermit") && core.includes("profile: 'fstar'"));
+check('core.js 含 V9/FStar 许可引擎接线', core.includes('V9ENGINE.acquirePermit') && core.includes("profile: 'fstar'"));
 check('core.js 的 V9 QUEUE_ABI 含 4 参数 enterQueueWithPermit(含 referrer)', core.includes('function enterQueueWithPermit(uint8 room, address referrer, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)'));
 check('core.js 含 V9 官方每日场次上限(UTC+8)判断', core.includes('v9DailyLimitReached') && core.includes('st.dailyLimitReached'));
 check('core.js 区分永久业务拒绝与可重试失败(不重复申请许可)', core.includes('PERMANENT_TX_REVERT_RE') && core.includes('business-permanent'));
 check('V9/FStar 模拟链端到端门禁文件存在', exists('test/v9-sim-e2e.js') && exists('test/sim/mock-chain.js'));
+
+console.log('\n--- v1.11.0 源码能力标记（core.js） ---');
+check('免密码自动加密：secret.key + wallets v2 + 配置秘密', core.includes('AUTO_ENC_VERSION = 2') && core.includes('function getOrCreateSecretKey') && core.includes('function autoEncryptWallets') && core.includes('function encryptConfigSecret') && core.includes("TOKEN_ENC_PREFIX = 'ftssec1:'"));
+check('账号管理 wadmin 子命令', core.includes('function cmdWalletAdmin') && core.includes("sub === 'add'") && core.includes("sub === 'del'") && core.includes("sub === 'limit'") && core.includes("sub === 'set-update-token'"));
+check('推荐人三级解析（V9 链上 → FStar adapter → 官网绑定 API）', core.includes('function detectReferrerFor') && core.includes('function detectReferrerViaRpc') && core.includes('referrerOfV2') && core.includes('referralAdapterOf') && core.includes('function fetchBindingReferrer') && core.includes('/api/game-stats/bindings/user/'));
+check('FStar 自动领取循环 + V9/FStar claimWin 最小输出', core.includes('function fstarClaimLoop') && core.includes('function computeFStarClaimMinOut') && core.includes('function computeV9ClaimWinMinOut') && core.includes('winClaimFloorFts') && core.includes('buybackBps') && core.includes('getAmountsOut'));
+check('FSTAR_ERC20_ABI 含 transfer（FTS 灵活资金划转）', core.includes('FSTAR_ERC20_ABI') && core.includes('function transfer(address to, uint256 amount) returns (bool)'));
+check('授限策略：无限优先 / 回落官网页面金额', core.includes('function computeApprovePlan') && core.includes('function approveEntryAllowance') && core.includes('MAX_UINT256') && core.includes("'infinite'") && core.includes('FSTAR_APPROVE_WEB_ROUNDS'));
+check('每日场次新语义（ENABLED 开关 + 0 = 0 场）', core.includes('DAILY_ENTRY_LIMIT_ENABLED') && core.includes('FSTAR_DAILY_ENTRY_LIMIT_ENABLED') && core.includes('function checkEntryLimit') && core.includes('function checkFStarEntryLimit'));
+check('灵活资金覆盖 FTS', core.includes('tryFlexTopUp(inst, 0n, 0n, ticketFts)') && core.includes("asset === 'fts'") && core.includes('FLEX_DONOR_KEEP_FTS'));
+check('V9 与 FStar 并行入场', core.includes('await Promise.all([runV9, runFstar])'));
+check('站点自动探测双币合约 / 许可 API / 许可方式', core.includes('function discoverSiteConfig(') && core.includes('function extractDerivedAndPermitInfo') && core.includes('SITE_DISCOVERY') && core.includes('permitMethods') && core.includes('FSTAR_QUEUE_ADDR') && core.includes('VITE_LOTTERY_QUEUE'));
+check('验证码只有一个开关 CAPTCHA_AUTO_SOLVE', core.includes('CAPTCHA_AUTO_SOLVE') && !core.includes('CAPTCHA_COMMAND'));
+check('core.js 不再有 2.2-v8 引擎版本号', !core.includes("'2.2-v8'"));
+
+console.log('\n--- v1.11.0 源码能力标记（V9 引擎 / 更新器） ---');
 const v9src = read('src/v9.js');
 check('src/v9.js 存在且含 V9+FStar 许可 API', v9src.includes('/api/fstar-permit') && v9src.includes('entry-permit'));
-check('core.js 不再有 2.2-v8 引擎版本号', !core.includes("'2.2-v8'"));
+check('登录竞态重试（BAD_LOGIN_SIGNATURE / CHALLENGE_EXPIRED / permit_login_retry）', v9src.includes('BAD_LOGIN_SIGNATURE') && v9src.includes('CHALLENGE_EXPIRED') && v9src.includes('permit_login_retry'));
+check('验证码自动求解：ddddocr 优先 + tesseract.js 兜底', v9src.includes('ddddocr') && v9src.includes('tesseract.js') && v9src.includes('CAPTCHA_SOLVER_UNAVAILABLE'));
+check('src/v9/captcha/auto-solver.mjs 存在', exists('src/v9/captcha/auto-solver.mjs'));
+const upd = read('src/update.js');
+check('更新器可解密 UPDATE_TOKEN_ENC（secret.key）', upd.includes('decryptConfigSecret(blob, dir)') && upd.includes('UPDATE_TOKEN_ENC') && upd.includes('ftssec1:'));
+check('更新器支持 FTS_GITHUB_API_BASE', upd.includes('FTS_GITHUB_API_BASE'));
+
+console.log('\n--- 模板 / 更新脚本标记 ---');
 for (const t of ['templates/autofts.sh.tpl', 'templates/autofts.ps1.tpl']) {
   check(t + ' 使用 @@VERSION@@ 占位符', read(t).includes('@@VERSION@@'));
+}
+const tsh = read('templates/autofts.sh.tpl');
+const tps = read('templates/autofts.ps1.tpl');
+check('sh 模板：向导重排 7 大分类', ['[1] 账号管理', '[2] 入场与房间', '[3] 子币 FStar', '[4] 资金与授权', '[5] 市场与领取', '[6] 网站与自动化', '[7] 手续费 / Gas', '[8] 恢复默认值', '[9] 保存并退出'].every(s => tsh.includes(s)));
+check('ps1 模板：向导重排 7 大分类', ['账号管理', '入场与房间', '子币 FStar', '资金与授权', '市场与领取', '网站与自动化', '手续费 / Gas', '恢复默认值', '保存并退出'].every(s => tps.includes(s)));
+check('sh 模板：账号管理删除单个账号 + wadmin', tsh.includes('删除单个账号') && tsh.includes('wadmin add') && tsh.includes('wadmin del') && tsh.includes('wadmin limit') && tsh.includes('wadmin detect-referrer') && tsh.includes('wadmin set-update-token'));
+check('ps1 模板：wadmin 子命令调用', tps.includes("'detect-referrer'") && tps.includes("'set-update-token'") && tps.includes('Invoke-Core'));
+check('sh 模板：每日场次 0 = 当天 0 场 / 验证码自动识别', tsh.includes('0 = 当天 0 场') && tsh.includes('验证码自动识别') && tsh.includes('FTS_ALLOW_PIPE_INIT'));
+check('ps1 模板：管道向导 / 每日场次 0 = 当天 0 场', tps.includes('FTS_ALLOW_PIPE_INIT') && tps.includes('0 = 当天 0 场'));
+check('sh 模板：缺 Node/npm 自动安装', tsh.includes('ensure_node_npm') && tsh.includes('install_node_binary') && tsh.includes('linux_pkg_update_install'));
+check('ps1 模板：缺 Node 自动安装', tps.includes('function Ensure-Node') && tps.includes('Find-NodeExe'));
+for (const f of ['scripts/update.sh', 'scripts/update.ps1']) {
+  const s = read(f);
+  check(f + ' 自动装 Node 运行时 + Token 解密', s.includes('decryptConfigSecret') && s.includes('UPDATE_TOKEN_ENC') && s.includes('FTS_GITHUB_API_BASE') && s.includes('ftssec1:') && (f.endsWith('.sh') ? s.includes('ensure_node_npm') && s.includes('install_node_binary') : s.includes('Find-NodeExe')));
 }
 
 console.log('\n--- README 旧的不实陈述已清除 ---');
@@ -61,36 +110,52 @@ check('README 含外联域名说明', readme.includes('api.github.com') && readm
 check('README 不再列官方源为依赖来源', !readme.includes('registry.npmjs.org'));
 check('README 说明自动更新默认关闭', readme.includes('默认关闭'));
 check('README 说明 WEB_AUTO_SYNC 默认 false', readme.includes('`WEB_AUTO_SYNC`') && readme.includes('`false`'));
+check('README 含 v1.11.0 关键设置', ['secret.key', 'CAPTCHA_AUTO_SOLVE', 'APPROVE_MODE', 'SITE_DISCOVERY', 'UPDATE_TOKEN_ENC', 'DAILY_ENTRY_LIMIT_ENABLED', 'FSTAR_DAILY_ENTRY_LIMIT_ENABLED', 'autofts-extension-' + VER, '删除单个账号'].every(s => readme.includes(s)));
 
 console.log('\n--- 示例配置默认值 ---');
 const cfg = JSON.parse(read('config.example.json'));
 check('WEB_AUTO_SYNC=false', cfg.WEB_AUTO_SYNC === false);
 check('WEB_SYNC_ALLOW_FUNDS_KEYS=false', cfg.WEB_SYNC_ALLOW_FUNDS_KEYS === false);
 check('AUTO_UPDATE=false', cfg.AUTO_UPDATE === false);
-check('APPROVE_ROUNDS=1', cfg.APPROVE_ROUNDS === 1);
+check('APPROVE_MODE=infinite（无限优先）', cfg.APPROVE_MODE === 'infinite');
+check('FSTAR_APPROVE_WEB_ROUNDS=10', cfg.FSTAR_APPROVE_WEB_ROUNDS === 10);
 check('APPROVE_MAX_ROUNDS=3', cfg.APPROVE_MAX_ROUNDS === 3);
 check('APPROVE_MAX_USD=100', cfg.APPROVE_MAX_USD === 100);
+check('无旧 APPROVE_ROUNDS / APPROVE_USD 字段', cfg.APPROVE_ROUNDS === undefined && cfg.APPROVE_USD === undefined);
+check('CLAIM_WIN_SLIPPAGE_BPS=300', cfg.CLAIM_WIN_SLIPPAGE_BPS === 300);
+check('FLEX_DONOR_KEEP_FTS=0', cfg.FLEX_DONOR_KEEP_FTS === 0);
+check('GAME_URL 默认官方游戏页', cfg.GAME_URL === 'https://fatris.fans/dapp/game');
+check('SITE_DISCOVERY=true', cfg.SITE_DISCOVERY === true);
 check('UPDATE_REPO 指向官方仓库', cfg.UPDATE_REPO === '0041995/FTS-Queue-Bot');
+check('无明文 UPDATE_TOKEN', cfg.UPDATE_TOKEN === undefined && cfg.UPDATE_TOKEN_ENC === undefined);
 check('BROWSER_AUTO 默认 true', cfg.BROWSER_AUTO === true);
 check('BROWSER_AUTO_INSTALL 默认 true', cfg.BROWSER_AUTO_INSTALL === true);
 check('BROWSER_HEADLESS 默认 true', cfg.BROWSER_HEADLESS === true);
 check('BROWSER_ENV_VARY 默认 true', cfg.BROWSER_ENV_VARY === true);
 check('BROWSER_STAGGER_MS 默认 1200', cfg.BROWSER_STAGGER_MS === 1200);
 check('EXTENSION_MODE 默认 auto', cfg.EXTENSION_MODE === 'auto');
-check('CAPTCHA_MODE 默认 manual', cfg.CAPTCHA_MODE === 'manual');
+check('CAPTCHA_AUTO_SOLVE 默认 true', cfg.CAPTCHA_AUTO_SOLVE === true);
 check('CAPTCHA_MAX_ATTEMPTS 默认 3', cfg.CAPTCHA_MAX_ATTEMPTS === 3);
 check('CAPTCHA_PAUSE_MS 默认 300000', cfg.CAPTCHA_PAUSE_MS === 300000);
+check('CAPTCHA_BACKOFF_MS 默认 1500', cfg.CAPTCHA_BACKOFF_MS === 1500);
+check('已移除旧验证码字段（CAPTCHA_MODE / COMMAND / EXTERNAL_URL）', cfg.CAPTCHA_MODE === undefined && cfg.CAPTCHA_COMMAND === undefined && cfg.CAPTCHA_EXTERNAL_URL === undefined);
+check('DAILY_ENTRY_LIMIT_ENABLED=false', cfg.DAILY_ENTRY_LIMIT_ENABLED === false);
+check('DAILY_ENTRY_LIMIT=0', cfg.DAILY_ENTRY_LIMIT === 0);
 check('FSTAR_ENABLED 默认 true（同时入场）', cfg.FSTAR_ENABLED === true);
 check('FSTAR_ROOMS 默认 [0,1,2]', Array.isArray(cfg.FSTAR_ROOMS) && cfg.FSTAR_ROOMS.join(',') === '0,1,2');
+check('FSTAR_DAILY_ENTRY_LIMIT_ENABLED=false', cfg.FSTAR_DAILY_ENTRY_LIMIT_ENABLED === false);
+check('FSTAR_DAILY_ENTRY_LIMIT 默认 0', cfg.FSTAR_DAILY_ENTRY_LIMIT === 0);
 check('FSTAR_QUEUE_ADDR 默认官方 FStar 队列', cfg.FSTAR_QUEUE_ADDR === '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1');
 check('FSTAR_API_BASE 默认官方 FStar 许可 API', cfg.FSTAR_API_BASE === 'https://fatris.fans/api/fstar-permit');
-check('FSTAR_DAILY_ENTRY_LIMIT 默认 0', cfg.FSTAR_DAILY_ENTRY_LIMIT === 0);
+check('FSTAR_GAME_URL 默认官方 FStar 门户', cfg.FSTAR_GAME_URL === 'https://fatris.fans/fstar/');
+check('FTS_TOKEN_ADDR 默认官方 FTS', cfg.FTS_TOKEN_ADDR === '0xe27023ef180541ce8dce4f507c7914b1f59fd96c');
+check('PERMIT_API_BASE 默认官方 V9 许可 API', cfg.PERMIT_API_BASE === 'https://fatris.fans/api/entry-permit');
 check('已移除 CHILD_* 占位设置', !Object.keys(cfg).some(k => k.startsWith('CHILD_')));
 
 console.log('\n--- 发行版产物 ---');
 const assets = [
   'autofts.sh', 'autofts.ps1', 'update.sh', 'update.ps1', 'update.js',
-  'autofts-extension-1.10.0.crx', 'autofts-extension-1.10.0.zip',
+  'autofts-extension-' + VER + '.crx', 'autofts-extension-' + VER + '.zip',
   'extension-id.txt', 'extension-id.json', 'extension-public-key.pem'
 ];
 for (const a of assets) check('dist/' + a + ' 存在', exists('dist/' + a));
@@ -102,11 +167,12 @@ if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
     check('dist/' + a + ' 无残留占位符', !body.includes('@@'));
     check('dist/' + a + ' 无旧引擎版本号', !body.includes('2.2-v8'));
   }
-  check('dist/autofts.sh 内嵌新授权逻辑', read('dist/autofts.sh').includes('function computeApproveTarget('));
-  check('dist/autofts.sh 内嵌资金字段冻结', read('dist/autofts.sh').includes('WEB_SYNC_ALLOW_FUNDS_KEYS'));
-  check('dist/autofts.sh 内嵌 V9/FStar 许可引擎', read('dist/autofts.sh').includes('api/fstar-permit') && read('dist/autofts.sh').includes('enterQueueWithPermit'));
-  check('dist/update.js 与 src/update.js 逐字节一致',
-    sha('dist/update.js') === sha('src/update.js'));
+  const dsh = read('dist/autofts.sh');
+  check('dist/autofts.sh 内嵌新授权逻辑', dsh.includes('function computeApproveTarget('));
+  check('dist/autofts.sh 内嵌资金字段冻结', dsh.includes('WEB_SYNC_ALLOW_FUNDS_KEYS'));
+  check('dist/autofts.sh 内嵌 V9/FStar 许可引擎', dsh.includes('api/fstar-permit') && dsh.includes('enterQueueWithPermit'));
+  check('dist/autofts.sh 内嵌 v1.11.0 能力', ['function fstarClaimLoop', 'function cmdWalletAdmin', 'function detectReferrerFor', 'function discoverSiteConfig(', 'CAPTCHA_AUTO_SOLVE', 'AUTO_ENC_VERSION = 2', 'ensure_node_npm'].every(s => dsh.includes(s)));
+  check('dist/update.js 与 src/update.js 逐字节一致', sha('dist/update.js') === sha('src/update.js'));
   check('dist/update.sh 无残留占位符', !read('dist/update.sh').includes('@@'));
   check('dist/update.ps1 无残留占位符', !read('dist/update.ps1').includes('@@'));
 
@@ -120,6 +186,8 @@ if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
   for (const a of assets) {
     check('SHA256SUMS 中 ' + a + ' 哈希与实际一致', map[a] === sha('dist/' + a), map[a] || '缺失');
   }
+  const oldExt = fs.readdirSync(path.join(ROOT, 'dist')).filter(n => /^autofts-extension-1\.10\.0\./.test(n));
+  check('dist 无旧版 1.10.0 扩展残留', oldExt.length === 0, oldExt.join(','));
 }
 
 console.log('\n--- 发版工作流 ---');
@@ -130,9 +198,9 @@ check('Release 正文统一用 RELEASE_NOTES.md', wf.includes('--notes-file RELE
 check('同版本可覆盖附件', wf.includes('--clobber'));
 check('用 build.py 生成校验和', wf.includes('python3 build/build.py'));
 check('发版前校验扩展产物', wf.includes('node build/build-extension.mjs --verify'));
-check('发版前跑统一回归入口（含 v9-engine.test.mjs 与 v9-sim-e2e.js）', wf.includes('node test/run-all.js') && read('test/run-all.js').includes('v9-sim-e2e.js'));
-check('Release 附件含扩展 CRX/ZIP 与 ID 元数据', wf.includes('autofts-extension-1.10.0.crx') && wf.includes('autofts-extension-1.10.0.zip') && wf.includes('extension-id.json'));
+check('发版前跑统一回归入口（含 v9-engine、v9-sim-e2e、update-mock）', wf.includes('node test/run-all.js') && read('test/run-all.js').includes('v9-sim-e2e.js') && read('test/run-all.js').includes('update-mock.js'));
+check('Release 附件含扩展 CRX/ZIP 与 ID 元数据', wf.includes('autofts-extension-' + VER + '.crx') && wf.includes('autofts-extension-' + VER + '.zip') && wf.includes('extension-id.json'));
 
 console.log('');
-if (bad === 0) { console.log('✅ 全部通过: 源代码 / 发行版 / README 完全对齐到 v' + VER); process.exit(0); }
+if (bad === 0) { console.log('✅ 全部通过: 源代码 / 发行版 / README / 文档完全对齐到 v' + VER); process.exit(0); }
 console.log(`❌ ${bad} 项不一致`); process.exit(1);

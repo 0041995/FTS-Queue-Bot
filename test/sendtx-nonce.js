@@ -20,15 +20,20 @@ const path = require('path');
 const ROOT = path.dirname(__dirname);
 const SRC = process.env.CORE_PATH || path.join(ROOT, 'src', 'core.js');
 
-// ---- 从 core.js 里抽出 sendTx ----
+// ---- 从 core.js 里抽出 sendTxResult + sendTx + sendTxInner (v1.11.0 拆分后的完整发送链) ----
 const text = fs.readFileSync(SRC, 'utf8');
-const start = text.indexOf('async function sendTx(inst, opt) {');
+const start = text.indexOf('async function sendTxResult(inst, opt) {');
 if (start < 0) {
-  console.error('找不到 sendTx，core.js 结构可能变了，请更新本测试');
+  console.error('找不到 sendTxResult，core.js 结构可能变了，请更新本测试');
+  process.exit(2);
+}
+const innerStart = text.indexOf('async function sendTxInner(inst, opt) {', start);
+if (innerStart < 0) {
+  console.error('找不到 sendTxInner，core.js 结构可能变了，请更新本测试');
   process.exit(2);
 }
 let depth = 0, end = -1;
-for (let j = text.indexOf('{', start); j < text.length; j++) {
+for (let j = text.indexOf('{', innerStart); j < text.length; j++) {
   if (text[j] === '{') depth++;
   else if (text[j] === '}') { depth--; if (depth === 0) { end = j + 1; break; } }
 }

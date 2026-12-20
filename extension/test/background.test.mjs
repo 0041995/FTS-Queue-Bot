@@ -180,7 +180,7 @@ test('background service worker', async (t) => {
   await t.test('GET_STATUS returns the sanitized status from storage', async () => {
     const response = await dispatch({ type: 'GET_STATUS' });
     assert.equal(response.ok, true);
-    assert.equal(response.version, '1.10.0');
+    assert.equal(response.version, '1.11.0');
     assert.deepEqual(response.status, sessionBag.fatrisPageStatus);
     assert.equal(response.status.ready.entryButton, true);
     assert.equal(response.status.token, undefined);
@@ -266,7 +266,7 @@ test('background service worker', async (t) => {
 
     const messageResult = await background.handleMessage({ type: 'GET_STATUS' });
     assert.equal(messageResult.ok, true);
-    assert.equal(messageResult.version, '1.10.0');
+    assert.equal(messageResult.version, '1.11.0');
     assert.equal(messageResult.status.ready.entryButton, true);
   });
 });

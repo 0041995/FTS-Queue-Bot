@@ -42,7 +42,8 @@ usage() {
 
 说明:
   · 依赖安装: 只用国内公开镜像( npmmirror / 华为云 / 腾讯云 )，依次自动切换；官方源禁用
-  · 加密可选: 设了环境变量 FTS_WALLET_PASSWORD 就自动加密，不设则保持明文(不影响运行)
+  · 自动安装: 缺 Node.js/npm 或系统过旧时，脚本会先更新系统包管理器并自动装好 Node/npm(Linux/Termux)，无需手动装
+  · 自动加密: wallets.json(私钥+钱包地址)与 GitHub 更新 Token 由脚本用本目录 secret.key 自动加密，不需要任何密码
   · 停止运行: 直接 Ctrl+C
 
 建议首次使用顺序:
@@ -56,8 +57,8 @@ usage() {
   CLAIM_INTERVAL_MS  领取返利扫描间隔，默认 20000
   MIN_BNB_GAS        最低 BNB 提醒阈值，默认 0.005
   MINING_CLAIM_MS    矿机产出领取扫描间隔，默认 45000（只要可领就立刻领）
-  UPDATE_TOKEN       可选：仅私有仓库需要的 GitHub 只读 token；公开仓库无需 token
-  AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [10] 显式开启）
+  UPDATE_TOKEN_ENC   向导里设置的 GitHub 只读 token(自动加密保存；公开仓库无需 token)
+  AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [6]→[5] 显式开启）
   UPDATE_CHECK_MS    自动更新检查间隔，默认 1200000（20 分钟，仅在空闲窗口替换）
   MINER_ENABLED      是否自动组矿机；MINER_MODE=old/new/both
   外联域名          BSC RPC/WSS、fatris.fans、api.github.com、国内npm镜像(npmmirror/华为云/腾讯云)
@@ -206,13 +207,18 @@ IS_TERMUX=0
 case "${PREFIX:-}" in *com.termux*) IS_TERMUX=1 ;; esac
 if [ "$IS_TERMUX" = 1 ]; then ok_msg "Termux 环境 ($PREFIX)"; else echo "非 Termux 环境，按通用 Linux 处理"; fi
 
-# --- Node.js ---
+# --- Node.js / npm 自动检查与安装 (v1.11.0) ---
 # 能执行且输出 vX.Y.Z 才算可用。Termux 升级后常见 "CANNOT LINK EXECUTABLE ... cannot locate symbol"，
 # 这种情况下 `node -v` 返回非 0，绝不能当成"版本过低"。
 node_ok() {
   local out
   out="$(node -v 2>&1)" || return 1
   case "$out" in v[0-9]*) return 0 ;; *) return 1 ;; esac
+}
+node_major_ok() {
+  local m
+  m="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1)"
+  [ -n "${m:-}" ] && [ "$m" -ge 18 ] 2>/dev/null
 }
 termux_install_node() {
   local i
@@ -227,33 +233,121 @@ termux_install_node() {
   done
   return 1
 }
-if ! command -v node >/dev/null 2>&1 || ! node_ok; then
-  if command -v node >/dev/null 2>&1; then
+have_cmd() { command -v "$1" >/dev/null 2>&1; }
+run_root() {
+  if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then "$@"; return $?; fi
+  if have_cmd sudo; then sudo -n "$@"; return $?; fi
+  return 126
+}
+download_file() { # url dest
+  if have_cmd curl; then curl -fL --connect-timeout 15 --retry 2 -o "$2" "$1"; return $?; fi
+  if have_cmd wget; then wget -q -T 20 -O "$2" "$1"; return $?; fi
+  return 1
+}
+# 更新系统软件源索引 + 安装基础工具与 Node/npm（尽力而为；失败继续走二进制兜底）
+linux_pkg_update_install() {
+  # 先刷新包索引/系统(旧系统常见 index 过期导致找不到 nodejs 18+)
+  if have_cmd apt-get; then
+    run_root apt-get update -y >/dev/null 2>&1 || true
+    run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates tar nodejs npm >/dev/null 2>&1 || true
+  elif have_cmd dnf; then
+    run_root dnf install -y curl tar nodejs npm >/dev/null 2>&1 || true
+  elif have_cmd yum; then
+    run_root yum install -y curl tar nodejs npm >/dev/null 2>&1 || true
+  elif have_cmd pacman; then
+    run_root pacman -Sy --noconfirm curl tar nodejs npm >/dev/null 2>&1 || true
+  elif have_cmd apk; then
+    run_root apk add --no-cache curl tar nodejs npm >/dev/null 2>&1 || true
+  elif have_cmd zypper; then
+    run_root zypper --non-interactive install curl tar nodejs npm >/dev/null 2>&1 || true
+  else
+    return 127
+  fi
+  hash -r 2>/dev/null || true
+  return 0
+}
+# 系统过旧/没有 root/没有 npm: 下载官方 Node 二进制(含 npm)到脚本目录 runtime/node
+install_node_binary() {
+  local os arch ver base tarball url tmpdir
+  os="$(uname -s 2>/dev/null | tr 'A-Z' 'a-z')"
+  [ "$os" = "linux" ] || return 1
+  case "$(uname -m 2>/dev/null)" in
+    x86_64|amd64) arch=x64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    armv7l|armv7) arch=armv7l ;;
+    *) return 1 ;;
+  esac
+  have_cmd curl || have_cmd wget || return 1
+  tmpdir="$WORK_DIR/runtime/.node-dl"
+  mkdir -p "$tmpdir" "$WORK_DIR/runtime" || return 1
+  for ver in v22.14.0 v20.19.0 v18.20.4; do
+    for base in "https://npmmirror.com/mirrors/node" "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release" "https://nodejs.org/dist"; do
+      tarball="node-${ver}-linux-${arch}.tar.gz"
+      url="${base}/${ver}/${tarball}"
+      echo "  尝试下载 Node.js ${ver} (linux-${arch}): ${base}"
+      if download_file "$url" "$tmpdir/$tarball"; then
+        rm -rf "$WORK_DIR/runtime/node"
+        mkdir -p "$WORK_DIR/runtime/node"
+        if tar -xzf "$tmpdir/$tarball" -C "$WORK_DIR/runtime/node" --strip-components=1 2>/dev/null && [ -x "$WORK_DIR/runtime/node/bin/node" ]; then
+          export PATH="$WORK_DIR/runtime/node/bin:$PATH"
+          hash -r 2>/dev/null || true
+          if node_ok && node_major_ok; then rm -rf "$tmpdir"; return 0; fi
+        fi
+        echo "  解压或运行失败，换下一个镜像/版本..."
+      fi
+    done
+  done
+  rm -rf "$tmpdir"
+  return 1
+}
+ensure_node_npm() {
+  if have_cmd node && node_ok && node_major_ok && have_cmd npm && npm -v >/dev/null 2>&1; then return 0; fi
+  if have_cmd node && ! node_ok; then
     warn_msg "node 存在但无法运行（Termux 升级后 ABI 不匹配很常见）："
     node -v 2>&1 | head -1 | sed 's/^/    /' || true
+  elif have_cmd node && ! node_major_ok; then
+    warn_msg "Node 版本过低 ($(node -v 2>&1))，需要 >= 18，尝试自动升级..."
+  elif ! have_cmd node; then
+    warn_msg "未找到 Node.js，尝试自动安装..."
   else
-    warn_msg "未找到 Node.js，尝试安装..."
+    warn_msg "npm 不可用（Node 已安装但 npm 缺失/损坏），尝试自动修复..."
   fi
-  if [ "$IS_TERMUX" = 1 ] && command -v pkg >/dev/null 2>&1; then
-    if ! termux_install_node; then
-      echo ""
-      echo "  Node.js 自动安装失败。Termux 镜像有时同步不完整（提示"
-      echo "  \"File has unexpected size / Mirror sync in progress\"），这不是脚本的问题。手动三步："
-      echo "    1) termux-change-repo          # 换一个镜像，如清华 / 北外"
-      echo "    2) pkg update && pkg upgrade -y"
-      echo "    3) pkg install -y nodejs-lts   # 仍报损坏则: pkg reinstall nodejs-lts"
-      die "Node.js 不可用，请先完成上面三步"
+  if [ "$IS_TERMUX" = 1 ] && have_cmd pkg; then
+    pkg update -y >/dev/null 2>&1 || true
+    pkg upgrade -y >/dev/null 2>&1 || true
+    if ! (have_cmd node && node_ok && node_major_ok); then termux_install_node || true; fi
+    if have_cmd node && node_ok && node_major_ok && ! npm -v >/dev/null 2>&1; then
+      pkg install -y npm >/dev/null 2>&1 || pkg reinstall -y nodejs-lts >/dev/null 2>&1 || true
     fi
-  else
-    die "未找到可用的 Node.js。请安装 Node 18+ 后重试"
+    if have_cmd node && node_ok && node_major_ok && have_cmd npm && npm -v >/dev/null 2>&1; then return 0; fi
+    echo ""
+    echo "  Node.js/npm 自动安装失败。Termux 镜像有时同步不完整（提示"
+    echo "  \"File has unexpected size / Mirror sync in progress\"），这不是脚本的问题。手动三步："
+    echo "    1) termux-change-repo          # 换一个镜像，如清华 / 北外"
+    echo "    2) pkg update && pkg upgrade -y"
+    echo "    3) pkg install -y nodejs-lts npm   # 仍报损坏则: pkg reinstall -y nodejs-lts"
+    return 1
   fi
+  # 通用 Linux: 先更新系统软件源并尝试系统包管理器安装(会顺带修复缺失的 npm / 过旧的 Node)
+  linux_pkg_update_install || true
+  if have_cmd node && node_ok && node_major_ok && have_cmd npm && npm -v >/dev/null 2>&1; then
+    ok_msg "已通过系统包管理器准备好 Node $(node -v) / npm $(npm -v)"
+    return 0
+  fi
+  # 系统源过旧 / 无 root / 没有 npm: 下载官方 Node 二进制(自带 npm)到脚本目录 runtime/node
+  warn_msg "系统包管理器未提供可用的 Node 18+/npm，尝试下载 Node.js 官方二进制(国内镜像)..."
+  if install_node_binary && have_cmd node && node_ok && node_major_ok && have_cmd npm && npm -v >/dev/null 2>&1; then
+    ok_msg "已自动安装 Node $(node -v) / npm $(npm -v) 到脚本目录 runtime/node（无需 root）"
+    return 0
+  fi
+  return 1
+}
+if ! ensure_node_npm; then
+  die "Node.js 18+ / npm 不可用且自动安装失败。Linux 可手动安装 nodejs/npm（或确保 curl/wget 可联网后重试，脚本会把 Node 装到 runtime/node）；Termux 请按上面三步处理"
 fi
 NODE_MAJOR="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1)"
 if [ -z "${NODE_MAJOR:-}" ] || [ "$NODE_MAJOR" -lt 18 ] 2>/dev/null; then
   die "Node 版本过低 ($(node -v 2>&1))，需要 >= 18。Termux: pkg install -y nodejs-lts"
-fi
-if ! command -v npm >/dev/null 2>&1 || ! npm -v >/dev/null 2>&1; then
-  warn_msg "npm 不可用（Termux 升级后可能同样损坏）。若依赖安装失败请执行: pkg reinstall nodejs-lts"
 fi
 ok_msg "Node $(node -v) / npm $(npm -v 2>/dev/null || echo '?')"
 
@@ -365,7 +459,7 @@ if [ "$MODE" = "probe" ]; then
   exit $?
 fi
 
-# --update: 原地替换脚本（私有仓库需在 config.json 写 UPDATE_TOKEN）
+# --update: 原地替换脚本（私有仓库需在向导里设置 GitHub Token，自动加密保存）
 if [ "$MODE" = "update" ]; then
   echo ""
   node update.js --apply --current="@@VERSION@@" --asset=autofts.sh
@@ -373,32 +467,37 @@ if [ "$MODE" = "update" ]; then
 fi
 
 # ==============================================================
-# [3/5] 引导配置页
+# [3/8] 引导配置页 (v1.11.0 整理: 顶层按类别分组，子菜单只放同类设置)
 # ==============================================================
-# 设计原则: 只放"日常真的要改"的项 —— 房间 / 抢位区间 / 延迟 / 手续费 / 领取间隔 / 最低BNB / 账号。
-# 节点池、并发数、超时这些调错就出事的高级参数不放在这里，需要时直接改 config.json。
+# 设计原则: 只放"日常真的要改"的项；调错就出事的高级参数不进向导，需要时直接改 config.json。
+# v1.11.0:
+#   · 账号增删改全部经 `node core.js wadmin`，自动加密的 wallets.json 也能正常读写(无需任何密码)
+#   · 授权默认无限额度(webpage 回落) / 每日场次 0 就是 0 场 / 验证码只有一个开关
+#   · 网站只填 GAME_URL(主域名或域名下任意网页)，子母币合约/市场合约/许可方式自动探测
+#   · GitHub Token 只经 wadmin 加密保存(UPDATE_TOKEN_ENC)，界面与配置都不留明文
 
 WIZ_ROOMS="0,1,2"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
 WIZ_GAS_MODE="fixed"; WIZ_GAS_FIXED="0.05"; WIZ_GAS_MAX="10"; WIZ_GAS_MULT="1.25"
 WIZ_CLAIM="20"; WIZ_BNB="0.005"
 WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
+# GitHub Token: keep=保持 / set=更新(保存时加密) / clear=清除；WIZ_UPDATE_TOKEN 只在内存暂存新输入
+WIZ_TOKEN_ACTION="keep"
 WIZ_UPDATE_TOKEN=""
-# v1.7.1: 自动更新开关与 token 解绑；默认关，公开仓库无需 token 也能检查更新
+WIZ_LEGACY_UPDATE_TOKEN=""
+WIZ_TOKEN_CONFIGURED="0"
 WIZ_AUTO_UPDATE="0"
-# 原模板漏了这一行的初始值；set -u 下 wiz_load 的 case "$WIZ_FLEX" 会报 unbound variable。
-# 默认关，与 wiz_defaults 里的恢复默认保持一致。
 WIZ_FLEX="0"
 # FTS 自动买卖(默认关、阈值留空不设默认值)
 WIZ_BUY_ON="0"; WIZ_BUY_MAX_PRICE=""; WIZ_BUY_MAX_TOTAL=""
 WIZ_SELL_ON="0"; WIZ_SELL_MODE="fixed"; WIZ_SELL_PRICE=""; WIZ_SELL_AMOUNT=""
-# 授权额度: mode=rounds(按场数) / usd(按U数)
-WIZ_APPROVE_MODE="rounds"; WIZ_APPROVE_ROUNDS="1"; WIZ_APPROVE_USD=""
+# 授权额度: infinite(默认: 有无限给无限) / webpage(跟随官网) / rounds(按场数) / usd(按U数)
+WIZ_APPROVE_MODE="infinite"; WIZ_APPROVE_ROUNDS="1"; WIZ_APPROVE_USD=""; WIZ_FSTAR_WEB_ROUNDS="10"
 # 网页合约同步(默认关)；资金字段写回需显式开启
 WIZ_WEB_SYNC="0"; WIZ_WEB_FUNDS="0"
-WIZ_DAILY_LIMIT="0"
-# ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
-# 说明: 这些变量只覆盖/追加新字段，原有 1~17 项的默认值与保存逻辑不动。
-# 布尔用 0/1 在向导内表示，写入 config.json 时统一序列化为 true/false。
+# 每日场次(v1.11.0): ON=1 才是开启限制，此时数值 0 就是 0 场；ON=0 = 关闭限制(不限)
+WIZ_DAILY_LIMIT_ON="0"; WIZ_DAILY_LIMIT="0"
+WIZ_FSTAR_DAILY_LIMIT_ON="0"; WIZ_FSTAR_DAILY_ENTRY_LIMIT="0"
+# 浏览器自动化 / 扩展 (布尔在向导内用 0/1，写入 config.json 统一序列化为 true/false)
 WIZ_BROWSER_AUTO="1"
 WIZ_BROWSER_AUTO_INSTALL="1"
 WIZ_BROWSER_HEADLESS="1"
@@ -408,16 +507,16 @@ WIZ_BROWSER_ENV_VARY="1"
 WIZ_BROWSER_STAGGER_MS="1200"
 WIZ_EXTENSION_MODE="auto"
 WIZ_EXTENSION_DIR=""
-WIZ_CAPTCHA_MODE="manual"
+# 验证码(v1.11.0): 只有一个开关；求解器由脚本自动安装/调用，不需要用户设置命令
+WIZ_CAPTCHA_AUTO="1"
 WIZ_CAPTCHA_MAX_ATTEMPTS="3"
 WIZ_CAPTCHA_PAUSE_MS="300000"
-WIZ_CAPTCHA_COMMAND=""
-# FStar 已上线子币（星辰计划）: 与 V9 母币同时参与，有自己的房间/每日上限/队列/许可 API
+# FStar 子币: 与 V9 同时参与；队列/合约/许可 API 由站点地址自动探测，不再手工填
 WIZ_FSTAR_ENABLED="1"
 WIZ_FSTAR_ROOMS="0,1,2"
-WIZ_FSTAR_DAILY_ENTRY_LIMIT="0"
-WIZ_FSTAR_QUEUE_ADDR="0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
-WIZ_FSTAR_API_BASE="https://fatris.fans/api/fstar-permit"
+# 站点(GAME_URL): 主域名或域名下任意网页；自动探测子母币合约、市场合约与入场许可方式
+WIZ_GAME_URL=""
+WIZ_SITE_DISCOVERY="1"
 
 # ---- 读现有 config.json 作为默认值 ----
 wiz_load() {
@@ -447,7 +546,6 @@ wiz_load() {
       CLAIM_WIN)        if [ "$v" = "0" ]; then WIZ_CLAIM_WIN="0"; else WIZ_CLAIM_WIN="1"; fi ;;
       MINER_MODE)       case "$v" in old|new|both) WIZ_MINER_MODE="$v" ;; esac ;;
       FLEX)             case "$v" in 1) WIZ_FLEX="1" ;; *) WIZ_FLEX="0" ;; esac ;;
-      UPDATE_TOKEN)     WIZ_UPDATE_TOKEN="$v" ;;
       AUTO_UPDATE)      case "$v" in 1|true|on) WIZ_AUTO_UPDATE="1" ;; *) WIZ_AUTO_UPDATE="0" ;; esac ;;
       TRADE_BUY)        case "$v" in 1) WIZ_BUY_ON="1" ;; *) WIZ_BUY_ON="0" ;; esac ;;
       TRADE_BUY_MAX_PRICE) WIZ_BUY_MAX_PRICE="$v" ;;
@@ -456,14 +554,16 @@ wiz_load() {
       TRADE_SELL_MODE)  case "$v" in fixed|spotminus) WIZ_SELL_MODE="$v" ;; esac ;;
       TRADE_SELL_PRICE) WIZ_SELL_PRICE="$v" ;;
       TRADE_SELL_AMOUNT) WIZ_SELL_AMOUNT="$v" ;;
-      DAILY_ENTRY_LIMIT) WIZ_DAILY_LIMIT="$v" ;;
       WEB_SYNC)         case "$v" in 1) WIZ_WEB_SYNC="1" ;; *) WIZ_WEB_SYNC="0" ;; esac ;;
       WEB_FUNDS)        case "$v" in 1) WIZ_WEB_FUNDS="1" ;; *) WIZ_WEB_FUNDS="0" ;; esac ;;
-      APPROVE_MODE)     case "$v" in rounds|usd) WIZ_APPROVE_MODE="$v" ;; esac ;;
+      APPROVE_MODE)     case "$v" in infinite|webpage|rounds|usd) WIZ_APPROVE_MODE="$v" ;; esac ;;
       APPROVE_ROUNDS)   WIZ_APPROVE_ROUNDS="$v" ;;
       APPROVE_USD)      WIZ_APPROVE_USD="$v" ;;
-      # ---- v1.9.0 新字段: 只在 config.json 里确实有合法值时才覆盖默认 ----
-      # 布尔兼容 JSON true/false，也兼容手写的 1/0、on/off
+      FSTAR_APPROVE_WEB_ROUNDS) WIZ_FSTAR_WEB_ROUNDS="$v" ;;
+      DAILY_LIMIT_ON)   case "$v" in 1) WIZ_DAILY_LIMIT_ON="1" ;; *) WIZ_DAILY_LIMIT_ON="0" ;; esac ;;
+      DAILY_ENTRY_LIMIT) WIZ_DAILY_LIMIT="$v" ;;
+      FSTAR_DAILY_LIMIT_ON) case "$v" in 1) WIZ_FSTAR_DAILY_LIMIT_ON="1" ;; *) WIZ_FSTAR_DAILY_LIMIT_ON="0" ;; esac ;;
+      FSTAR_DAILY_ENTRY_LIMIT) WIZ_FSTAR_DAILY_ENTRY_LIMIT="$v" ;;
       BROWSER_AUTO)          case "${v,,}" in true|1|on) WIZ_BROWSER_AUTO="1" ;; false|0|off) WIZ_BROWSER_AUTO="0" ;; esac ;;
       BROWSER_AUTO_INSTALL)  case "${v,,}" in true|1|on) WIZ_BROWSER_AUTO_INSTALL="1" ;; false|0|off) WIZ_BROWSER_AUTO_INSTALL="0" ;; esac ;;
       BROWSER_HEADLESS)      case "${v,,}" in true|1|on) WIZ_BROWSER_HEADLESS="1" ;; false|0|off) WIZ_BROWSER_HEADLESS="0" ;; esac ;;
@@ -473,20 +573,19 @@ wiz_load() {
       BROWSER_STAGGER_MS)    WIZ_BROWSER_STAGGER_MS="$v" ;;
       EXTENSION_MODE)        case "${v,,}" in auto|on|off) WIZ_EXTENSION_MODE="${v,,}" ;; esac ;;
       EXTENSION_DIR)         WIZ_EXTENSION_DIR="$v" ;;
-      CAPTCHA_MODE)          case "${v,,}" in manual|local-command|external|disabled) WIZ_CAPTCHA_MODE="${v,,}" ;; esac ;;
+      CAPTCHA_AUTO)          case "$v" in 1) WIZ_CAPTCHA_AUTO="1" ;; *) WIZ_CAPTCHA_AUTO="0" ;; esac ;;
       CAPTCHA_MAX_ATTEMPTS)  WIZ_CAPTCHA_MAX_ATTEMPTS="$v" ;;
       CAPTCHA_PAUSE_MS)      WIZ_CAPTCHA_PAUSE_MS="$v" ;;
-      CAPTCHA_COMMAND)       WIZ_CAPTCHA_COMMAND="$v" ;;
       FSTAR_ENABLED)         case "${v,,}" in true|1|on) WIZ_FSTAR_ENABLED="1" ;; false|0|off) WIZ_FSTAR_ENABLED="0" ;; esac ;;
       FSTAR_ROOMS)           WIZ_FSTAR_ROOMS="$v" ;;
-      FSTAR_DAILY_ENTRY_LIMIT) WIZ_FSTAR_DAILY_ENTRY_LIMIT="$v" ;;
-      FSTAR_QUEUE_ADDR)      WIZ_FSTAR_QUEUE_ADDR="$v" ;;
-      FSTAR_API_BASE)        WIZ_FSTAR_API_BASE="$v" ;;
+      GAME_URL)              WIZ_GAME_URL="$v" ;;
+      SITE_DISCOVERY)        case "${v,,}" in true|1|on) WIZ_SITE_DISCOVERY="1" ;; false|0|off) WIZ_SITE_DISCOVERY="0" ;; esac ;;
     esac
   done < <(node -e '
     const fs=require("fs");
-    let c={}; try{c=JSON.parse(fs.readFileSync("config.json","utf8"))}catch(e){}
+    let c={}; try{c=JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,""))}catch(e){}
     const put=(k,v)=>{ if(v!==undefined&&v!==null&&v!=="") console.log(k+"="+(Array.isArray(v)?v.join(","):String(v))); };
+    const truthy=v=>v===true||v===1||v==="1"||v==="true"||v==="on";
     put("ROOMS",c.ROOMS);
     put("SNIPE_MIN_COUNT",c.SNIPE_MIN_COUNT);
     put("SNIPE_MAX_COUNT",c.SNIPE_MAX_COUNT);
@@ -497,26 +596,42 @@ wiz_load() {
     put("GAS_GWEI",c.GAS_GWEI);
     put("GAS_MAX_GWEI",c.GAS_MAX_GWEI);
     put("GAS_MULT",c.GAS_MULT);
-    console.log("MINER_ENABLED="+(c.MINER_ENABLED===true||c.MINER_ENABLED==="true"||c.MINER_ENABLED===1?"1":"0"));
+    console.log("MINER_ENABLED="+(truthy(c.MINER_ENABLED)?"1":"0"));
     put("MINER_USD",c.MINER_USD);
     console.log("CLAIM_WIN="+(c.CLAIM_WIN===false||c.CLAIM_WIN===0||c.CLAIM_WIN==="0"||c.CLAIM_WIN==="false"?"0":"1"));
     put("MINER_MODE",c.MINER_MODE);
-    console.log("FLEX="+(c.FLEX_DECISION===true||c.FLEX_DECISION==="true"||c.FLEX_DECISION===1?"1":"0"));
-    console.log("TRADE_BUY="+(c.TRADE_BUY_ENABLED===true||c.TRADE_BUY_ENABLED==="true"||c.TRADE_BUY_ENABLED===1?"1":"0"));
+    console.log("FLEX="+(truthy(c.FLEX_DECISION)?"1":"0"));
+    console.log("TRADE_BUY="+(truthy(c.TRADE_BUY_ENABLED)?"1":"0"));
     put("TRADE_BUY_MAX_PRICE",c.TRADE_BUY_MAX_PRICE);
     put("TRADE_BUY_MAX_TOTAL",c.TRADE_BUY_MAX_TOTAL);
-    console.log("TRADE_SELL="+(c.TRADE_SELL_ENABLED===true||c.TRADE_SELL_ENABLED==="true"||c.TRADE_SELL_ENABLED===1?"1":"0"));
+    console.log("TRADE_SELL="+(truthy(c.TRADE_SELL_ENABLED)?"1":"0"));
     put("TRADE_SELL_MODE",c.TRADE_SELL_MODE);
     put("TRADE_SELL_PRICE",c.TRADE_SELL_PRICE);
     put("TRADE_SELL_AMOUNT",c.TRADE_SELL_AMOUNT);
-    // 授权额度: APPROVE_USD 有值=按U数; 否则按场数(APPROVE_ROUNDS)
-    if(c.APPROVE_USD!==undefined&&c.APPROVE_USD!==null){console.log("APPROVE_MODE=usd");put("APPROVE_USD",c.APPROVE_USD);}
-    else{console.log("APPROVE_MODE=rounds");put("APPROVE_ROUNDS",c.APPROVE_ROUNDS);}
-    console.log("AUTO_UPDATE="+(c.AUTO_UPDATE===true||c.AUTO_UPDATE===1||c.AUTO_UPDATE==="true"?"1":"0"));
+    // 授权额度 v1.11.0: 优先 APPROVE_MODE；老配置没有它时按旧字段推断
+    const am = String(c.APPROVE_MODE||"").toLowerCase();
+    if (["infinite","webpage","rounds","usd"].indexOf(am)>=0) console.log("APPROVE_MODE="+am);
+    else if (c.APPROVE_USD!==undefined&&c.APPROVE_USD!==null) console.log("APPROVE_MODE=usd");
+    else console.log("APPROVE_MODE=rounds");
+    put("APPROVE_USD",c.APPROVE_USD);
+    put("APPROVE_ROUNDS",c.APPROVE_ROUNDS);
+    put("FSTAR_APPROVE_WEB_ROUNDS",c.FSTAR_APPROVE_WEB_ROUNDS);
+    console.log("AUTO_UPDATE="+(truthy(c.AUTO_UPDATE)?"1":"0"));
+    // 每日场次 v1.11.0: 有 ENABLED 就按它；老配置没有 ENABLED 时按旧语义(>0 才限制)推断
     put("DAILY_ENTRY_LIMIT",c.DAILY_ENTRY_LIMIT);
-    console.log("WEB_SYNC="+(c.WEB_AUTO_SYNC===true||c.WEB_AUTO_SYNC===1||c.WEB_AUTO_SYNC==="true"?"1":"0"));
-    console.log("WEB_FUNDS="+(c.WEB_SYNC_ALLOW_FUNDS_KEYS===true||c.WEB_SYNC_ALLOW_FUNDS_KEYS===1||c.WEB_SYNC_ALLOW_FUNDS_KEYS==="true"?"1":"0"));
-    // ---- v1.9.0 追加字段: 缺失/空值不输出，向导保持默认；只有 config 里确实有值才覆盖 ----
+    {
+      const on = (c.DAILY_ENTRY_LIMIT_ENABLED!==undefined&&c.DAILY_ENTRY_LIMIT_ENABLED!==null&&c.DAILY_ENTRY_LIMIT_ENABLED!=="")
+        ? truthy(c.DAILY_ENTRY_LIMIT_ENABLED) : (Number(c.DAILY_ENTRY_LIMIT) > 0);
+      console.log("DAILY_LIMIT_ON="+(on?"1":"0"));
+    }
+    put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
+    {
+      const on = (c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!==undefined&&c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!==null&&c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!=="")
+        ? truthy(c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED) : (Number(c.FSTAR_DAILY_ENTRY_LIMIT) > 0);
+      console.log("FSTAR_DAILY_LIMIT_ON="+(on?"1":"0"));
+    }
+    console.log("WEB_SYNC="+(truthy(c.WEB_AUTO_SYNC)?"1":"0"));
+    console.log("WEB_FUNDS="+(truthy(c.WEB_SYNC_ALLOW_FUNDS_KEYS)?"1":"0"));
     put("BROWSER_AUTO",c.BROWSER_AUTO);
     put("BROWSER_AUTO_INSTALL",c.BROWSER_AUTO_INSTALL);
     put("BROWSER_HEADLESS",c.BROWSER_HEADLESS);
@@ -526,15 +641,15 @@ wiz_load() {
     put("BROWSER_STAGGER_MS",c.BROWSER_STAGGER_MS);
     put("EXTENSION_MODE",c.EXTENSION_MODE);
     put("EXTENSION_DIR",c.EXTENSION_DIR);
-    put("CAPTCHA_MODE",c.CAPTCHA_MODE);
+    // 验证码: 新字段 CAPTCHA_AUTO_SOLVE；老配置没有它时 CAPTCHA_MODE=disabled → 关，其余 → 开
+    if (c.CAPTCHA_AUTO_SOLVE!==undefined&&c.CAPTCHA_AUTO_SOLVE!==null&&c.CAPTCHA_AUTO_SOLVE!=="") console.log("CAPTCHA_AUTO="+(truthy(c.CAPTCHA_AUTO_SOLVE)?"1":"0"));
+    else console.log("CAPTCHA_AUTO="+(String(c.CAPTCHA_MODE||"").toLowerCase()==="disabled"?"0":"1"));
     put("CAPTCHA_MAX_ATTEMPTS",c.CAPTCHA_MAX_ATTEMPTS);
     put("CAPTCHA_PAUSE_MS",c.CAPTCHA_PAUSE_MS);
-    put("CAPTCHA_COMMAND",c.CAPTCHA_COMMAND);
     put("FSTAR_ENABLED",c.FSTAR_ENABLED);
     put("FSTAR_ROOMS",c.FSTAR_ROOMS);
-    put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
-    put("FSTAR_QUEUE_ADDR",c.FSTAR_QUEUE_ADDR);
-    put("FSTAR_API_BASE",c.FSTAR_API_BASE);
+    put("GAME_URL",c.GAME_URL);
+    console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===null||c.SITE_DISCOVERY===""?(truthy(c.SITE_DISCOVERY)?"1":(c.SITE_DISCOVERY===false?"0":"1")):(truthy(c.SITE_DISCOVERY)?"1":"0")));
   ' 2>/dev/null)
   # 兼容旧配置里 CLAIM_INTERVAL_MS 直接是毫秒
   [ -n "$WIZ_CLAIM" ] || WIZ_CLAIM=20
@@ -556,19 +671,38 @@ wiz_load() {
   case "$WIZ_MINER_MODE" in old|new|both) ;; *) WIZ_MINER_MODE=old ;; esac
   case "$WIZ_FLEX" in 0|1) ;; *) WIZ_FLEX=0 ;; esac
   [[ "$WIZ_ROOMS" =~ ^[0-2](,[0-2])*$ ]] || WIZ_ROOMS="0,1,2"
-  # v1.9.0 新字段兜底: 手改 config.json 成非法值/越界时回默认，避免后续 [ -ge ] 报错
+  case "$WIZ_APPROVE_MODE" in infinite|webpage|rounds|usd) ;; *) WIZ_APPROVE_MODE=infinite ;; esac
+  if [[ ! "$WIZ_APPROVE_ROUNDS" =~ ^[0-9]{1,3}$ ]] || [ "$WIZ_APPROVE_ROUNDS" -lt 1 ]; then WIZ_APPROVE_ROUNDS=1; fi
+  if [ -n "$WIZ_APPROVE_USD" ] && [[ ! "$WIZ_APPROVE_USD" =~ ^[0-9]+([.][0-9]+)?$ ]]; then WIZ_APPROVE_USD=""; fi
+  if [[ ! "$WIZ_FSTAR_WEB_ROUNDS" =~ ^[0-9]{1,3}$ ]] || [ "$WIZ_FSTAR_WEB_ROUNDS" -lt 1 ] || [ "$WIZ_FSTAR_WEB_ROUNDS" -gt 100 ]; then WIZ_FSTAR_WEB_ROUNDS=10; fi
+  case "$WIZ_DAILY_LIMIT_ON" in 0|1) ;; *) WIZ_DAILY_LIMIT_ON=0 ;; esac
+  if [[ ! "$WIZ_DAILY_LIMIT" =~ ^[0-9]{1,9}$ ]]; then WIZ_DAILY_LIMIT=0; fi
+  case "$WIZ_FSTAR_DAILY_LIMIT_ON" in 0|1) ;; *) WIZ_FSTAR_DAILY_LIMIT_ON=0 ;; esac
+  if [[ ! "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" =~ ^[0-9]{1,9}$ ]]; then WIZ_FSTAR_DAILY_ENTRY_LIMIT=0; fi
   case "$WIZ_BROWSER_AUTO" in 0|1) ;; *) WIZ_BROWSER_AUTO=1 ;; esac
   case "$WIZ_BROWSER_AUTO_INSTALL" in 0|1) ;; *) WIZ_BROWSER_AUTO_INSTALL=1 ;; esac
   case "$WIZ_BROWSER_HEADLESS" in 0|1) ;; *) WIZ_BROWSER_HEADLESS=1 ;; esac
   case "$WIZ_BROWSER_ENV_VARY" in 0|1) ;; *) WIZ_BROWSER_ENV_VARY=1 ;; esac
   case "$WIZ_EXTENSION_MODE" in auto|on|off) ;; *) WIZ_EXTENSION_MODE=auto ;; esac
-  case "$WIZ_CAPTCHA_MODE" in manual|local-command|external|disabled) ;; *) WIZ_CAPTCHA_MODE=manual ;; esac
+  case "$WIZ_CAPTCHA_AUTO" in 0|1) ;; *) WIZ_CAPTCHA_AUTO=1 ;; esac
   case "$WIZ_FSTAR_ENABLED" in 0|1) ;; *) WIZ_FSTAR_ENABLED=1 ;; esac
   [[ "$WIZ_FSTAR_ROOMS" =~ ^[0-5](,[0-5])*$ ]] || WIZ_FSTAR_ROOMS="0,1,2"
-  if [[ ! "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" =~ ^[0-9]{1,12}$ ]]; then WIZ_FSTAR_DAILY_ENTRY_LIMIT=0; fi
+  case "$WIZ_SITE_DISCOVERY" in 0|1) ;; *) WIZ_SITE_DISCOVERY=1 ;; esac
   if [[ ! "$WIZ_BROWSER_STAGGER_MS" =~ ^[0-9]{1,5}$ ]] || [ "$WIZ_BROWSER_STAGGER_MS" -gt 30000 ]; then WIZ_BROWSER_STAGGER_MS=1200; fi
   if [[ ! "$WIZ_CAPTCHA_MAX_ATTEMPTS" =~ ^[0-9]{1,2}$ ]] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -lt 1 ] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -gt 10 ]; then WIZ_CAPTCHA_MAX_ATTEMPTS=3; fi
   if [[ ! "$WIZ_CAPTCHA_PAUSE_MS" =~ ^[0-9]{1,12}$ ]] || [ "$WIZ_CAPTCHA_PAUSE_MS" -lt 1000 ]; then WIZ_CAPTCHA_PAUSE_MS=300000; fi
+
+  # Token 状态与旧明文迁移(只经 wadmin；界面不回显任何 token 内容)
+  WIZ_TOKEN_CONFIGURED="0"; WIZ_LEGACY_UPDATE_TOKEN=""; WIZ_TOKEN_ACTION="keep"; WIZ_UPDATE_TOKEN=""
+  local _tok
+  _tok=$(node core.js wadmin get-update-token 2>/dev/null) || _tok=""
+  if [ -n "$_tok" ]; then WIZ_TOKEN_CONFIGURED="1"; WIZ_LEGACY_UPDATE_TOKEN="$_tok"; fi
+  _tok=""
+}
+
+# ---- 摘要文本 ----
+wiz_onoff() {
+  if [ "$1" = "1" ]; then echo "开"; else echo "关"; fi
 }
 
 wiz_rooms_text() {
@@ -606,12 +740,9 @@ wiz_claimwin_text() {
 }
 
 wiz_account_count() {
-  node -e 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));console.log((d.wallets||[]).length)}catch(e){console.log(0)}' 2>/dev/null || echo 0
-}
-
-# ---- v1.9.0 追加: 浏览器 / 扩展 / 验证码 / 子币 摘要文本 ----
-wiz_onoff() {
-  if [ "$1" = "1" ]; then echo "开"; else echo "关"; fi
+  local n
+  n=$(node core.js wadmin count 2>/dev/null)
+  if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; else echo 0; fi
 }
 
 # 注意: 代理地址可能带 user:pass 凭据，这里只返回状态，绝不返回 $WIZ_BROWSER_PROXY 的内容
@@ -646,16 +777,77 @@ wiz_captcha_pause_seconds() {
 }
 
 wiz_captcha_text() {
-  echo "${WIZ_CAPTCHA_MODE} · 最多 ${WIZ_CAPTCHA_MAX_ATTEMPTS} 次 · 暂停 $(wiz_captcha_pause_seconds) 秒"
+  if [ "$WIZ_CAPTCHA_AUTO" = "1" ]; then
+    echo "自动识别=开 · 最多 ${WIZ_CAPTCHA_MAX_ATTEMPTS} 次 · 暂停 $(wiz_captcha_pause_seconds) 秒（求解器自动安装/调用）"
+  else
+    echo "自动识别=关（遇到验证码暂停该账号并提示）"
+  fi
+}
+
+wiz_daily_text() {
+  if [ "$WIZ_DAILY_LIMIT_ON" != "1" ]; then echo "不限(关闭限制)"; return; fi
+  if [ "$WIZ_DAILY_LIMIT" = "0" ]; then echo "开启: 每天 0 场(不允许入场)"; else echo "开启: 每天最多 ${WIZ_DAILY_LIMIT} 场"; fi
+}
+
+wiz_fstar_daily_text() {
+  if [ "$WIZ_FSTAR_DAILY_LIMIT_ON" != "1" ]; then echo "不限(关闭限制)"; return; fi
+  if [ "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" = "0" ]; then echo "开启: 每天 0 场(不允许入场)"; else echo "开启: 每天最多 ${WIZ_FSTAR_DAILY_ENTRY_LIMIT} 场"; fi
 }
 
 wiz_fstar_text() {
   if [ "$WIZ_FSTAR_ENABLED" != "1" ]; then echo "关"; return; fi
-  local out="开 · 房间 ${WIZ_FSTAR_ROOMS:-0,1,2}"
-  if [ -n "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" ] && [ "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" != "0" ]; then
-    out="${out} · 每日上限 ${WIZ_FSTAR_DAILY_ENTRY_LIMIT}"
-  fi
-  echo "$out"
+  echo "开 · 房间 ${WIZ_FSTAR_ROOMS:-0,1,2} · $(wiz_fstar_daily_text)"
+}
+
+wiz_approve_text() {
+  case "$WIZ_APPROVE_MODE" in
+    infinite) echo "无限额度优先（有无限给无限，不可用自动回落官网额度）" ;;
+    webpage)  echo "跟随官网（V9 1 场票价；FStar ${WIZ_FSTAR_WEB_ROUNDS:-10} 场票价）" ;;
+    usd)      echo "按 U 数: ${WIZ_APPROVE_USD:-1} U" ;;
+    *)        echo "按场数: ${WIZ_APPROVE_ROUNDS:-1} 场票价" ;;
+  esac
+}
+
+wiz_flex_text() {
+  if [ "$WIZ_FLEX" = "1" ]; then echo "开启 (USDT / BNB / FTS 可互匀)"; else echo "关闭"; fi
+}
+
+wiz_update_text() {
+  local sw="关"
+  [ "$WIZ_AUTO_UPDATE" = "1" ] && sw="开"
+  local tk="未配置"
+  if [ "$WIZ_TOKEN_ACTION" = "clear" ]; then tk="保存后清除"
+  elif [ "$WIZ_TOKEN_ACTION" = "set" ]; then tk="已输入新 Token（保存时自动加密，不回显）"
+  elif [ "$WIZ_TOKEN_CONFIGURED" = "1" ]; then tk="已加密保存（不显示）"; fi
+  echo "自动更新=$sw | Token: $tk"
+}
+
+wiz_buy_text() {
+  if [ "$WIZ_BUY_ON" = "1" ]; then
+    echo "开启 (单价≤${WIZ_BUY_MAX_PRICE:-未设}U, 总额≤${WIZ_BUY_MAX_TOTAL:-未设}U)"
+  else echo "关闭"; fi
+}
+
+wiz_sell_text() {
+  if [ "$WIZ_SELL_ON" = "1" ]; then
+    if [ "$WIZ_SELL_MODE" = "fixed" ]; then
+      echo "开启 (固定价 ${WIZ_SELL_PRICE:-未设}U, 数量 ${WIZ_SELL_AMOUNT:-未设} FTS)"
+    else
+      echo "开启 (时价减 ${WIZ_SELL_PRICE:-未设}U, 数量 ${WIZ_SELL_AMOUNT:-未设} FTS)"
+    fi
+  else echo "关闭"; fi
+}
+
+wiz_web_text() {
+  local a="关" b="关"
+  [ "$WIZ_WEB_SYNC" = "1" ] && a="开(启动时后台检测)"
+  [ "$WIZ_WEB_FUNDS" = "1" ] && b="开(队列/USDT/市场可写回)"
+  echo "自动同步=$a; 资金字段=$b"
+}
+
+wiz_site_text() {
+  local url="${WIZ_GAME_URL:-https://fatris.fans/dapp/game}"
+  echo "站点 $url · 自动探测 $(wiz_onoff "$WIZ_SITE_DISCOVERY")"
 }
 
 wiz_header() {
@@ -664,26 +856,19 @@ wiz_header() {
   echo "  ╔════════════════════════════════════════════════════╗"
   echo "  ║          FTS 自动打金 · 引导配置                   ║"
   echo "  ╚════════════════════════════════════════════════════╝"
-  echo "    账号数量   : $(wiz_account_count) 个"
-  echo "    参与房间   : $(wiz_rooms_text)"
-  echo "    抢位区间   : ${WIZ_MIN} ~ ${WIZ_MAX} 人"
-  echo "    抢单延迟   : ${WIZ_DELAY} ms"
-  echo "    手续费     : $(wiz_gas_text)"
-  echo "    领取间隔   : ${WIZ_CLAIM} 秒"
-  echo "    最低 BNB   : ${WIZ_BNB}"
-  echo "    组矿机     : $(wiz_miner_text)"
-  echo "    中奖处理   : $(wiz_claimwin_text)"
-  echo "    灵活资金   : $(wiz_flex_text)"
-  echo "    FTS 买入   : $(wiz_buy_text)"
-  echo "    FTS 卖出   : $(wiz_sell_text)"
-  echo "    授权额度   : $(wiz_approve_text)"
-  echo "    网页合约   : $(wiz_web_text)"
-  echo "    每日场次   : $(wiz_daily_text)"
-  echo "    自动更新   : $(wiz_update_text)"
-  echo "    浏览器     : $(wiz_browser_text)"
-  echo "    扩展       : $(wiz_extension_text)"
-  echo "    验证码     : $(wiz_captcha_text)"
-  echo "    FStar 联动 : $(wiz_fstar_text)"
+  echo "    账号数量 : $(wiz_account_count) 个"
+  echo "    站点     : $(wiz_site_text)"
+  echo "    参与房间 : V9 $(wiz_rooms_text) | FStar $(wiz_fstar_text)"
+  echo "    抢位     : 区间 ${WIZ_MIN}~${WIZ_MAX} 人 · 延迟 ${WIZ_DELAY} ms · 手续费 $(wiz_gas_text)"
+  echo "    资金     : 授权 $(wiz_approve_text)"
+  echo "               每日 V9 $(wiz_daily_text) / FStar $(wiz_fstar_daily_text)"
+  echo "               灵活 $(wiz_flex_text) · 最低BNB ${WIZ_BNB} · 领取间隔 ${WIZ_CLAIM} 秒"
+  echo "    奖励     : $(wiz_claimwin_text) · 组矿机 $(wiz_miner_text)"
+  echo "    交易     : 买入 $(wiz_buy_text) · 卖出 $(wiz_sell_text)"
+  echo "    自动化   : 浏览器 $(wiz_browser_text)"
+  echo "               扩展 $(wiz_extension_text) · 验证码 $(wiz_captcha_text)"
+  echo "    其它     : 网页同步 $(wiz_web_text)"
+  echo "               自动更新 $(wiz_update_text)"
   echo "  ────────────────────────────────────────────────────"
 }
 
@@ -729,10 +914,11 @@ wiz_ask_bool() {   # 提示 当前值(0/1) -> REPLY(0/1)；直接回车保持当
 wiz_edit_rooms() {
   local v out="" i
   wiz_header
+  echo "    ---- V9 参与房间 ----"
   echo "    选择参与的房间(可多选，逗号分隔)"
   echo "      0 = 10U    1 = 50U    2 = 100U"
   echo "    当前: ${WIZ_ROOMS}"
-  read -r -p "    请输入(如 0 或 0,1): " v
+  read -r -p "    请输入(如 0 或 0,1): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
   v="${v:-$WIZ_ROOMS}"; v="${v// /}"
   if [[ ! "$v" =~ ^[0-2](,[0-2])*$ ]]; then warn_msg "只能填 0/1/2，用英文逗号分隔"; sleep 1; return; fi
   for i in 0 1 2; do case ",$v," in *",$i,"*) out="${out:+$out,}$i" ;; esac; done
@@ -742,7 +928,8 @@ wiz_edit_rooms() {
 wiz_edit_range() {
   local lo hi
   wiz_header
-  echo "    抢位区间: 当前轮排队人数落在这个范围内才入场"
+  echo "    ---- 抢位人数区间 ----"
+  echo "    当前轮排队人数落在这个范围内才入场"
   echo "      太小 -> 还没轮到你名额就满了；太大 -> 中签率低"
   wiz_ask_int "人数下限" "$WIZ_MIN" 0 9999; lo="$REPLY"
   wiz_ask_int "人数上限" "$WIZ_MAX" 1 10000; hi="$REPLY"
@@ -752,7 +939,8 @@ wiz_edit_range() {
 
 wiz_edit_delay() {
   wiz_header
-  echo "    抢单延迟: 轮次开始后等待多少毫秒再入场"
+  echo "    ---- 抢单延迟 ----"
+  echo "    轮次开始后等待多少毫秒再入场"
   echo "      0 = 立即入场；适当延迟可避开开轮瞬间的拥堵"
   wiz_ask_int "延迟(毫秒)" "$WIZ_DELAY" 0 60000
   WIZ_DELAY="$REPLY"
@@ -778,7 +966,8 @@ wiz_edit_gas() {
 
 wiz_edit_claim() {
   wiz_header
-  echo "    领取返利间隔: 每隔多少秒扫一次可领取的退款/空投"
+  echo "    ---- 领取间隔 ----"
+  echo "    每隔多少秒扫一次可领取的退款/空投/中奖额度(FStar 子币也用这个间隔)"
   echo "      太小浪费节点额度，太大会漏领"
   wiz_ask_int "间隔(秒)" "$WIZ_CLAIM" 10 3600
   WIZ_CLAIM="$REPLY"
@@ -786,64 +975,57 @@ wiz_edit_claim() {
 
 wiz_edit_bnb() {
   wiz_header
-  echo "    最低 BNB 余额: 低于这个值只提醒，不中断运行"
+  echo "    ---- 最低 BNB 余额 ----"
+  echo "    低于这个值只提醒，不中断运行"
   wiz_ask_dec "最低 BNB" "$WIZ_BNB" 0 1
   WIZ_BNB="$REPLY"
 }
 
-wiz_update_text() {
-  local sw="关"
-  [ "$WIZ_AUTO_UPDATE" = "1" ] && sw="开"
-  if [ -n "$WIZ_UPDATE_TOKEN" ]; then
-    echo "自动更新=$sw | Token 已配置（${WIZ_UPDATE_TOKEN:0:4}****${WIZ_UPDATE_TOKEN: -4}）"
-  else
-    echo "自动更新=$sw | Token 未配置（公开仓库无需 token）"
-  fi
-}
-
 wiz_edit_update() {
-  local ch tok
+  local tok
   wiz_header
-  echo "    ---- 自动更新开关 / Token ----"
-  echo "      公开仓库无需 token；只有私有仓库才需要 GitHub 只读 token"
-  echo "      自动更新默认关闭，开启后仍只在空闲窗口替换，不会打断抢单"
+  echo "    ---- 自动更新开关 / GitHub Token ----"
+  echo "      公开仓库无需 token；只有私有仓库才需要 GitHub 只读 token。"
+  echo "      Token 由脚本用本目录 secret.key 自动加密保存(UPDATE_TOKEN_ENC)，配置里不留明文，界面不显示。"
+  echo "      自动更新开启后仍只在空闲窗口替换，不会打断抢单。"
   echo "    当前: $(wiz_update_text)"
-  read -r -p "    是否启用自动更新? [y/N]: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
-  case "$ch" in
-    y|Y|1) WIZ_AUTO_UPDATE="1" ;;
-    n|N|0|"") WIZ_AUTO_UPDATE="0" ;;
-    *) warn_msg "无效选择，开关保持不变" ;;
-  esac
-  read -r -s -p "    粘贴 Token (仅私有仓库需要；直接回车保持，输入 - 清除): " tok || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  wiz_ask_bool "启用自动更新?" "$WIZ_AUTO_UPDATE"; WIZ_AUTO_UPDATE="$REPLY"
+  echo "      Token 操作: 直接回车=保持；输入 - = 清除；粘贴新 Token = 更新(输入不显示)"
+  read -r -s -p "    GitHub Token: " tok || { echo; die "输入已结束(EOF)，配置向导退出"; }
   echo ""
   if [ -z "$tok" ]; then return 0; fi
   if [ "$tok" = "-" ]; then
-    WIZ_UPDATE_TOKEN=""
-    ok_msg "已清除 Token（不影响自动更新开关）"
+    WIZ_UPDATE_TOKEN=""; WIZ_TOKEN_ACTION="clear"
+    ok_msg "将在保存时清除 Token（不影响自动更新开关）"
     return 0
   fi
   case "$tok" in
     gh[pousr]_*|github_pat_*) ;;
     *) warn_msg "看起来不像 GitHub token，仍按输入保存" ;;
   esac
-  WIZ_UPDATE_TOKEN="$tok"
-  ok_msg "已保存 Token（明文写入本地 config.json，请自行收紧文件权限）"
+  WIZ_UPDATE_TOKEN="$tok"; WIZ_TOKEN_ACTION="set"
+  ok_msg "已记录新 Token（保存配置时自动加密写入，界面不回显）"
+}
+
+wiz_edit_claimwin() {
+  local ch
+  wiz_header
+  echo "    ---- 中奖处理 ----"
+  echo "      每轮 100 席抽 2 名中奖者，由链上 VRF 随机决定，脚本无法操控中不中奖。"
+  echo "      中奖 = 门票自动换成 FTS + 获得等额矿机额度(需在 48 小时内领取)。"
+  echo "    当前: $(wiz_claimwin_text)"
+  echo "      [1] 中奖后自动领取额度    [2] 中奖后不领取"
+  read -r -p "    请选择 [1/2]: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  if [ "$ch" = "2" ]; then WIZ_CLAIM_WIN="0"; else WIZ_CLAIM_WIN="1"; fi
 }
 
 wiz_edit_miner() {
   local ch
   wiz_header
-  echo "    ---- 中奖处理 / 组矿机 ----"
-  echo "      说明: 每轮 100 席抽 2 名中奖者，由链上 VRF 随机决定，脚本无法操控中不中奖。"
-  echo "            中奖 = 门票自动换成 FTS + 获得等额矿机额度(需在 48 小时内领取)。"
-  echo "            老系统保留 formLP 接口: 老额度 >= 房间阈值(通常 100U) 后，"
-  echo "            固定支付 100 USDT + 等值 FTS 即可组机，与额度多少无关。"
-  echo "    当前中奖处理: $(wiz_claimwin_text)"
-  echo "      [1] 中奖后自动领取额度    [2] 中奖后不领取"
-  read -r -p "    请选择 [1/2]: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
-  if [ "$ch" = "2" ]; then WIZ_CLAIM_WIN="0"; else WIZ_CLAIM_WIN="1"; fi
-  echo ""
-  echo "    当前组矿机: $(wiz_miner_text)"
+  echo "    ---- 组矿机 ----"
+  echo "      老系统保留 formLP 接口: 老额度 >= 房间阈值(通常 100U) 后，固定支付 100 USDT + 等值 FTS 即可组机。"
+  echo "      新版额度按额度实额支付。"
+  echo "    当前: $(wiz_miner_text)"
   echo "      [1] 开启组矿机    [2] 关闭"
   read -r -p "    请选择 [1/2]: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
   if [ "$ch" = "1" ]; then
@@ -866,27 +1048,18 @@ wiz_edit_miner() {
   fi
 }
 
-wiz_flex_text() {
-  if [ "$WIZ_FLEX" = "1" ]; then echo "开启"; else echo "关闭"; fi
-}
-
 wiz_edit_flex() {
   local ch
   wiz_header
   echo "    ---- 灵活资金决策 ----"
-  echo "      开启后: 当某账号 USDT 或 BNB 不足以入场/组机时，"
-  echo "      自动从其余富余账号凑 USDT / 匀 BNB 完成本次操作(真实链上转账)。"
+  echo "      开启后: 某账号 USDT / BNB / FTS 不足以入场或组机时，"
+  echo "      自动从其余富余账号匀 USDT、匀 BNB、转 FTS 完成本次操作(真实链上转账)。"
+  echo "      打子币 FStar 需要 FTS 门票：母币账号的富余 FTS 也会被计入并转给不足的账号。"
   echo "      关闭(默认): 各账号独立，不足即跳过，不互相转钱。"
   echo "    当前: $(wiz_flex_text)"
   echo "      [1] 开启    [2] 关闭"
   read -r -p "    请选择 [1/2]: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
   if [ "$ch" = "1" ]; then WIZ_FLEX="1"; else WIZ_FLEX="0"; fi
-}
-
-wiz_buy_text() {
-  if [ "$WIZ_BUY_ON" = "1" ]; then
-    echo "开启 (单价≤${WIZ_BUY_MAX_PRICE:-未设}U, 总额≤${WIZ_BUY_MAX_TOTAL:-未设}U)"
-  else echo "关闭"; fi
 }
 
 wiz_edit_buy() {
@@ -909,16 +1082,6 @@ wiz_edit_buy() {
     if [[ "$v" =~ ^[0-9]+([.][0-9]+)?$ ]]; then WIZ_BUY_MAX_TOTAL="$v"; else warn_msg "无效数字，保持原值"; fi
   fi
   sleep 1
-}
-
-wiz_sell_text() {
-  if [ "$WIZ_SELL_ON" = "1" ]; then
-    if [ "$WIZ_SELL_MODE" = "fixed" ]; then
-      echo "开启 (固定价 ${WIZ_SELL_PRICE:-未设}U, 数量 ${WIZ_SELL_AMOUNT:-未设} FTS)"
-    else
-      echo "开启 (时价减 ${WIZ_SELL_PRICE:-未设}U, 数量 ${WIZ_SELL_AMOUNT:-未设} FTS)"
-    fi
-  else echo "关闭"; fi
 }
 
 wiz_edit_sell() {
@@ -952,55 +1115,45 @@ wiz_edit_sell() {
   sleep 1
 }
 
-wiz_approve_text() {
-  if [ "$WIZ_APPROVE_MODE" = "usd" ]; then
-    if [ "${WIZ_APPROVE_USD:-}" = "0" ]; then echo "按 U 数: 0 已废弃，将按 1 场票价授权"; else echo "按 U 数: 每次授权 ${WIZ_APPROVE_USD:-未设} U (上限 100U)"; fi
-  else
-    echo "按场数: 每次授权 ${WIZ_APPROVE_ROUNDS:-1} 场的票价 (上限 3 场)"
-  fi
-}
-
 wiz_edit_approve() {
   local ch v
   wiz_header
-  echo "    ---- 授权额度 (USDT approve 的大小) ----"
+  echo "    ---- 授权额度 (approve 大小) ----"
   echo "      每轮入场前都会检查授权，不足时自动补授权。这里决定补多少："
-  echo "        按场数: 授权 = 当前房间票价 x 场数 (例如 10U 房 x 3 场 = 30U)"
-  echo "        按 U 数: 授权 = 固定金额 (v1.7.1 起填 0 已废弃，按 1 场票价处理)"
-  echo "      上限: 按场数最多 3 场、按 U 数最多 100U。approve 不锁资金，减小的是 spender 可划走的上限，不是资金占用。"
+  echo "        [1] 无限额度优先 (默认): 能授无限(MaxUint256)就授无限，一次授权长期可用；"
+  echo "            若代币/合约拒绝无限授权，自动改用官网页面额度"
+  echo "        [2] 跟随官网页面: V9 授权恰好 1 场票价；FStar 授权官网默认档位(${WIZ_FSTAR_WEB_ROUNDS:-10} 场票价)"
+  echo "        [3] 按场数: 授权 = 房间票价 x 场数 (旧版有限额度)"
+  echo "        [4] 按 U 数: 固定金额 (旧版有限额度)"
+  echo "      approve 不锁资金，减少的是 spender 可划走的上限，不是资金占用。"
   echo "    当前: $(wiz_approve_text)"
-  echo "      [1] 按场数    [2] 按 U 数"
-  read -r -p "    请选择 [1/2]: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
-  if [ "$ch" = "2" ]; then
-    WIZ_APPROVE_MODE="usd"
-    read -r -p "    每次授权多少 U (填 0 已废弃，将按 1 场票价): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-    if [ -n "$v" ]; then
-      if [[ "$v" =~ ^[0-9]+([.][0-9]+)?$ ]]; then WIZ_APPROVE_USD="$v"; else warn_msg "无效数字，保持原值"; fi
-    fi
-    [ -n "$WIZ_APPROVE_USD" ] || WIZ_APPROVE_USD="1"
-  else
-    WIZ_APPROVE_MODE="rounds"
-    read -r -p "    每次授权多少场的票价 (整数，默认 1): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-    if [ -n "$v" ]; then
-      if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 100 ]; then WIZ_APPROVE_ROUNDS="$v"; else warn_msg "需为 1~100 的整数，保持原值"; fi
-    fi
-  fi
+  read -r -p "    请选择 [1/2/3/4，回车保持]: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$ch" in
+    1) WIZ_APPROVE_MODE="infinite" ;;
+    2) WIZ_APPROVE_MODE="webpage" ;;
+    3) WIZ_APPROVE_MODE="rounds"
+       read -r -p "    每次授权多少场的票价 (整数，默认 ${WIZ_APPROVE_ROUNDS:-1}): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+       if [ -n "$v" ]; then
+         if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 1 ] && [ "$v" -le 100 ]; then WIZ_APPROVE_ROUNDS="$v"; else warn_msg "需为 1~100 的整数，保持原值"; fi
+       fi ;;
+    4) WIZ_APPROVE_MODE="usd"
+       read -r -p "    每次授权多少 U (留空保持，默认 ${WIZ_APPROVE_USD:-1}): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+       if [ -n "$v" ]; then
+         if [[ "$v" =~ ^[0-9]+([.][0-9]+)?$ ]]; then WIZ_APPROVE_USD="$v"; else warn_msg "无效数字，保持原值"; fi
+       fi
+       [ -n "$WIZ_APPROVE_USD" ] || WIZ_APPROVE_USD="1" ;;
+    "") ;;
+    *) warn_msg "无效选择，保持原值" ;;
+  esac
   sleep 1
-}
-
-wiz_web_text() {
-  local a="关" b="关"
-  [ "$WIZ_WEB_SYNC" = "1" ] && a="开(启动时后台检测)"
-  [ "$WIZ_WEB_FUNDS" = "1" ] && b="开(队列/USDT/市场可写回)"
-  echo "自动同步=$a; 资金字段=$b"
 }
 
 wiz_edit_web() {
   local ch
   wiz_header
   echo "    ---- 网页合约自动同步 ----"
-  echo "      游戏网页会换合约。开启后从网页自动读取最新合约地址。"
-  echo "      默认关闭；开启后仍建议资金字段单独确认。"
+  echo "      游戏网页会换合约。开启后从网页自动读取最新合约地址(含子母币/市场/许可 API)。"
+  echo "      默认关闭；开启后仍建议资金字段单独确认。启动时的站点自动探测由 [6] 网站地址与探测 控制。"
   echo "    当前: $(wiz_web_text)"
   echo "      [1] 开启自动同步    [2] 关闭自动同步"
   echo "      [3] 允许资金字段写回 [4] 禁止资金字段写回"
@@ -1015,34 +1168,78 @@ wiz_edit_web() {
   sleep 1
 }
 
-wiz_daily_text() {
-  if [ "$WIZ_DAILY_LIMIT" = "0" ] || [ -z "$WIZ_DAILY_LIMIT" ]; then echo "关闭(不限)"; else echo "每天最多 ${WIZ_DAILY_LIMIT} 场(全局)"; fi
+wiz_edit_site() {
+  local l ch v
+  while true; do
+    wiz_header
+    echo "    ---- 网站地址与自动探测 ----"
+    echo "      只需填站点主域名或域名下的任意网页(如 https://fatris.fans 或 https://fatris.fans/dapp/game)。"
+    echo "      脚本会自动从该站点的页面/JS 探测: V9 母币合约、FStar 子币合约、市场合约、"
+    echo "      子母币入场许可 API 与入场许可方式(enterQueueWithPermit 参数)，并做链上代码校验与同源校验。"
+    echo "      [1] 网站地址 (GAME_URL) : ${WIZ_GAME_URL:-默认 https://fatris.fans/dapp/game}"
+    echo "      [2] 启动自动探测        : $(wiz_onoff "$WIZ_SITE_DISCOVERY")（关闭=只用内置/已配置地址）"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) echo "      留空=恢复官方默认(https://fatris.fans/dapp/game)。"
+         read -r -p "    网站地址: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+         v="${v// /}"
+         if [ -z "$v" ]; then WIZ_GAME_URL=""; ok_msg "已恢复默认站点地址"
+         elif [[ "$v" =~ ^https?://[^/]+ ]]; then WIZ_GAME_URL="${v%/}"; ok_msg "已设置网站地址: $WIZ_GAME_URL"
+         else warn_msg "网址必须以 http:// 或 https:// 开头"; fi
+         sleep 1 ;;
+      2) wiz_ask_bool "启用启动时站点自动探测?" "$WIZ_SITE_DISCOVERY"; WIZ_SITE_DISCOVERY="$REPLY" ;;
+      0) return ;;
+    esac
+  done
 }
 
 wiz_edit_daily() {
   local v
   wiz_header
-  echo "    ---- 每日场次限制 ----"
-  echo "      限制每天最多入场多少次，控制成本与风险。默认关闭。"
-  echo "      全局限制在此设置；单个账号可在 [7] 账号管理 里单独设(留空跟随全局)。"
+  echo "    ---- 每日场次限制 (V9 母币) ----"
+  echo "      关闭 = 不限场次。开启后输入每天最多入场多少场。"
+  echo "      注意: 开启后数值 0 就是 0 场(当天不允许入场)，不是不限；不限请关闭限制。"
+  echo "      单账号可在 [1] 账号管理 → [4] 单账号每日场次限制 单独覆盖(off/数字)。"
   echo "      计数按本地日期，存在 entry-counter.json，重启不清零。"
   echo "    当前: $(wiz_daily_text)"
-  read -r -p "    每天最多多少场 (0=关闭，留空保持): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-  if [ -n "$v" ]; then
-    if [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -le 100000 ]; then WIZ_DAILY_LIMIT="$v"; else warn_msg "需为 0~100000 的整数，保持原值"; fi
+  wiz_ask_bool "开启每日场次限制?" "$WIZ_DAILY_LIMIT_ON"; WIZ_DAILY_LIMIT_ON="$REPLY"
+  if [ "$WIZ_DAILY_LIMIT_ON" = "1" ]; then
+    wiz_ask_int "每天最多入场场次(0 = 当天 0 场，不允许入场)" "$WIZ_DAILY_LIMIT" 0 100000
+    WIZ_DAILY_LIMIT="$REPLY"
   fi
-  sleep 1
 }
 
-# ================================================================
-# v1.9.0 追加子菜单: [18] 浏览器自动化 / [19] 验证码兜底 / [20] 子币 / FStar（星辰计划）
-# 只读写上面新增的 WIZ_* 变量；原 1~17 项的编辑函数一律不动
-# ================================================================
+wiz_edit_fstar_rooms() {
+  local v
+  wiz_header
+  echo "    ---- FStar 房间 ----"
+  echo "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
+  echo "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
+  echo "      当前: ${WIZ_FSTAR_ROOMS}"
+  read -r -p "    请输入(如 0 或 0,1,2；留空保持): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  v="${v:-$WIZ_FSTAR_ROOMS}"; v="${v// /}"
+  if [[ "$v" =~ ^[0-5](,[0-5])*$ ]]; then WIZ_FSTAR_ROOMS="$v"; else warn_msg "只能填 0~5，用英文逗号分隔，本次修改已放弃"; sleep 1; fi
+}
+
+wiz_edit_fstar_daily() {
+  wiz_header
+  echo "    ---- FStar 每日场次限制 ----"
+  echo "      关闭 = 不限场次(与 V9 分开计数)。开启后输入每天最多入场多少场。"
+  echo "      注意: 开启后数值 0 就是 0 场(当天不允许入场)，不是不限；不限请关闭限制。"
+  echo "    当前: $(wiz_fstar_daily_text)"
+  wiz_ask_bool "开启 FStar 每日场次限制?" "$WIZ_FSTAR_DAILY_LIMIT_ON"; WIZ_FSTAR_DAILY_LIMIT_ON="$REPLY"
+  if [ "$WIZ_FSTAR_DAILY_LIMIT_ON" = "1" ]; then
+    wiz_ask_int "FStar 每天最多入场场次(0 = 当天 0 场，不允许入场)" "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" 0 100000
+    WIZ_FSTAR_DAILY_ENTRY_LIMIT="$REPLY"
+  fi
+}
+
 wiz_edit_browser() {
   local ch v
   while true; do
     wiz_header
-    echo "    ---- 浏览器自动化 ----"
+    echo "    ---- 浏览器自动化 / 扩展 ----"
     echo "      自动选择浏览器: 已安装的 Chrome/Chromium 可直接用；没有时在 [2] 允许的情况下"
     echo "      自动下载受管 Chromium 到脚本目录 browser-cache；也可以 [4] 指定系统/自定义路径。"
     echo "      [1] 自动浏览器       : $(wiz_onoff "$WIZ_BROWSER_AUTO")（关闭=只用原 HTTP/链上流程）"
@@ -1095,262 +1292,158 @@ wiz_edit_browser() {
 }
 
 wiz_edit_captcha() {
-  local ch v def
-  while true; do
-    wiz_header
-    echo "    ---- 验证码兜底 ----"
-    echo "      默认 manual=人工处理，不自动识别；超限后按暂停时间冷却，不会无限重试刷接口。"
-    echo "      [1] 验证码模式       : ${WIZ_CAPTCHA_MODE}"
-    echo "          manual=人工处理（默认）; local-command=调用本地识别命令;"
-    echo "          external=外部识别服务（需在 config.json 显式配置安全字段）; disabled=关闭处理"
-    echo "      [2] 最大尝试次数     : ${WIZ_CAPTCHA_MAX_ATTEMPTS}（1~10）"
-    echo "      [3] 超限暂停         : $(wiz_captcha_pause_seconds) 秒（至少 1 秒，保存为毫秒）"
-    echo "      [4] 本地识别命令     : ${WIZ_CAPTCHA_COMMAND:-未配置（选 local-command 前必须先配置）}"
-    echo "      [0] 返回"
-    echo "      说明: local-command 会把验证码临时图片路径传给命令，只读取 stdout 最后一行作为答案；"
-    echo "            命令留空时 local-command 不可用，需在此或 config.json 里配置 CAPTCHA_COMMAND。"
-    echo "            external 必须在 config.json 中显式填写安全字段，向导不收集/不显示任何密钥。"
-    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
-    case "$ch" in
-      1) echo "      请选择模式: [1] manual [2] local-command [3] external [4] disabled"
-         read -r -p "    请选择 [1/2/3/4，回车保持]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-         case "$v" in
-           1|manual)        WIZ_CAPTCHA_MODE="manual" ;;
-           2|local-command) WIZ_CAPTCHA_MODE="local-command" ;;
-           3|external)      WIZ_CAPTCHA_MODE="external" ;;
-           4|disabled)      WIZ_CAPTCHA_MODE="disabled" ;;
-           "") ;;
-           *) warn_msg "无效选择，保持原值" ;;
-         esac
-         if [ "$WIZ_CAPTCHA_MODE" = "local-command" ] && [ -z "$WIZ_CAPTCHA_COMMAND" ]; then
-           warn_msg "local-command 模式还没有配置本地识别命令，请选择 [4] 填写"
-         fi ;;
-      2) wiz_ask_int "最大尝试次数" "$WIZ_CAPTCHA_MAX_ATTEMPTS" 1 10; WIZ_CAPTCHA_MAX_ATTEMPTS="$REPLY" ;;
-      3) def=$(( WIZ_CAPTCHA_PAUSE_MS / 1000 )); [ "$def" -lt 1 ] && def=1
-         wiz_ask_int "暂停时间(秒，超过最大尝试后冷却)" "$def" 1 86400
-         WIZ_CAPTCHA_PAUSE_MS=$(( REPLY * 1000 )) ;;
-      4) echo "      命令会在调用时收到验证码临时图片路径作为参数，并需把答案写到 stdout 最后一行。"
-         read -r -p "    本地识别命令 (留空=清除；local-command 模式需先配置): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-         WIZ_CAPTCHA_COMMAND="$v"
-         if [ -n "$WIZ_CAPTCHA_COMMAND" ]; then
-           ok_msg "已保存本地识别命令"
-           [ "$WIZ_CAPTCHA_MODE" = "local-command" ] || echo "    提示: 当前模式是 ${WIZ_CAPTCHA_MODE}，切换到 local-command 后才会使用命令"
-         else
-           warn_msg "命令已清空；local-command 模式需要先配置命令才能识别"
-         fi ;;
-      0) return ;;
-    esac
-  done
-}
-
-wiz_edit_fstar() {
-  local ch v
-  while true; do
-    wiz_header
-    echo "    ---- 子币 / FStar（星辰计划） ----"
-    echo "      FStar 是已上线子币，与 V9 母币在同一份单脚本里同时参与；共用浏览器/环境/错峰/验证码/抢位区间/延迟。"
-    echo "      FStar 有独立房间列表、每日上限（与 V9 分开计数）和独立许可 API；门票以 FTS 支付，需先 approve FTS 给 FStar 队列。"
-    echo "      [1] FStar 同时入场   : $(wiz_onoff "$WIZ_FSTAR_ENABLED")（默认开；FTS 不足/熔断/未开场自动跳过，不影响 V9 母币）"
-    echo "      [2] FStar 房间       : ${WIZ_FSTAR_ROOMS}（0/1/2 已开放: 门票 3/10/30 FTS；3/4/5 暂未开放）"
-    echo "      [3] FStar 每日上限   : ${WIZ_FSTAR_DAILY_ENTRY_LIMIT}（0=不额外限制；链上每日额度始终生效；与 V9 分开计数）"
-    echo "      [4] FStar 队列地址   : ${WIZ_FSTAR_QUEUE_ADDR:-官方默认（留空）}"
-    echo "      [5] FStar 许可 API   : ${WIZ_FSTAR_API_BASE:-官方默认（留空）}"
-    echo "      [0] 返回"
-    echo "      说明: FStar 官方门户 https://fatris.fans/fstar/ ；每房 100 席、2 名赢家、每地址每轮 1 席。"
-    echo "            [4][5] 是高级项，留空=回落官方默认；FStar 也有自己的 circuitTripped 熔断与每日额度。"
-    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
-    case "$ch" in
-      1) wiz_ask_bool "启用 FStar 子币同时入场?" "$WIZ_FSTAR_ENABLED"; WIZ_FSTAR_ENABLED="$REPLY" ;;
-      2) echo "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
-         echo "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
-         echo "      当前: ${WIZ_FSTAR_ROOMS}"
-         read -r -p "    请输入(如 0 或 0,1,2；留空保持): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-         v="${v:-$WIZ_FSTAR_ROOMS}"; v="${v// /}"
-         if [[ "$v" =~ ^[0-5](,[0-5])*$ ]]; then WIZ_FSTAR_ROOMS="$v"; else warn_msg "只能填 0~5，用英文逗号分隔，本次修改已放弃"; fi ;;
-      3) wiz_ask_int "FStar 每日场次上限(0=不额外限制，链上每日额度始终生效)" "$WIZ_FSTAR_DAILY_ENTRY_LIMIT" 0 100000
-         WIZ_FSTAR_DAILY_ENTRY_LIMIT="$REPLY" ;;
-      4) echo "      当前: ${WIZ_FSTAR_QUEUE_ADDR:-官方默认（留空）}"
-         echo "      官方默认 FStar lotteryQueue: 0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
-         echo "      高级项: 只有确认过的 FStar 队列地址才填；留空=回落官方默认。"
-         read -r -p "    FStar 队列地址 (留空=官方默认): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-         WIZ_FSTAR_QUEUE_ADDR="$v"
-         if [ -n "$WIZ_FSTAR_QUEUE_ADDR" ]; then ok_msg "已设置 FStar 队列地址"; else ok_msg "已清空，使用官方默认 FStar 队列地址"; fi ;;
-      5) echo "      当前: ${WIZ_FSTAR_API_BASE:-官方默认（留空）}"
-         echo "      官方默认 FStar 许可 API: https://fatris.fans/api/fstar-permit"
-         echo "      高级项: 许可流程 challenge -> session -> permit；留空=回落官方默认。"
-         read -r -p "    FStar 许可 API 基础地址 (留空=官方默认): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-         WIZ_FSTAR_API_BASE="$v"
-         if [ -n "$WIZ_FSTAR_API_BASE" ]; then ok_msg "已设置 FStar 许可 API"; else ok_msg "已清空，使用官方默认 FStar 许可 API"; fi ;;
-      0) return ;;
-    esac
-  done
-}
-
-wiz_edit_account_limit() {
-  local i n addr lim v
   wiz_header
-  echo "    ---- 单账号每日场次限制 ----"
-  echo "      为每个账号单独设置每天最多入场多少场。"
-  echo "      输入 0 = 该账号不限制；留空 = 跟随全局设置。"
-  echo "      当前全局: $(wiz_daily_text)"
-  n=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync("wallets.json","utf8")).wallets.length)}catch(e){console.log(0)}' 2>/dev/null)
-  if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -eq 0 ]; then echo "    (还没有账号，先添加账号)"; sleep 1; return; fi
-  for ((i=0;i<n;i++)); do
-    addr=$(node -e "try{console.log(JSON.parse(require('fs').readFileSync('wallets.json','utf8')).wallets[$i].ADDRESS)}catch(e){console.log('')}" 2>/dev/null)
-    lim=$(node -e "try{const v=JSON.parse(require('fs').readFileSync('wallets.json','utf8')).wallets[$i].DAILY_ENTRY_LIMIT;console.log(v===undefined?'':v)}catch(e){console.log('')}" 2>/dev/null)
-    echo "    [$((i+1))] ${addr}"
-    read -r -p "         每账号场次上限 [当前:${lim:-跟随全局}]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
-    if [ -n "$v" ]; then
-      if [[ "$v" =~ ^[0-9]+$ ]]; then
-        node -e "
-          const fs=require('fs');const d=JSON.parse(fs.readFileSync('wallets.json','utf8'));
-          d.wallets[$i].DAILY_ENTRY_LIMIT=Number('$v');
-          const t='wallets.json.tmp';fs.writeFileSync(t,JSON.stringify(d,null,2),{mode:0o600});
-          try{fs.renameSync(t,'wallets.json')}finally{if(fs.existsSync(t))try{fs.unlinkSync(t)}catch(e){}}
-        " || warn_msg "写入失败"
-      else warn_msg "需为整数，跳过"; fi
-    fi
-  done
-  ok_msg "单账号场次限制已更新"
-  sleep 1
+  echo "    ---- 验证码自动识别 ----"
+  echo "      开启(默认): 遇到官方验证码时，由脚本自动安装并调用 OCR 求解器识别"
+  echo "                  (ddddocr 优先，tesseract.js 兜底；多轮预处理投票提高准确率)，"
+  echo "                  答案只交给官方验证码接口；连续失败达上限暂停该账号冷却，不会无限刷。"
+  echo "      关闭: 遇到验证码不识别，直接暂停该账号并提示。"
+  echo "      不需要也不支持设置任何命令/脚本/环境变量。"
+  echo "    当前: $(wiz_captcha_text)"
+  wiz_ask_bool "开启验证码自动识别?" "$WIZ_CAPTCHA_AUTO"; WIZ_CAPTCHA_AUTO="$REPLY"
 }
 
-# ---- 推荐人自动检测(读链上 referrerOfV2) ----
-detect_referrer() {
-  printf '%s' "$1" | node -e '
-const { JsonRpcProvider, Contract } = require("ethers");
-(async () => {
-  const fs = require("fs");
-  const addr = fs.readFileSync(0, "utf8").trim();
-  const abi = ["function referrerOfV2(address) view returns (address)"];
-  // V9 队列仍保留 referrerOfV2；默认查 V9。若 config.json 里显式配置了 QUEUE_ADDR，则跟随它。
-  let queue = "0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E";
-  try {
-    const cfg = JSON.parse(fs.readFileSync("config.json", "utf8"));
-    if (typeof cfg.QUEUE_ADDR === "string" && /^0x[a-fA-F0-9]{40}$/.test(cfg.QUEUE_ADDR)) queue = cfg.QUEUE_ADDR;
-  } catch (e) {}
-  for (const u of ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed3.bnbchain.org", "https://rpc-bsc.48.club"]) {
-    try {
-      const p = new JsonRpcProvider(u, 56, { staticNetwork: true });
-      const c = new Contract(queue, abi, p);
-      const r = await Promise.race([
-        c.referrerOfV2(addr),
-        new Promise((_, j) => setTimeout(() => j(new Error("timeout")), 12000))
-      ]);
-      console.log(r);
-      process.exit(0);
-    } catch (e) { }
-  }
-  console.log("");
-})();
-' 2>/dev/null
+# ---- 账号管理(全部经 node core.js wadmin；自动加密的 wallets.json 也能正常增删改) ----
+wiz_accounts_list() {
+  local out
+  if out=$(node core.js wadmin list-text 2>&1); then
+    printf '%s\n' "$out"
+  else
+    echo "    ⚠️  $out"
+    echo "    （旧版密码加密的 wallets.json 需迁移一次: 设一次旧密码环境变量 FTS_WALLET_PASSWORD 启动即可自动改为免密码自动加密；"
+    echo "      或直接 [3] 清空全部重录。新版加密全程自动，不需要任何密码）"
+  fi
 }
 
-# ---- 账号管理 ----
 wiz_add_account() {
-  local pk addr ref
+  local pk addr ref out rc
   wiz_header
   echo "    ---- 添加账号 ----"
-  [ -f wallets.json ] || echo '{"wallets": []}' > wallets.json
   # read 在 stdin 到 EOF 时返回非 0 且变量为空，不处理会变成死循环刷错误
   while true; do
     read -r -s -p "    私钥 (64位hex，可不带0x，输入不显示): " pk || { echo; die "输入已结束(EOF)，配置向导退出"; }
     echo
-    pk="${pk#0x}"
+    pk="${pk// /}"
+    pk="${pk#0x}"; pk="${pk#0X}"
     if [[ "$pk" =~ ^[0-9a-fA-F]{64}$ ]]; then break; fi
     warn_msg "私钥格式错误(必须是 64 位十六进制)"
   done
   while true; do
     read -r -p "    钱包地址 (0x开头): " addr || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    addr="${addr// /}"
     if [[ "$addr" =~ ^0x[a-fA-F0-9]{40}$ ]]; then break; fi
     warn_msg "地址格式错误"
   done
-  echo "    推荐人地址: 直接回车 = 自动检测链上绑定；确认没有推荐人可填 0x0000000000000000000000000000000000000000"
+  echo "    推荐人地址: 直接回车 = 自动检测(链上绑定 + 官网绑定记录)；确认没有推荐人可填 0x0000000000000000000000000000000000000000"
   while true; do
     read -r -p "    推荐人地址 [自动检测]: " ref || { echo; die "输入已结束(EOF)，配置向导退出"; }
     ref="${ref// /}"
     if [ -z "$ref" ]; then
-      echo "    正在链上查询推荐关系..."
-      ref="$(detect_referrer "$addr")"
-      if [[ "$ref" =~ ^0x[a-fA-F0-9]{40}$ ]] && [ "${ref,,}" != "0x0000000000000000000000000000000000000000" ]; then
+      echo "    正在链上/官网查询推荐关系..."
+      ref=$(node core.js wadmin detect-referrer "$addr" 2>/dev/null | tr -d '\r' | grep -E '^0x[a-fA-F0-9]{40}$' | tail -n 1)
+      if [ -n "$ref" ] && [ "${ref,,}" != "0x0000000000000000000000000000000000000000" ]; then
         ok_msg "已自动识别推荐人: $ref"
-      else
-        warn_msg "链上没有已绑定的推荐人，将使用零地址（无推荐人）"
-        ref="0x0000000000000000000000000000000000000000"
+        break
       fi
+      warn_msg "链上和官网绑定记录里都没有该地址的推荐人，将使用零地址（无推荐人）"
+      ref="0x0000000000000000000000000000000000000000"
       break
     fi
-    if [[ "$ref" =~ ^0x[a-fA-F0-9]{40}$ ]]; then break; fi
+    if [[ "$ref" =~ ^0x[a-fA-F0-9]{40}$ ]]; then
+      # 校验和地址原样保留；全小写等非校验格式统一成校验和
+      ref=$(node -e 'try{console.log(require("ethers").getAddress(process.argv[1].toLowerCase()))}catch(e){console.log(process.argv[1])}' "$ref" 2>/dev/null || echo "$ref")
+      break
+    fi
     warn_msg "地址格式错误（0x + 40 位十六进制），或直接回车自动检测"
   done
-  # 不再写入每个账号独立的抢位设置，统一由引导页的全局配置控制。
-  # 私钥不放进环境变量(同用户可通过 /proc/<pid>/environ 读到)，改从 stdin 传
-  printf '%s\n%s\n%s\n' "$pk" "$addr" "$ref" | node -e '
-    const fs = require("fs");
-    const lines = fs.readFileSync(0, "utf8").split("\n");
-    const pk = (lines[0] || "").trim();
-    const addr = (lines[1] || "").trim();
-    const ref = (lines[2] || "").trim();
-    // v1.7.1: 落盘前即时校验私钥是否对应该地址，避免错的私钥明文写进 wallets.json
-    const { Wallet } = require("ethers");
-    const derived = new Wallet("0x" + pk).address;
-    if (derived.toLowerCase() !== addr.toLowerCase()) {
-      console.error("私钥与地址不匹配(实际 " + derived + ")，未写入"); process.exit(3);
-    }
-    const d = JSON.parse(fs.readFileSync("wallets.json", "utf8"));
-    if (d.wallets.some(w => String(w.ADDRESS).toLowerCase() === addr.toLowerCase())) {
-      console.error("该地址已在列表中"); process.exit(2);
-    }
-    d.wallets.push({ PRIVATE_KEY: pk, ADDRESS: addr, REFERRER: ref });
-    const tmp = "wallets.json.tmp";
-    fs.writeFileSync(tmp, JSON.stringify(d, null, 2), { mode: 0o600 });
-    // rename 失败时别把明文私钥留在 .tmp 里
-    try { fs.renameSync(tmp, "wallets.json"); }
-    finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch (e) { } } }
-  ' || { warn_msg "写入失败(地址重复或文件异常)"; sleep 1; return; }
-  chmod 600 wallets.json 2>/dev/null || true
-  ok_msg "账号 $addr 已添加"
+  # 私钥/地址/推荐人经 stdin 传给 core.js wadmin add(不放进环境变量/命令行参数)
+  # stderr 单独捕获用于提示具体原因(私钥不匹配/重复/旧版加密等)，不再一律显示"写入失败"
+  out=$(printf '%s\n%s\n%s\n' "$pk" "$addr" "$ref" | node core.js wadmin add 2>&1 >/dev/null)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    case "$rc" in
+      2) warn_msg "添加失败: ${out:-该地址已在列表中}" ;;
+      3) warn_msg "添加失败: ${out:-私钥与地址不匹配，未写入}" ;;
+      4) warn_msg "添加失败: ${out:-输入格式错误}" ;;
+      *) warn_msg "添加失败: ${out:-未知错误(退出码 $rc)}" ;;
+    esac
+    sleep 2
+    return
+  fi
+  ok_msg "账号 $addr 已添加（已自动加密保存，无需密码）"
   sleep 1
 }
 
-wiz_clear_accounts() {
-  local a
-  read -r -p "    确认清空全部账号? 不可恢复 (y/N): " a
+wiz_delete_account() {
+  local idx a out n
+  wiz_header
+  echo "    ---- 删除单个账号 ----"
+  wiz_accounts_list
+  echo ""
+  read -r -p "    要删除的账号序号 (如 2；留空取消): " idx || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  idx="${idx// /}"
+  [ -n "$idx" ] || { echo "    已取消"; sleep 1; return; }
+  if ! [[ "$idx" =~ ^[1-9][0-9]*$ ]]; then warn_msg "序号无效"; sleep 1; return; fi
+  n=$(wiz_account_count)
+  if [ "$idx" -gt "$n" ]; then warn_msg "序号超出范围(共 ${n} 个账号)"; sleep 1; return; fi
+  read -r -p "    确认删除第 ${idx} 个账号? 不可恢复 (y/N): " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
   case "$a" in
-    [Yy]*) echo '{"wallets": []}' > wallets.json; chmod 600 wallets.json 2>/dev/null || true
-           ok_msg "已清空" ;;
+    [Yy]*)
+      if out=$(node core.js wadmin del "$((idx - 1))" 2>&1); then
+        ok_msg "已删除账号: ${out:-第 $idx 个}"
+      else
+        warn_msg "删除失败: ${out:-未知错误}"
+      fi ;;
     *) echo "    已取消" ;;
   esac
   sleep 1
 }
 
-wiz_accounts() {
-  local ch
-  while true; do
-    wiz_header
-    echo "    ---- 账号管理 ----"
-    node -e '
-      try {
-        const d = JSON.parse(require("fs").readFileSync("wallets.json","utf8"));
-        if (!d.wallets.length) console.log("    (还没有账号)");
-        d.wallets.forEach((w,i)=>console.log("    ["+(i+1)+"] "+w.ADDRESS+"   推荐人 "+w.REFERRER+"   场次限制 "+(w.DAILY_ENTRY_LIMIT===undefined?"跟随全局":w.DAILY_ENTRY_LIMIT)));
-      } catch(e) { console.log("    (还没有账号)"); }
-    ' 2>/dev/null
-    echo "    ────────────────────────────────────────────────"
-    echo "      [1] 添加账号    [2] 清空重录    [3] 场次限制    [0] 返回"
-    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
-    case "$ch" in
-      1) wiz_add_account ;;
-      2) wiz_clear_accounts ;;
-      3) wiz_edit_account_limit ;;
-      0) return ;;
-    esac
-  done
+wiz_clear_accounts() {
+  local a out
+  wiz_header
+  echo "    ---- 清空全部账号 ----"
+  read -r -p "    确认清空全部账号? 不可恢复 (y/N): " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$a" in
+    [Yy]*)
+      if out=$(node core.js wadmin clear 2>&1); then ok_msg "已清空"; else warn_msg "清空失败: ${out:-未知错误}"; fi ;;
+    *) echo "    已取消" ;;
+  esac
+  sleep 1
+}
+
+wiz_edit_account_limit() {
+  local v addr cur lines idx
+  wiz_header
+  echo "    ---- 单账号每日场次限制 ----"
+  echo "      为每个账号单独设置每天最多入场多少场(与 V9/FStar 各自全局限制分别生效)。"
+  echo "      输入数字 = 开启限制(0 = 当天 0 场，不允许入场)；输入 off = 该账号不限；留空 = 保持不变。"
+  echo "      当前全局 V9: $(wiz_daily_text)"
+  lines=$(node core.js wadmin list 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{let a=[];try{a=JSON.parse(s)}catch(e){};a.forEach(w=>{let t="跟随全局";if(w.dailyLimitEnabled===true)t="开启 "+w.dailyLimit+" 场";else if(w.dailyLimitEnabled===false)t="不限";else if(Number(w.dailyLimit)>0)t="开启 "+w.dailyLimit+" 场";console.log(String(w.address||"")+"|"+t)})})' 2>/dev/null)
+  if [ -z "$lines" ]; then echo "    (还没有账号，先添加账号)"; sleep 1; return; fi
+  idx=0
+  while IFS='|' read -r addr cur <&3; do
+    idx=$((idx + 1))
+    echo "    [$idx] ${addr}"
+    read -r -p "         每日场次上限 [当前:${cur}] (数字=开启; off=不限; 留空=保持): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    v="${v// /}"
+    [ -n "$v" ] || continue
+    if [ "$v" = "off" ] || [ "$v" = "unlimited" ] || [ "$v" = "none" ]; then
+      node core.js wadmin limit "$((idx - 1))" off >/dev/null 2>&1 || warn_msg "写入失败"
+    elif [[ "$v" =~ ^[0-9]{1,6}$ ]]; then
+      node core.js wadmin limit "$((idx - 1))" "$v" >/dev/null 2>&1 || warn_msg "写入失败"
+    else
+      warn_msg "无效输入(数字 / off)，跳过"
+    fi
+  done 3<<< "$lines"
+  ok_msg "单账号场次限制已更新"
+  sleep 1
 }
 
 wiz_defaults() {
   local a
-  read -r -p "    恢复全部设置为默认值? (y/N): " a
+  wiz_header
+  read -r -p "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N): " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
   case "$a" in
     [Yy]*)
       WIZ_ROOMS="0,1,2"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
@@ -1360,16 +1453,17 @@ wiz_defaults() {
       WIZ_FLEX="0"
       WIZ_BUY_ON="0"; WIZ_BUY_MAX_PRICE=""; WIZ_BUY_MAX_TOTAL=""
       WIZ_SELL_ON="0"; WIZ_SELL_MODE="fixed"; WIZ_SELL_PRICE=""; WIZ_SELL_AMOUNT=""
-      WIZ_APPROVE_MODE="rounds"; WIZ_APPROVE_ROUNDS="1"; WIZ_APPROVE_USD=""
+      WIZ_APPROVE_MODE="infinite"; WIZ_APPROVE_ROUNDS="1"; WIZ_APPROVE_USD=""; WIZ_FSTAR_WEB_ROUNDS="10"
       WIZ_WEB_SYNC="0"; WIZ_WEB_FUNDS="0"
-      WIZ_DAILY_LIMIT="0"
+      WIZ_DAILY_LIMIT_ON="0"; WIZ_DAILY_LIMIT="0"
+      WIZ_FSTAR_DAILY_LIMIT_ON="0"; WIZ_FSTAR_DAILY_ENTRY_LIMIT="0"
       WIZ_BROWSER_AUTO="1"; WIZ_BROWSER_AUTO_INSTALL="1"; WIZ_BROWSER_HEADLESS="1"
       WIZ_BROWSER_PATH=""; WIZ_BROWSER_PROXY=""; WIZ_BROWSER_ENV_VARY="1"; WIZ_BROWSER_STAGGER_MS="1200"
       WIZ_EXTENSION_MODE="auto"; WIZ_EXTENSION_DIR=""
-      WIZ_CAPTCHA_MODE="manual"; WIZ_CAPTCHA_MAX_ATTEMPTS="3"; WIZ_CAPTCHA_PAUSE_MS="300000"; WIZ_CAPTCHA_COMMAND=""
-      WIZ_FSTAR_ENABLED="1"; WIZ_FSTAR_ROOMS="0,1,2"; WIZ_FSTAR_DAILY_ENTRY_LIMIT="0"
-      WIZ_FSTAR_QUEUE_ADDR="0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
-      WIZ_FSTAR_API_BASE="https://fatris.fans/api/fstar-permit"
+      WIZ_CAPTCHA_AUTO="1"; WIZ_CAPTCHA_MAX_ATTEMPTS="3"; WIZ_CAPTCHA_PAUSE_MS="300000"
+      WIZ_FSTAR_ENABLED="1"; WIZ_FSTAR_ROOMS="0,1,2"
+      WIZ_GAME_URL=""; WIZ_SITE_DISCOVERY="1"
+      WIZ_TOKEN_ACTION="keep"; WIZ_UPDATE_TOKEN=""
       ok_msg "已恢复默认(尚未保存)" ;;
     *) echo "    已取消" ;;
   esac
@@ -1378,7 +1472,7 @@ wiz_defaults() {
 
 # ---- 保存 ----
 wiz_commit() {
-  local ov a
+  local ov a tok
   if [ -z "$WIZ_ROOMS" ]; then warn_msg "至少要选一个房间"; sleep 1; return 1; fi
   # 配置里手写成 30.5 时 [ -ge ] 会报 integer expression expected，先截断成整数
   if [ "${WIZ_MIN%%.*}" -ge "${WIZ_MAX%%.*}" ]; then warn_msg "抢位下限必须小于上限"; sleep 1; return 1; fi
@@ -1391,22 +1485,32 @@ wiz_commit() {
   WIZ_BUY_ON="$WIZ_BUY_ON" WIZ_BUY_MAX_PRICE="$WIZ_BUY_MAX_PRICE" WIZ_BUY_MAX_TOTAL="$WIZ_BUY_MAX_TOTAL" \
   WIZ_SELL_ON="$WIZ_SELL_ON" WIZ_SELL_MODE="$WIZ_SELL_MODE" WIZ_SELL_PRICE="$WIZ_SELL_PRICE" WIZ_SELL_AMOUNT="$WIZ_SELL_AMOUNT" \
   WIZ_APPROVE_MODE="$WIZ_APPROVE_MODE" WIZ_APPROVE_ROUNDS="$WIZ_APPROVE_ROUNDS" WIZ_APPROVE_USD="$WIZ_APPROVE_USD" \
-  WIZ_UPDATE_TOKEN="$WIZ_UPDATE_TOKEN" WIZ_AUTO_UPDATE="$WIZ_AUTO_UPDATE" \
-  WIZ_WEB_SYNC="$WIZ_WEB_SYNC" WIZ_WEB_FUNDS="$WIZ_WEB_FUNDS" WIZ_DAILY_LIMIT="$WIZ_DAILY_LIMIT" \
+  WIZ_FSTAR_WEB_ROUNDS="$WIZ_FSTAR_WEB_ROUNDS" \
+  WIZ_AUTO_UPDATE="$WIZ_AUTO_UPDATE" \
+  WIZ_WEB_SYNC="$WIZ_WEB_SYNC" WIZ_WEB_FUNDS="$WIZ_WEB_FUNDS" \
+  WIZ_DAILY_LIMIT_ON="$WIZ_DAILY_LIMIT_ON" WIZ_DAILY_LIMIT="$WIZ_DAILY_LIMIT" \
+  WIZ_FSTAR_DAILY_LIMIT_ON="$WIZ_FSTAR_DAILY_LIMIT_ON" WIZ_FSTAR_DAILY_ENTRY_LIMIT="$WIZ_FSTAR_DAILY_ENTRY_LIMIT" \
   WIZ_BROWSER_AUTO="$WIZ_BROWSER_AUTO" WIZ_BROWSER_AUTO_INSTALL="$WIZ_BROWSER_AUTO_INSTALL" \
   WIZ_BROWSER_HEADLESS="$WIZ_BROWSER_HEADLESS" WIZ_BROWSER_PATH="$WIZ_BROWSER_PATH" \
   WIZ_BROWSER_PROXY="$WIZ_BROWSER_PROXY" WIZ_BROWSER_ENV_VARY="$WIZ_BROWSER_ENV_VARY" \
   WIZ_BROWSER_STAGGER_MS="$WIZ_BROWSER_STAGGER_MS" WIZ_EXTENSION_MODE="$WIZ_EXTENSION_MODE" \
-  WIZ_EXTENSION_DIR="$WIZ_EXTENSION_DIR" WIZ_CAPTCHA_MODE="$WIZ_CAPTCHA_MODE" \
-  WIZ_CAPTCHA_MAX_ATTEMPTS="$WIZ_CAPTCHA_MAX_ATTEMPTS" WIZ_CAPTCHA_PAUSE_MS="$WIZ_CAPTCHA_PAUSE_MS" \
-  WIZ_CAPTCHA_COMMAND="$WIZ_CAPTCHA_COMMAND" WIZ_FSTAR_ENABLED="$WIZ_FSTAR_ENABLED" \
-  WIZ_FSTAR_ROOMS="$WIZ_FSTAR_ROOMS" WIZ_FSTAR_DAILY_ENTRY_LIMIT="$WIZ_FSTAR_DAILY_ENTRY_LIMIT" \
-  WIZ_FSTAR_QUEUE_ADDR="$WIZ_FSTAR_QUEUE_ADDR" WIZ_FSTAR_API_BASE="$WIZ_FSTAR_API_BASE" \
+  WIZ_EXTENSION_DIR="$WIZ_EXTENSION_DIR" \
+  WIZ_CAPTCHA_AUTO="$WIZ_CAPTCHA_AUTO" WIZ_CAPTCHA_MAX_ATTEMPTS="$WIZ_CAPTCHA_MAX_ATTEMPTS" WIZ_CAPTCHA_PAUSE_MS="$WIZ_CAPTCHA_PAUSE_MS" \
+  WIZ_FSTAR_ENABLED="$WIZ_FSTAR_ENABLED" WIZ_FSTAR_ROOMS="$WIZ_FSTAR_ROOMS" \
+  WIZ_GAME_URL="$WIZ_GAME_URL" WIZ_SITE_DISCOVERY="$WIZ_SITE_DISCOVERY" \
   node -e '
     const fs = require("fs");
     let c = {};
-    try { c = JSON.parse(fs.readFileSync("config.json","utf8")); } catch(e) {}
+    try { c = JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,"")); } catch(e) {}
+    if (!c || typeof c !== "object" || Array.isArray(c)) c = {};
     const e = process.env;
+    const wizInt = (v, d, lo, hi) => {
+      const n = Math.floor(Number(v));
+      if (!Number.isFinite(n)) return d;
+      if (n < lo) return lo;
+      if (n > hi) return hi;
+      return n;
+    };
     c.ROOMS = String(e.WIZ_ROOMS || "0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
     c.SNIPE_MIN_COUNT = Number(e.WIZ_MIN);
     c.SNIPE_MAX_COUNT = Number(e.WIZ_MAX);
@@ -1425,12 +1529,10 @@ wiz_commit() {
     // 界面上只有一个"灵活资金决策"总开关，保存时同步两个子项，避免 config 里旧的 false 把总开关顶掉
     c.FLEX_GAS_POOLING = c.FLEX_DECISION;
     c.FLEX_FUND_AGGREGATION = c.FLEX_DECISION;
-    c.UPDATE_TOKEN = String(e.WIZ_UPDATE_TOKEN || "").trim();
     // v1.7.1: 自动更新开关与 token 解绑 —— 公开仓库没有 token 也照样能检查更新
     c.AUTO_UPDATE = String(e.WIZ_AUTO_UPDATE) === "1";
-    c.DAILY_ENTRY_LIMIT = Math.max(0, Math.floor(Number(e.WIZ_DAILY_LIMIT || 0)));
-    c.WEB_AUTO_SYNC = String(e.WIZ_WEB_SYNC) === "1";             // 网页合约自动同步，默认关，用户可在 [16] 开
-    c.WEB_SYNC_ALLOW_FUNDS_KEYS = String(e.WIZ_WEB_FUNDS) === "1"; // 资金字段写回，默认关，需用户显式开
+    c.WEB_AUTO_SYNC = String(e.WIZ_WEB_SYNC) === "1";
+    c.WEB_SYNC_ALLOW_FUNDS_KEYS = String(e.WIZ_WEB_FUNDS) === "1";
     // FTS 自动买卖: 开关默认关；阈值只在用户填了才写入(不设默认值)
     c.TRADE_BUY_ENABLED = String(e.WIZ_BUY_ON) === "1";
     if (String(e.WIZ_BUY_MAX_PRICE || "").trim() !== "") c.TRADE_BUY_MAX_PRICE = Number(e.WIZ_BUY_MAX_PRICE);
@@ -1443,44 +1545,54 @@ wiz_commit() {
     else delete c.TRADE_SELL_PRICE;
     if (String(e.WIZ_SELL_AMOUNT || "").trim() !== "") c.TRADE_SELL_AMOUNT = Number(e.WIZ_SELL_AMOUNT);
     else delete c.TRADE_SELL_AMOUNT;
-    // 授权额度: 按U数写 APPROVE_USD(删 APPROVE_ROUNDS)；按场数反之
-    if (String(e.WIZ_APPROVE_MODE) === "usd") {
-      // v1.7.1: 0 = 全部余额已废弃；向导与引擎都回落到"按场数 1"
-      const u = Number(String(e.WIZ_APPROVE_USD || "1").trim() || 1);
-      if (u > 0) { c.APPROVE_USD = u; delete c.APPROVE_ROUNDS; }
-      else { c.APPROVE_ROUNDS = 1; delete c.APPROVE_USD; }
-    } else {
-      c.APPROVE_ROUNDS = Math.max(1, Math.floor(Number(e.WIZ_APPROVE_ROUNDS || 1)));
+    // 授权额度 v1.11.0: infinite(默认, 有无限给无限) / webpage(跟随官网) / rounds / usd(旧版有限额度)
+    const am = ["infinite","webpage","rounds","usd"].indexOf(String(e.WIZ_APPROVE_MODE || "").toLowerCase()) >= 0
+      ? String(e.WIZ_APPROVE_MODE).toLowerCase() : "infinite";
+    c.APPROVE_MODE = am;
+    c.FSTAR_APPROVE_WEB_ROUNDS = wizInt(e.WIZ_FSTAR_WEB_ROUNDS, 10, 1, 100);
+    if (am === "rounds") {
+      c.APPROVE_ROUNDS = wizInt(e.WIZ_APPROVE_ROUNDS, 1, 1, 100);
       delete c.APPROVE_USD;
+    } else if (am === "usd") {
+      const u = Number(String(e.WIZ_APPROVE_USD || "1").trim() || 1);
+      c.APPROVE_USD = (Number.isFinite(u) && u > 0 && u < 1e21) ? u : 1;
+      delete c.APPROVE_ROUNDS;
+    } else {
+      delete c.APPROVE_USD; delete c.APPROVE_ROUNDS;
     }
-    // ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
-    // 布尔写 true/false，数字写 number，字符串原样；只写这些新键，旧字段与未知字段保留
+    // 每日场次 v1.11.0: ENABLED=false 才是不限；ENABLED=true 时数值 0 就合法(就是 0 场)
+    c.DAILY_ENTRY_LIMIT_ENABLED = String(e.WIZ_DAILY_LIMIT_ON) === "1";
+    c.DAILY_ENTRY_LIMIT = wizInt(e.WIZ_DAILY_LIMIT, 0, 0, 1000000);
+    c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED = String(e.WIZ_FSTAR_DAILY_LIMIT_ON) === "1";
+    c.FSTAR_DAILY_ENTRY_LIMIT = wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT, 0, 0, 1000000);
+    // 浏览器 / 扩展
     c.BROWSER_AUTO = String(e.WIZ_BROWSER_AUTO) === "1";
     c.BROWSER_AUTO_INSTALL = String(e.WIZ_BROWSER_AUTO_INSTALL) === "1";
     c.BROWSER_HEADLESS = String(e.WIZ_BROWSER_HEADLESS) === "1";
     c.BROWSER_PATH = String(e.WIZ_BROWSER_PATH || "").trim();
     c.BROWSER_PROXY = String(e.WIZ_BROWSER_PROXY || "").trim();
     c.BROWSER_ENV_VARY = String(e.WIZ_BROWSER_ENV_VARY) === "1";
-    const wizInt = (v, d, lo, hi) => {
-      const n = Math.floor(Number(v));
-      if (!Number.isFinite(n)) return d;
-      if (n < lo) return lo;
-      if (n > hi) return hi;
-      return n;
-    };
     c.BROWSER_STAGGER_MS = wizInt(e.WIZ_BROWSER_STAGGER_MS, 1200, 0, 30000);
     c.EXTENSION_MODE = ["auto","on","off"].indexOf(String(e.WIZ_EXTENSION_MODE)) >= 0 ? String(e.WIZ_EXTENSION_MODE) : "auto";
     c.EXTENSION_DIR = String(e.WIZ_EXTENSION_DIR || "").trim();
-    c.CAPTCHA_MODE = ["manual","local-command","external","disabled"].indexOf(String(e.WIZ_CAPTCHA_MODE)) >= 0 ? String(e.WIZ_CAPTCHA_MODE) : "manual";
+    // 验证码 v1.11.0: 只有一个开关 CAPTCHA_AUTO_SOLVE；求解器由脚本自动安装/调用。清掉旧的手动/命令/外部字段
+    c.CAPTCHA_AUTO_SOLVE = String(e.WIZ_CAPTCHA_AUTO) === "1";
     c.CAPTCHA_MAX_ATTEMPTS = wizInt(e.WIZ_CAPTCHA_MAX_ATTEMPTS, 3, 1, 10);
     c.CAPTCHA_PAUSE_MS = wizInt(e.WIZ_CAPTCHA_PAUSE_MS, 300000, 1000, Number.MAX_SAFE_INTEGER);
-    c.CAPTCHA_COMMAND = String(e.WIZ_CAPTCHA_COMMAND || "").trim();
+    for (const k of ["CAPTCHA_MODE","CAPTCHA_COMMAND","CAPTCHA_EXTERNAL_URL","CAPTCHA_EXTERNAL_KEY_ENV","CAPTCHA_MANUAL_TIMEOUT_MS","CAPTCHA_API_KEY"]) delete c[k];
+    // 网站 v1.11.0: 只存 GAME_URL(主域名或域名下任意网页)；市场页跟随同源；子母币合约/许可 API 启动时自动探测
+    const gameUrl = String(e.WIZ_GAME_URL || "").trim() || "https://fatris.fans/dapp/game";
+    c.GAME_URL = gameUrl;
+    let origin = "https://fatris.fans";
+    try { origin = new URL(gameUrl).origin; } catch (x) {}
+    c.MARKET_URL = origin === "https://fatris.fans" ? "https://fatris.fans/dapp/market" : origin + "/dapp/market";
+    c.SITE_DISCOVERY = String(e.WIZ_SITE_DISCOVERY) === "1";
+    // FStar 子币: 只保留开关/房间/每日上限；队列/API/门户由站点自动探测，清掉旧的手填字段
     c.FSTAR_ENABLED = String(e.WIZ_FSTAR_ENABLED) === "1";
-    // FSTAR_ROOMS 与 ROOMS 一样存成数字数组；load 时 node 的 put 会转成逗号字符串
     c.FSTAR_ROOMS = String(e.WIZ_FSTAR_ROOMS || "0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n) && n>=0 && n<=5);
-    c.FSTAR_DAILY_ENTRY_LIMIT = wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT, 0, 0, Number.MAX_SAFE_INTEGER);
-    c.FSTAR_QUEUE_ADDR = String(e.WIZ_FSTAR_QUEUE_ADDR || "").trim();
-    c.FSTAR_API_BASE = String(e.WIZ_FSTAR_API_BASE || "").trim();
+    delete c.FSTAR_QUEUE_ADDR; delete c.FSTAR_API_BASE; delete c.FSTAR_GAME_URL;
+    // Token 不写明文: 保存后经 wadmin set-update-token 用 secret.key 加密为 UPDATE_TOKEN_ENC
+    delete c.UPDATE_TOKEN;
     const tmp = "config.json.tmp";
     fs.writeFileSync(tmp, JSON.stringify(c, null, 2) + "\n");
     // rename 失败时清掉 .tmp，别在目录里留垃圾
@@ -1488,48 +1600,187 @@ wiz_commit() {
     finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch (e) { } } }
   ' || { warn_msg "写入 config.json 失败"; sleep 1; return 1; }
 
-  # 老版本会在每个账号里存 SNIPE_MIN/MAX/DELAY，它们会覆盖全局设置 -> 提示统一
-  ov="$(node -e '
-    try {
-      const d = JSON.parse(require("fs").readFileSync("wallets.json","utf8"));
-      console.log(d.wallets.filter(w => w.SNIPE_MIN_COUNT!==undefined || w.SNIPE_MAX_COUNT!==undefined || w.SNIPE_DELAY_MS!==undefined).length);
-    } catch(e) { console.log(0); }
-  ' 2>/dev/null || echo 0)"
-  if [ "${ov:-0}" -gt 0 ]; then
+  # ---- Token 加密保存/清除 (经 wadmin；成功后清掉内存里的明文) ----
+  if [ "$WIZ_TOKEN_ACTION" = "set" ]; then
+    if printf '%s' "$WIZ_UPDATE_TOKEN" | node core.js wadmin set-update-token 2>/dev/null; then
+      WIZ_TOKEN_CONFIGURED="1"; WIZ_LEGACY_UPDATE_TOKEN="$WIZ_UPDATE_TOKEN"
+      ok_msg "GitHub Token 已自动加密保存(secret.key，配置里不留明文)"
+    else
+      warn_msg "Token 加密保存失败(检查 secret.key / 目录权限)，Token 未写入"
+    fi
+  elif [ "$WIZ_TOKEN_ACTION" = "clear" ]; then
+    if printf '' | node core.js wadmin set-update-token 2>/dev/null; then
+      WIZ_TOKEN_CONFIGURED="0"; WIZ_LEGACY_UPDATE_TOKEN=""
+      ok_msg "已清除 GitHub Token"
+    else
+      warn_msg "清除 Token 失败"
+    fi
+  elif [ "$WIZ_TOKEN_CONFIGURED" = "1" ] && [ -n "$WIZ_LEGACY_UPDATE_TOKEN" ]; then
+    # 旧版 config 里是明文 UPDATE_TOKEN(或旧加密值)：重新写一遍，迁移为 UPDATE_TOKEN_ENC
+    if printf '%s' "$WIZ_LEGACY_UPDATE_TOKEN" | node core.js wadmin set-update-token 2>/dev/null; then
+      ok_msg "GitHub Token 已迁移为自动加密保存(不再明文)"
+    else
+      warn_msg "GitHub Token 加密迁移失败(检查 secret.key / 目录权限)"
+    fi
+  fi
+  WIZ_TOKEN_ACTION="keep"; WIZ_UPDATE_TOKEN=""
+
+  # 老版本会在每个账号里存 SNIPE_MIN/MAX/DELAY，它们会覆盖全局设置 -> 提示统一(经 wadmin 处理加密文件)
+  ov=$(node core.js wadmin legacy-snipe-count 2>/dev/null || echo 0)
+  if [[ "$ov" =~ ^[0-9]+$ ]] && [ "$ov" -gt 0 ]; then
     echo ""
     warn_msg "有 ${ov} 个账号带独立抢位设置，会覆盖上面的全局值"
-    read -r -p "    改为统一使用全局设置? (Y/n): " a
+    read -r -p "    改为统一使用全局设置? (Y/n): " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
     case "$a" in
       [Nn]*) echo "    保留账号独立设置(全局值对这些账号不生效)" ;;
-      *) node -e '
-        const fs = require("fs");
-        const d = JSON.parse(fs.readFileSync("wallets.json","utf8"));
-        d.wallets.forEach(w => { delete w.SNIPE_MIN_COUNT; delete w.SNIPE_MAX_COUNT; delete w.SNIPE_DELAY_MS; });
-        const tmp = "wallets.json.tmp";
-        fs.writeFileSync(tmp, JSON.stringify(d, null, 2), { mode: 0o600 });
-        // rename 失败时清掉 .tmp：Git Bash on Windows 上 chmod 无效，残留就是明文私钥
-        try { fs.renameSync(tmp, "wallets.json"); }
-        finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch (e) { } } }
-      ' && ok_msg "已统一为全局设置" ;;
+      *) if node core.js wadmin legacy-snipe-clear 2>/dev/null; then ok_msg "已统一为全局设置"; else warn_msg "清除账号独立设置失败"; fi ;;
     esac
   fi
   return 0
 }
 
+# ---- 菜单(按类别分组) ----
 wiz_menu() {
-  echo "      [1] 参与房间          [2] 抢位人数区间"
-  echo "      [3] 抢单延迟          [4] 手续费 / Gas"
-  echo "      [5] 领取返利间隔      [6] 最低 BNB 余额"
-  echo "      [7] 账号管理          [8] 恢复默认值"
-  echo "      [9] 中奖处理/组矿机   [10] 自动更新开关 / Token"
-  echo "      [11] 灵活资金决策     [12] 保存并退出"
-  echo "      [13] FTS自动买入      [14] FTS自动卖出"
-  echo "      [15] 授权额度       [16] 网页合约同步"
-  echo "      [17] 每日场次限制"
-  echo "      [18] 浏览器自动化     [19] 验证码兜底"
-  echo "      [20] 子币 / FStar（星辰计划）"
-  echo "      [0] 不保存退出"
+  echo "  ── 设置分类 ────────────────────────────────────────"
+  echo "    [1] 账号管理      查看 / 添加 / 删除账号、单账号场次限制"
+  echo "    [2] 入场与房间    V9 房间 / 抢位区间 / 延迟 / 每日场次限制"
+  echo "    [3] 子币 FStar    FStar 开关 / 房间 / 每日上限"
+  echo "    [4] 资金与授权    授权额度 / 灵活资金 / 最低 BNB"
+  echo "    [5] 市场与领取    FTS 自动买卖 / 领取间隔 / 中奖处理 / 组矿机"
+  echo "    [6] 网站与自动化  网站地址与探测 / 网页同步 / 浏览器·扩展 / 验证码 / 自动更新·Token"
+  echo "    [7] 手续费 / Gas"
+  echo "    [8] 恢复默认值"
+  echo "    [9] 保存并退出"
+  echo "    [0] 不保存退出"
   echo "  ────────────────────────────────────────────────────"
+}
+
+wiz_menu_accounts() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 账号管理 ----"
+    wiz_accounts_list
+    echo "    ────────────────────────────────────────────────"
+    echo "      [1] 添加账号        [2] 删除单个账号"
+    echo "      [3] 清空全部重录    [4] 单账号每日场次限制"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_add_account ;;
+      2) wiz_delete_account ;;
+      3) wiz_clear_accounts ;;
+      4) wiz_edit_account_limit ;;
+      0) return ;;
+    esac
+  done
+}
+
+wiz_menu_entry() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 入场与房间 (V9 母币) ----"
+    echo "      [1] 参与房间       : $(wiz_rooms_text)"
+    echo "      [2] 抢位人数区间   : ${WIZ_MIN} ~ ${WIZ_MAX} 人"
+    echo "      [3] 抢单延迟       : ${WIZ_DELAY} ms"
+    echo "      [4] 每日场次限制   : $(wiz_daily_text)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_edit_rooms ;;
+      2) wiz_edit_range ;;
+      3) wiz_edit_delay ;;
+      4) wiz_edit_daily ;;
+      0) return ;;
+    esac
+  done
+}
+
+wiz_menu_fstar() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 子币 FStar（星辰计划） ----"
+    echo "      与 V9 母币同一份脚本同时参与，共用浏览器/环境/验证码/抢位/领取/灵活资金。"
+    echo "      子币网站、队列合约与许可 API 由 [6] 网站地址自动探测，不需要也不能手填。"
+    echo "      [1] FStar 同时入场 : $(wiz_onoff "$WIZ_FSTAR_ENABLED")"
+    echo "      [2] FStar 房间     : ${WIZ_FSTAR_ROOMS:-0,1,2}（0/1/2: 门票 3/10/30 FTS）"
+    echo "      [3] FStar 每日场次 : $(wiz_fstar_daily_text)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_ask_bool "启用 FStar 子币同时入场?" "$WIZ_FSTAR_ENABLED"; WIZ_FSTAR_ENABLED="$REPLY" ;;
+      2) wiz_edit_fstar_rooms ;;
+      3) wiz_edit_fstar_daily ;;
+      0) return ;;
+    esac
+  done
+}
+
+wiz_menu_funds() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 资金与授权 ----"
+    echo "      [1] 授权额度     : $(wiz_approve_text)"
+    echo "      [2] 灵活资金决策 : $(wiz_flex_text)"
+    echo "      [3] 最低 BNB     : ${WIZ_BNB}"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_edit_approve ;;
+      2) wiz_edit_flex ;;
+      3) wiz_edit_bnb ;;
+      0) return ;;
+    esac
+  done
+}
+
+wiz_menu_market() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 市场与领取 ----"
+    echo "      [1] FTS 自动买入 : $(wiz_buy_text)"
+    echo "      [2] FTS 自动卖出 : $(wiz_sell_text)"
+    echo "      [3] 领取间隔     : ${WIZ_CLAIM} 秒（退款/空投/中奖额度/FStar 领取）"
+    echo "      [4] 中奖处理     : $(wiz_claimwin_text)"
+    echo "      [5] 组矿机       : $(wiz_miner_text)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_edit_buy ;;
+      2) wiz_edit_sell ;;
+      3) wiz_edit_claim ;;
+      4) wiz_edit_claimwin ;;
+      5) wiz_edit_miner ;;
+      0) return ;;
+    esac
+  done
+}
+
+wiz_menu_site() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 网站与自动化 ----"
+    echo "      [1] 网站地址与探测 : $(wiz_site_text)"
+    echo "      [2] 网页合约同步   : $(wiz_web_text)"
+    echo "      [3] 浏览器 / 扩展  : $(wiz_browser_text) · 扩展 $(wiz_extension_text)"
+    echo "      [4] 验证码自动识别 : $(wiz_captcha_text)"
+    echo "      [5] 自动更新/Token : $(wiz_update_text)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_edit_site ;;
+      2) wiz_edit_web ;;
+      3) wiz_edit_browser ;;
+      4) wiz_edit_captcha ;;
+      5) wiz_edit_update ;;
+      0) return ;;
+    esac
+  done
 }
 
 wizard_main() {
@@ -1540,26 +1791,15 @@ wizard_main() {
     wiz_menu
     read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
     case "$ch" in
-      1) wiz_edit_rooms ;;
-      2) wiz_edit_range ;;
-      3) wiz_edit_delay ;;
-      4) wiz_edit_gas ;;
-      5) wiz_edit_claim ;;
-      6) wiz_edit_bnb ;;
-      7) wiz_accounts ;;
+      1) wiz_menu_accounts ;;
+      2) wiz_menu_entry ;;
+      3) wiz_menu_fstar ;;
+      4) wiz_menu_funds ;;
+      5) wiz_menu_market ;;
+      6) wiz_menu_site ;;
+      7) wiz_edit_gas ;;
       8) wiz_defaults ;;
-      9) wiz_edit_miner ;;
-      10) wiz_edit_update ;;
-      11) wiz_edit_flex ;;
-      13) wiz_edit_buy ;;
-      14) wiz_edit_sell ;;
-      15) wiz_edit_approve ;;
-      16) wiz_edit_web ;;
-      17) wiz_edit_daily ;;
-      18) wiz_edit_browser ;;
-      19) wiz_edit_captcha ;;
-      20) wiz_edit_fstar ;;
-      12) if wiz_commit; then return 0; fi ;;
+      9) if wiz_commit; then return 0; fi ;;
       0) echo ""; echo "  已退出，未做任何修改"; return 1 ;;
       *) ;;
     esac
@@ -1568,7 +1808,7 @@ wizard_main() {
 
 # ---- 进入引导页 ----
 if [ "$DO_INIT" = 1 ] || [ "$DO_WIZARD" = 1 ] || [ ! -f wallets.json ]; then
-  echo -e "\e[33m[3/5] 配置向导...\e[0m"
+  echo -e "\e[33m[3/8] 配置向导...\e[0m"
   if [ ! -t 0 ] && [ "${FTS_ALLOW_PIPE_INIT:-0}" != "1" ]; then
     die "配置向导需要交互式终端。请在终端里直接执行: bash autofts.sh --init"
   fi
@@ -1576,7 +1816,7 @@ if [ "$DO_INIT" = 1 ] || [ "$DO_WIZARD" = 1 ] || [ ! -f wallets.json ]; then
     echo ""
     ok_msg "配置已保存到 config.json（账号在 wallets.json）"
     echo "  当前设置: 房间=$(wiz_rooms_text) 抢位=${WIZ_MIN}~${WIZ_MAX} 延迟=${WIZ_DELAY}ms 手续费=$(wiz_gas_text)"
-    # 自动加密: 设了 FTS_WALLET_PASSWORD 就加密，没设就跳过(不阻断)
+    # 自动加密: 明文 wallets.json 自动加密(v2, secret.key)；旧版密码加密需设一次 FTS_WALLET_PASSWORD 迁移
     node core.js autoencrypt
     echo ""
     echo "下一步建议(按顺序):"
@@ -1588,27 +1828,10 @@ if [ "$DO_INIT" = 1 ] || [ "$DO_WIZARD" = 1 ] || [ ! -f wallets.json ]; then
   exit 0
 fi
 
-node -e '
-  const fs=require("fs");
-  let d;
-  try { d = JSON.parse(fs.readFileSync("wallets.json","utf8")); }
-  catch (e) { console.error("wallets.json 不是合法的 JSON: " + e.message); process.exit(1); }
-  // 加密钱包没有明文 wallets 字段: 外壳无法在这里数账号，交给 core.js 用
-  // FTS_WALLET_PASSWORD 解密后再做同样的校验，别在这里 die 掉。
-  if (d && d.encrypted === true) {
-    if (!process.env.FTS_WALLET_PASSWORD) {
-      console.error("wallets.json 已加密，但未设置 FTS_WALLET_PASSWORD，引擎将无法解密");
-      process.exit(1);
-    }
-    console.log("钱包已加密，账号校验交由引擎解密后进行");
-    process.exit(0);
-  }
-  if(!d || !Array.isArray(d.wallets) || d.wallets.length===0){ console.error("wallets.json 中没有账号"); process.exit(1); }
-  console.log(`已加载 ${d.wallets.length} 个账号配置`);
-' || die "wallets.json 无效/无账号，请执行 --init；加密钱包请设置 FTS_WALLET_PASSWORD"
+node core.js wadmin check || die "wallets.json 无效/无账号，请执行 --init（旧版密码加密的 wallets.json 可设一次 FTS_WALLET_PASSWORD 启动自动迁移，或在向导里清空重录）"
 
 # ==============================================================
-echo -e "\e[33m[4/5] 设备保活...\e[0m"
+echo -e "\e[33m[4/8] 设备保活...\e[0m"
 # 只有真正要长时间运行的模式才拿唤醒锁；selftest/短期任务不拿，避免白耗电
 case "$MODE" in
   run|dry-run) acquire_wake ;;
@@ -1616,7 +1839,7 @@ case "$MODE" in
 esac
 
 # ==============================================================
-echo -e "\e[33m[5/5] 启动引擎 (模式: $MODE)...\e[0m"
+echo -e "\e[33m[5/8] 启动引擎 (模式: $MODE)...\e[0m"
 echo "--------------------------------------------------------"
 
 if [ "$MODE" = "selftest" ]; then

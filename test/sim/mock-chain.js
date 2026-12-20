@@ -40,6 +40,9 @@ const ADDR = {
   MARKET: '0xC9D3812ed8860c9A9B282626C52E1f93Db1F8075',
   PAIR: '0x8f5bEC297be70136fCfff412150e0f8ADe8e4Bf3',
   TOKEN: '0xe27023ef180541ce8dce4f507c7914b1f59fd96c',
+  // v1.11.0: PancakeSwap V2 Router(官网 claimWin 最小输出报价 getAmountsOut) + FStar 推荐关系适配器
+  ROUTER: '0x10ED43C718714eb63d5aA57B78B54704E256024E',
+  FSTAR_ADAPTER: '0x61773098E9aF2e1a979bF30eCf83dB2915BC48c6',
   ZERO: '0x0000000000000000000000000000000000000000'
 };
 
@@ -73,7 +76,10 @@ const V9_QUEUE_ABI = [
   'function pendingQuotaUsd(address) view returns (uint256)',
   'function quotaMigrated(address) view returns (bool)',
   'function roomCount() view returns (uint8)',
-  'function referrerOfV2(address) view returns (address)'
+  'function referrerOfV2(address) view returns (address)',
+  // v1.11.0: claimWin 最小输出(协议下限 + 路由报价)
+  'function winClaimFloorFts(uint8 room) view returns (uint256)',
+  'function router() view returns (address)'
 ];
 // FStar 子币队列 ABI（官网 /fstar/ bundle：enterQueueWithPermit 3 参数，无 referrer）
 const FSTAR_QUEUE_ABI = [
@@ -87,7 +93,15 @@ const FSTAR_QUEUE_ABI = [
   'function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
   'function claimRefundOnly(uint8 room, uint256 roundId)',
   'function claimRefundAndAirdrop(uint8 room, uint256 roundId)',
-  'function claimWin(uint8 room, uint256 roundId, uint256 minFstarBought)'
+  'function claimWin(uint8 room, uint256 roundId, uint256 minFstarBought)',
+  // v1.11.0: claimWin 最小输出(官网同款: buybackBps → router.getAmountsOut(FTS→FSTAR) 减滑点)
+  'function buybackBps() view returns (uint256)',
+  'function router() view returns (address)'
+];
+const ROUTER_ABI = ['function getAmountsOut(uint256 amountIn, address[] path) view returns (uint256[] amounts)'];
+const REFERRAL_ADAPTER_ABI = [
+  'function referrerOf(address user) view returns (address)',
+  'function directCountOf(address user) view returns (uint256)'
 ];
 const RISK_ABI = ['function circuitTripped() view returns (bool)'];
 const USDT_ABI = [
@@ -133,7 +147,9 @@ const IF = {
   miningV8: new Interface(MINING_V8_ABI),
   miningLegacy: new Interface(MINING_LEGACY_ABI),
   market: new Interface(MARKET_ABI),
-  pair: new Interface(PAIR_ABI)
+  pair: new Interface(PAIR_ABI),
+  router: new Interface(ROUTER_ABI),
+  adapter: new Interface(REFERRAL_ADAPTER_ABI)
 };
 const coder = AbiCoder.defaultAbiCoder();
 const lc = a => String(a).toLowerCase();
@@ -154,7 +170,10 @@ const CODE = {
   [lc(ADDR.LEGACY_MINING)]: fakeCode(IF.miningLegacy),
   [lc(ADDR.MARKET)]: fakeCode(IF.market),
   [lc(ADDR.PAIR)]: fakeCode(IF.pair),
-  [lc(ADDR.TOKEN)]: fakeCode(IF.usdt)
+  [lc(ADDR.TOKEN)]: fakeCode(IF.usdt),
+  [lc(ADDR.FSTAR_TOKEN)]: fakeCode(IF.usdt),
+  [lc(ADDR.ROUTER)]: fakeCode(IF.router),
+  [lc(ADDR.FSTAR_ADAPTER)]: fakeCode(IF.adapter)
 };
 
 // ---------- 许可签名口径（模拟后端签名者 ↔ 模拟链上合约校验） ----------
@@ -223,18 +242,41 @@ class World {
     this.fstarCurrentRound = { 0: 0, 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
     this.fstarRounds = new Map();                       // 'room:r' -> {state, entryCount, startTime, deadline, winners[]}
     this.fstarJoined = new Set();
-    this.fstarClaimed = new Set();
+    this.fstarClaimed = new Set();            // 兼容旧字段: 任一领取(退款/中奖)记录
+    this.fstarRefundClaimed = new Set();      // v1.11.0: 退款/返利已领
+    this.fstarWinClaimed = new Set();         // v1.11.0: 中奖奖励已领
+    // ---- v1.11.0: claimWin 最小输出报价 / 授权行为注入 / 推荐关系适配器 ----
+    this.v9ClaimFloor = { 0: 0n, 1: 0n, 2: 0n };   // winClaimFloorFts(room) 协议下限
+    this.fstarBuybackBps = 6000n;                  // FStar buybackBps()
+    this.v9Router = ADDR.ROUTER;                   // V9 queue.router()
+    this.fstarRouter = ADDR.ROUTER;                // FStar queue.router()
+    this.fstarPrice = 50n;                         // 模拟报价: 1 FTS = 50 FSTAR
+    this.approveRejectInfinite = new Set();        // 这些代币地址拒绝 MaxUint256 无限授权(触发回落官网金额)
+    this.approveRejectAll = new Set();             // 这些代币地址拒绝一切授权
+    this.adapterReferrers = new Map();             // FStar referralAdapter.referrerOf 独立映射(不设则回落到 referrers)
   }
   acct(addr) {
     const k = lc(addr);
-    if (!this.accounts.has(k)) this.accounts.set(k, { bnb: 0n, usdt: 0n, fts: 0n, nonce: 0, unmined: new Map() });
+    if (!this.accounts.has(k)) this.accounts.set(k, { bnb: 0n, usdt: 0n, fts: 0n, fstar: 0n, nonce: 0, unmined: new Map() });
     return this.accounts.get(k);
   }
-  fund(addr, { bnb, usdt, fts }) {
+  fund(addr, { bnb, usdt, fts, fstar }) {
     const a = this.acct(addr);
     if (bnb !== undefined) a.bnb = typeof bnb === 'bigint' ? bnb : parseEther(String(bnb));
     if (usdt !== undefined) a.usdt = typeof usdt === 'bigint' ? usdt : parseUnits(String(usdt), 18);
     if (fts !== undefined) a.fts = typeof fts === 'bigint' ? fts : parseUnits(String(fts), 18);
+    if (fstar !== undefined) a.fstar = typeof fstar === 'bigint' ? fstar : parseUnits(String(fstar), 18);
+  }
+  // 路由报价(简化版: 不扣手续费): USDT↔FTS 走 FTS/USDT 池储备, FTS↔FSTAR 走 fstarPrice
+  quoteHop(amountIn, from, to) {
+    from = lc(from); to = lc(to);
+    const amt = BigInt(amountIn);
+    const fts = lc(ADDR.FSTAR_FTS), usdt = lc(ADDR.USDT), fstar = lc(ADDR.FSTAR_TOKEN);
+    if (from === usdt && to === fts) return (amt * this.pair.r0) / this.pair.r1;
+    if (from === fts && to === usdt) return (amt * this.pair.r1) / this.pair.r0;
+    if (from === fts && to === fstar) return amt * this.fstarPrice;
+    if (from === fstar && to === fts) return amt / this.fstarPrice;
+    return null;
   }
   setAllowance(owner, spender, amt) { this.allowance.set(lc(owner) + '|' + lc(spender), amt); }
   getAllowance(owner, spender) { return this.allowance.get(lc(owner) + '|' + lc(spender)) || 0n; }
@@ -325,32 +367,65 @@ class World {
     }
     let parsed = null;
     const tryParse = (i) => { try { return i.parseTransaction({ data, value: value || 0n }); } catch (e) { return null; } };
-    if (to === lc(ADDR.USDT) || to === lc(ADDR.TOKEN) || to === lc(ADDR.FSTAR_FTS)) {
+    if (to === lc(ADDR.USDT) || to === lc(ADDR.TOKEN) || to === lc(ADDR.FSTAR_FTS) || to === lc(ADDR.FSTAR_TOKEN)) {
       const isFts = to === lc(ADDR.TOKEN) || to === lc(ADDR.FSTAR_FTS);
+      const isFstarTok = to === lc(ADDR.FSTAR_TOKEN);
+      const balOf = a => (isFts ? a.fts : isFstarTok ? (a.fstar || 0n) : a.usdt);
       parsed = tryParse(IF.usdt);
       if (!parsed) return fail('unknown selector');
       const fn = parsed.name, args = parsed.args;
       if (fn === 'decimals') return okR(coder.encode(['uint8'], [18]));
-      if (fn === 'symbol') return okR(coder.encode(['string'], [isFts ? 'FTS' : 'Tether USD']));
+      if (fn === 'symbol') return okR(coder.encode(['string'], [isFts ? 'FTS' : isFstarTok ? 'FSTAR' : 'Tether USD']));
       if (fn === 'balanceOf') {
         const a = this.acct(args[0]);
-        return okR(coder.encode(['uint256'], [isFts ? a.fts : a.usdt]));
+        return okR(coder.encode(['uint256'], [balOf(a)]));
       }
       if (fn === 'allowance') return okR(coder.encode(['uint256'], [this.getAllowance(args[0], args[1])]));
       if (fn === 'approve') {
-        if (apply) this.setAllowance(from, args[0], BigInt(args[1]));
+        const amt = BigInt(args[1]);
+        if (this.approveRejectAll.has(to)) return fail('ERC20: approval disabled');
+        if (amt === ((1n << 256n) - 1n) && this.approveRejectInfinite.has(to)) return fail('ERC20: infinite approval not allowed');
+        if (apply) this.setAllowance(from, args[0], amt);
         return okR(coder.encode(['bool'], [true]));
       }
       if (fn === 'transfer') {
         const amt = BigInt(args[1]); const src = this.acct(from); const dst = this.acct(args[0]);
-        const bal = isFts ? src.fts : src.usdt;
-        if (bal < amt) return fail('transfer amount exceeds balance');
+        if (balOf(src) < amt) return fail('transfer amount exceeds balance');
         if (apply) {
           if (isFts) { src.fts -= amt; dst.fts += amt; }
+          else if (isFstarTok) { src.fstar -= amt; dst.fstar += amt; }
           else { src.usdt -= amt; dst.usdt += amt; }
         }
         return okR(coder.encode(['bool'], [true]));
       }
+      return fail('unknown fn');
+    }
+    // ---- v1.11.0: DEX Router(getAmountsOut 报价) ----
+    if (to === lc(ADDR.ROUTER)) {
+      parsed = tryParse(IF.router);
+      if (!parsed) return fail('unknown selector');
+      if (parsed.name === 'getAmountsOut') {
+        const amt = BigInt(parsed.args[0]);
+        const path = Array.from(parsed.args[1] || []).map(String);
+        if (path.length < 2) return fail('Router: INVALID_PATH');
+        const amounts = [amt];
+        let out = amt;
+        for (let i = 0; i < path.length - 1; i++) {
+          const next = this.quoteHop(out, path[i], path[i + 1]);
+          if (next === null) return fail('Router: INVALID_PATH');
+          out = next; amounts.push(out);
+        }
+        return okR(coder.encode(['uint256[]'], [amounts]));
+      }
+      return fail('unknown fn');
+    }
+    // ---- v1.11.0: FStar 推荐关系适配器 ----
+    if (to === lc(ADDR.FSTAR_ADAPTER)) {
+      parsed = tryParse(IF.adapter);
+      if (!parsed) return fail('unknown selector');
+      const user = lc(parsed.args[0]);
+      if (parsed.name === 'referrerOf') return okR(coder.encode(['address'], [this.adapterReferrers.get(user) || this.referrers.get(user) || ADDR.ZERO]));
+      if (parsed.name === 'directCountOf') return okR(coder.encode(['uint256'], [0n]));
       return fail('unknown fn');
     }
     // ---- 风控合约（V9 / FStar） ----
@@ -369,7 +444,7 @@ class World {
       if (!parsed) return fail('unknown selector');
       const fn = parsed.name, args = parsed.args;
       if (fn === 'roomCount') return okR(coder.encode(['uint8'], [3]));
-      const room = Number(args[0]);
+      const room = args.length > 0 ? Number(args[0]) : NaN;   // router()/buybackBps() 等无参函数
       const rc = this.rooms[room];
       const curRound = () => Number(this.currentRound[room]) || 0;
       if (fn === 'expectedRound' || fn === 'currentRound') return okR(coder.encode(['uint256'], [BigInt(curRound())]));
@@ -390,6 +465,9 @@ class World {
       if (fn === 'referrerOfV2') return okR(coder.encode(['address'], [this.referrers.get(lc(args[0])) || ADDR.ZERO]));
       if (fn === 'quotaMigrated') return okR(coder.encode(['bool'], [false]));
       if (fn === 'pendingQuotaUsd') return okR(coder.encode(['uint256'], [this.quota.get(lc(args[0])) || 0n]));
+      // v1.11.0: claimWin 最小输出报价来源
+      if (fn === 'winClaimFloorFts') return okR(coder.encode(['uint256'], [this.v9ClaimFloor[room] || 0n]));
+      if (fn === 'router') return okR(coder.encode(['address'], [this.v9Router || ADDR.ZERO]));
       if (fn === 'formLP') {
         if (!rc) return fail('QueueV9: room not configured');
         const q = this.quota.get(lc(from)) || 0n;
@@ -468,7 +546,7 @@ class World {
       parsed = tryParse(IF.fstarQueue);
       if (!parsed) return fail('unknown selector');
       const fn = parsed.name, args = parsed.args;
-      const room = Number(args[0]);
+      const room = args.length > 0 ? Number(args[0]) : NaN;   // buybackBps()/router() 等无参函数
       const rc = this.fstarRooms[room];
       const curRound = () => Number(this.fstarCurrentRound[room]) || 0;
       const dayOf = (c) => (c && c.todayRoundsDay != null ? c.todayRoundsDay : dayKeyCn());
@@ -493,13 +571,16 @@ class World {
         return okR(coder.encode(['uint8', 'uint256', 'uint256', 'uint256', 'uint256', 'address[]'],
           [rd.state, rd.entryCount, rd.startTime, rd.vrfRequestId || 0n, rd.winnerClaimDeadline || 0n, rd.winners]));
       }
+      // v1.11.0: claimWin 最小输出报价来源
+      if (fn === 'buybackBps') return okR(coder.encode(['uint256'], [this.fstarBuybackBps]));
+      if (fn === 'router') return okR(coder.encode(['address'], [this.fstarRouter || ADDR.ZERO]));
       if (fn === 'getUserRoundStatus') {
         const r = Number(args[1]); const user = lc(args[2]);
         const rd = this.fstarRound(room, r);
         const ck = user + ':' + room + ':' + r;
         const isWinner = Boolean(rd && rd.winners.includes(user));
         return okR(coder.encode(['bool', 'bool', 'bool', 'bool'],
-          [this.fstarJoined.has(ck), isWinner, this.fstarClaimed.has(ck), this.fstarClaimed.has(ck)]));
+          [this.fstarJoined.has(ck), isWinner, this.fstarRefundClaimed.has(ck), this.fstarWinClaimed.has(ck)]));
       }
       if (fn === 'enterQueueWithPermit') {
         const pm = args[1]; const sig = args[2];
@@ -532,22 +613,37 @@ class World {
         if (!rd) return fail('FstarQueue: not in round');
         const ck = lc(from) + ':' + room + ':' + r;
         if (!this.fstarJoined.has(ck)) return fail('FstarQueue: not in round');
-        if (this.fstarClaimed.has(ck)) return fail('FstarQueue: already claimed');
+        if (this.fstarRefundClaimed.has(ck) || this.fstarWinClaimed.has(ck)) return fail('FstarQueue: already claimed');
         if (rd.winners.includes(lc(from))) return fail('FstarQueue: not eligible');
+        if (this.transientClaims.has('fstar:' + room + ':' + r)) return fail('FstarQueue: please wait');
         if (fn === 'claimRefundAndAirdrop' && rd.state === 3) return fail('FstarQueue: not refunding');
-        if (rd.state === 0) return fail('FstarQueue: not settled');
-        if (apply) { this.fstarClaimed.add(ck); this.acct(from).fts += rc.ticketFts; }
+        if (rd.state !== 2 && rd.state !== 3) return fail('FstarQueue: not settled');
+        if (apply) {
+          this.fstarRefundClaimed.add(ck); this.fstarClaimed.add(ck);
+          this.acct(from).fts += rc.ticketFts;
+          this.acct(from).fstar = (this.acct(from).fstar || 0n) + (rc.airdrop || 0n);
+        }
         return okR();
       }
       if (fn === 'claimWin') {
         const r = Number(args[1]);
+        const minOut = BigInt(args[2] || 0n);
         const rd = this.fstarRound(room, r);
         if (!rd) return fail('FstarQueue: not in round');
         const ck = lc(from) + ':' + room + ':' + r;
         if (!rd.winners.includes(lc(from))) return fail('FstarQueue: not winner');
-        if (this.fstarClaimed.has(ck)) return fail('FstarQueue: already claimed');
+        if (this.fstarWinClaimed.has(ck) || this.fstarRefundClaimed.has(ck)) return fail('FstarQueue: already claimed');
+        if (this.transientClaims.has('fstar:' + room + ':' + r)) return fail('FstarQueue: please wait');
         if (rd.state !== 2) return fail('FstarQueue: not settled');
-        if (apply) this.fstarClaimed.add(ck);
+        if (rd.winnerClaimDeadline && rd.winnerClaimDeadline > 0n && BigInt(Math.floor(Date.now() / 1000)) > rd.winnerClaimDeadline) return fail('FstarQueue: claim window closed');
+        // 模拟 buyback 报价: ticketFts × buybackBps / 10000 → FTS→FSTAR 兑换; minFstarBought 高于可买数量则滑点 revert
+        const ftsIn = (rc.ticketFts * this.fstarBuybackBps) / 10000n;
+        const out = ftsIn * this.fstarPrice;
+        if (minOut > out) return fail('FstarQueue: slippage too high');
+        if (apply) {
+          this.fstarWinClaimed.add(ck); this.fstarClaimed.add(ck);
+          this.acct(from).fstar = (this.acct(from).fstar || 0n) + out;
+        }
         return okR();
       }
       return fail('unknown fn');
@@ -809,17 +905,39 @@ class World {
 const CAPTCHA_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
 class MockPermitApi {
-  constructor(world, { captcha = null } = {}) {
+  constructor(world, { captcha = null, raceSessions = 0, expireSessionOnPermit = 0, permitDelayMs = 0 } = {}) {
     this.world = world;
     // captcha 配置: null=不需要验证码；{ answer:'ABCD', mode:'always'|'after', after:N }
     this.captcha = captcha;
+    // v1.11.0 并发/故障注入:
+    //   raceSessions: 接下来 N 次 /session 模拟"被别的浏览器/页面抢先重新登录覆盖挑战" → 401 BAD_LOGIN_SIGNATURE
+    //   expireSessionOnPermit: 接下来 N 次 /permit 模拟会话过期 → 401 SESSION_EXPIRED(需重新登录)
+    //   permitDelayMs: /permit 响应延迟(用于验证 V9/FStar 并行入场: 两路许可请求同时在飞)
+    this.raceLeft = Number(raceSessions) || 0;
+    this.expireOnPermitLeft = Number(expireSessionOnPermit) || 0;
+    this.permitDelayMs = Number(permitDelayMs) || 0;
     this.server = null;
     this.url = null;
     this.sessions = new Map();      // token -> {channel, wallet, expiresAt}
-    this.challenges = new Map();    // channel|wallet -> {nonce, message, expiresAt, used}
+    this.challengeHistory = new Map(); // channel|wallet -> [{message, expiresAt, used, superseded}] (最新在末尾)
     this.captchas = new Map();      // id -> {channel, wallet, room, answer, used}
     this.seq = 0;
-    this.stats = { challenges: 0, sessions: 0, permits: 0, refreshes: 0, captchaRequired: 0, captchaFailed: 0, expired: 0, requests: [] };
+    this.stats = {
+      challenges: 0, sessions: 0, permits: 0, refreshes: 0, captchaRequired: 0, captchaFailed: 0, expired: 0,
+      races: 0, sessionExpired: 0, badLoginSignature: 0,
+      inflightPermits: 0, peakConcurrentPermits: 0,
+      requests: []
+    };
+  }
+  _pushChallenge(channel, wallet, message, expiresAt) {
+    const key = channel + '|' + wallet;
+    const list = this.challengeHistory.get(key) || [];
+    for (const c of list) c.superseded = true;       // 新挑战使旧挑战失效(与生产一致)
+    const rec = { message, expiresAt, used: false, superseded: false };
+    list.push(rec);
+    while (list.length > 6) list.shift();
+    this.challengeHistory.set(key, list);
+    return rec;
   }
   base(channel) { return this.url + (channel === 'fstar' ? '/api/fstar-permit' : '/api/entry-permit'); }
   _newCaptcha(channel, wallet, room) {
@@ -842,8 +960,14 @@ class MockPermitApi {
       req.on('data', c => raw += c);
       req.on('end', async () => {
         let out;
+        const isPermit = /\/permit$/.test(String(req.url || '').split('?')[0]);
+        if (isPermit) {
+          this.stats.inflightPermits++;
+          this.stats.peakConcurrentPermits = Math.max(this.stats.peakConcurrentPermits, this.stats.inflightPermits);
+        }
         try { out = await this._route(req, raw); }
         catch (e) { out = { status: 500, body: { error: 'INTERNAL', message: String(e && e.message || e) } }; }
+        finally { if (isPermit) this.stats.inflightPermits = Math.max(0, this.stats.inflightPermits - 1); }
         try {
           res.writeHead(out.status, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify(out.body));
@@ -886,19 +1010,36 @@ class MockPermitApi {
         ? `FStar 入场许可登录\n钱包：${wallet}\nNonce：${nonce}\n只验证钱包登录，不授权代币、不发起交易。`
         : `FTS V9.1 许可登录\n钱包：${wallet}\nNonce：${nonce}\n只验证钱包登录，不授权代币、不发起交易。`;
       const expiresAt = nowMs + 5 * 60 * 1000;
-      this.challenges.set(channel + '|' + walletOf(wallet), { nonce, message, expiresAt, used: false, wallet: walletOf(wallet) });
+      this._pushChallenge(channel, walletOf(wallet), message, expiresAt);
       return json(200, { wallet, message, expiresAt });
     }
 
     if (action === '/session') {
       const wallet = walletOf(body.wallet);
       if (!/^0x[0-9a-f]{40}$/.test(wallet)) return json(400, { error: 'BAD_WALLET', message: '钱包地址无效' });
-      const ch = this.challenges.get(channel + '|' + wallet);
-      if (!ch || ch.used || nowMs > ch.expiresAt) return json(401, { error: 'CHALLENGE_EXPIRED', message: '登录挑战已过期' });
-      let rec = null;
-      try { rec = verifyMessage(ch.message, String(body.signature || '')); } catch (e) { rec = null; }
-      if (!rec || lc(rec) !== wallet) return json(401, { error: 'INVALID_SIGNATURE', message: '签名校验失败' });
-      ch.used = true;   // 一次性挑战：重放同一个签名 → CHALLENGE_EXPIRED（与真实生产探测一致）
+      // 并发登录覆盖: 另一个浏览器/页面抢先请求了 /challenge → 本次提交的旧签名失效(生产实测 BAD_LOGIN_SIGNATURE)
+      if (this.raceLeft > 0) {
+        this.raceLeft--;
+        this.stats.races++;
+        const nonce = crypto.randomBytes(8).toString('hex');
+        const raceMsg = channel === 'fstar'
+          ? `FStar 入场许可登录\n钱包：${body.wallet}\nNonce：${nonce}\n只验证钱包登录，不授权代币、不发起交易。`
+          : `FTS V9.1 许可登录\n钱包：${body.wallet}\nNonce：${nonce}\n只验证钱包登录，不授权代币、不发起交易。`;
+        this._pushChallenge(channel, wallet, raceMsg, nowMs + 5 * 60 * 1000);   // 旧挑战被标记 superseded
+      }
+      const sig = String(body.signature || '');
+      const list = this.challengeHistory.get(channel + '|' + wallet) || [];
+      let matched = null;
+      for (let i = list.length - 1; i >= 0; i--) {
+        let rec = null;
+        try { rec = verifyMessage(list[i].message, sig); } catch (e) { rec = null; }
+        if (rec && lc(rec) === wallet) { matched = list[i]; break; }
+      }
+      if (!matched) return json(401, { error: 'INVALID_SIGNATURE', message: '签名校验失败' });
+      if (matched.used) return json(401, { error: 'CHALLENGE_EXPIRED', message: '登录挑战已过期' });
+      if (matched.superseded) { this.stats.badLoginSignature++; return json(401, { error: 'BAD_LOGIN_SIGNATURE', message: '登录签名对应的挑战已被新的登录覆盖' }); }
+      if (nowMs > matched.expiresAt) return json(401, { error: 'CHALLENGE_EXPIRED', message: '登录挑战已过期' });
+      matched.used = true;   // 一次性挑战：重放同一个签名 → CHALLENGE_EXPIRED（与真实生产探测一致）
       this.stats.sessions++;
       const token = 'tok_' + crypto.randomBytes(16).toString('hex');
       // V9 返回毫秒；FStar 返回秒（验证引擎的 expiresAt 归一化）
@@ -927,6 +1068,12 @@ class MockPermitApi {
     }
 
     if (action === '/permit') {
+      if (this.permitDelayMs > 0) await new Promise(r => setTimeout(r, this.permitDelayMs));
+      if (this.expireOnPermitLeft > 0) {
+        this.expireOnPermitLeft--; this.stats.sessionExpired++;
+        this.sessions.delete(token);
+        return json(401, { error: 'SESSION_EXPIRED', message: '登录已过期，请重新连接钱包' });
+      }
       const room = Number(body.room);
       if (!Number.isInteger(room) || room < 0 || room > 255) return json(400, { error: 'BAD_ROOM', message: '房间无效' });
       const cfg = channel === 'fstar' ? this.world.fstarRooms[room] : this.world.rooms[room];
@@ -980,6 +1127,48 @@ class MockPermitApi {
     }
 
     return json(404, { error: 'not_found', message: 'not found' });
+  }
+}
+
+// ---------- 模拟官网站点(用于推荐关系绑定 API / 网页探测等场景) ----------
+// GET /api/game-stats/bindings/user/<addr> → { bound:true, referrer } 或 { bound:false }
+class MockSite {
+  constructor({ pages = {}, bindings = {} } = {}) {
+    this.pages = Object.assign({}, pages);
+    this.bindings = new Map(Object.entries(bindings).map(([k, v]) => [lc(k), v]));
+    this.server = null;
+    this.url = null;
+    this.stats = { requests: [] };
+  }
+  setBinding(addr, referrer) { this.bindings.set(lc(addr), referrer); }
+  async listen() {
+    this.server = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      this.stats.requests.push({ method: req.method, path: u.pathname });
+      const m = /^\/api\/game-stats\/bindings\/user\/(0x[0-9a-fA-F]{40})$/.exec(u.pathname);
+      if (m) {
+        const ref = this.bindings.get(lc(m[1]));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(ref ? { bound: true, referrer: ref } : { bound: false }));
+        return;
+      }
+      const p = this.pages[u.pathname];
+      if (p !== undefined) {
+        res.writeHead(200, { 'Content-Type': /\.js$/.test(u.pathname) ? 'application/javascript' : 'text/html; charset=utf-8' });
+        res.end(typeof p === 'function' ? p(req) : p);
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'text/plain' });
+      res.end('not found');
+    });
+    await new Promise(r => this.server.listen(0, '127.0.0.1', r));
+    this.url = 'http://127.0.0.1:' + this.server.address().port;
+    return this;
+  }
+  async close() {
+    try { this.server && this.server.closeAllConnections && this.server.closeAllConnections(); } catch (e) { }
+    if (this.server) await new Promise(r => { const t = setTimeout(r, 1500); try { this.server.close(() => { clearTimeout(t); r(); }); } catch (e) { clearTimeout(t); r(); } });
+    this.server = null;
   }
 }
 
@@ -1185,6 +1374,6 @@ class MockNode {
 function injectCode(addr, code) { CODE[lc(addr)] = code || '0x608060'; }
 
 module.exports = {
-  World, MockNode, MockPermitApi, ADDR, IF, coder, revertData, lc, hex, injectCode, CODE,
+  World, MockNode, MockPermitApi, MockSite, ADDR, IF, coder, revertData, lc, hex, injectCode, CODE,
   permitDigest, permitKey, dayKeyCn
 };

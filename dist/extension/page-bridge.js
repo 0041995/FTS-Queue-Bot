@@ -21,7 +21,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.10.0';
+  const VERSION = '1.11.0';
   const REQUEST_SOURCE = 'fatris-ext:request';
   const RESPONSE_SOURCE = 'fatris-ext:response';
   const STATE_SOURCE = 'fatris-ext:state';

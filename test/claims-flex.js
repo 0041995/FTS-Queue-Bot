@@ -142,6 +142,13 @@ const mkRevert = (msg) => ({
           return a && a.usdt && a.usdt.allowance ? a.usdt.allowance(owner, spender) : 0n;
         }
       }),
+      // v1.11.0: FTS 凑单(子币 FStar 门票)按地址路由回各账号的 FTS 桩
+      ftsTokenOf: () => ({
+        balanceOf: async (addr) => {
+          const a = reg.get(String(addr).toLowerCase());
+          return a && a.ftsToken ? a.ftsToken.balanceOf(addr) : 0n;
+        }
+      }),
       queueOf: () => ({})
     };
   };
@@ -151,7 +158,7 @@ const mkRevert = (msg) => ({
     const stubs = Object.assign({
       CFG: Object.assign({
         FLEX_ENABLED: false, FLEX_GAS_POOLING: false, FLEX_FUND_AGGREGATION: false,
-        FLEX_DONOR_KEEP_USDT: 20, FLEX_DONOR_KEEP_BNB: 0.01, MIN_BNB_GAS: 0.005, TX_WAIT_MS: 1000
+        FLEX_DONOR_KEEP_USDT: 20, FLEX_DONOR_KEEP_BNB: 0.01, FLEX_DONOR_KEEP_FTS: 0, MIN_BNB_GAS: 0.005, TX_WAIT_MS: 1000
       }, cfg),
       DRY_RUN: false,
       ethers,
@@ -159,7 +166,8 @@ const mkRevert = (msg) => ({
       info: () => { }, warnOnce: () => { }, formatError: (e) => String(e && e.message || e),
       buildFeeParams: async () => ({ tx: {}, gasPrice: 0n, desc: 'x', type: 0 }),
       withTimeout: (p) => p,
-      sendTx: async (from, opt) => { sends.push({ from: from.address, opt }); return true; }
+      sendTx: async (from, opt) => { sends.push({ from: from.address, opt }); return true; },
+      sendTxResult: async (from, opt) => { sends.push({ from: from.address, opt }); return { ok: true, failure: null }; }
     }, mkReadStubs(instances));
     const flexStart = text.indexOf('const flexReserved');
     const flexEnd = text.indexOf('async function ensureFunds', flexStart);
@@ -168,9 +176,10 @@ const mkRevert = (msg) => ({
     const api = new Function(...Object.keys(stubs), body)(...Object.values(stubs));
     return { api, sends };
   };
-  const acct = (addr, { usdt, bnb }) => ({
+  const acct = (addr, { usdt, bnb, fts }) => ({
     address: addr,
     usdt: { balanceOf: async () => U(usdt) },
+    ftsToken: { balanceOf: async () => U(fts === undefined ? '0' : String(fts)) },
     provider: { getBalance: async () => ethers.parseEther(String(bnb)), getTransactionCount: async () => 0 },
     mutex: { acquire: async () => () => { } },
     wallet: { sendTransaction: async () => ({ hash: '0xn', wait: async () => ({}) }) },
@@ -206,6 +215,31 @@ const mkRevert = (msg) => ({
     await api.tryFlexTopUp(A, 0n, ethers.parseEther('0.005'));
     check('BNB 不足 -> 从富余账号做 native 转账', nativeCalls === 1, 'nativeCalls=' + nativeCalls);
   }
+  // v1.11.0: 打子币 FStar 缺 FTS 门票时，同样从富余账号转 FTS 凑单
+  { // FTS 凑单: A 0 FTS 需 100 FTS，B 有 200 FTS(保留 0) -> 转 100 FTS
+    const A = acct('0xA', { usdt: '100', bnb: 1, fts: '0' }), B = acct('0xB', { usdt: '100', bnb: 1, fts: '200' });
+    const { api, sends } = mkFlex({ FLEX_ENABLED: true, FLEX_FUND_AGGREGATION: true, FLEX_GAS_POOLING: false }, A, B);
+    await api.tryFlexTopUp(A, 0n, 0n, U('100'));
+    const s = sends[0];
+    check('FTS 不足 -> 从富余账号转 FTS 门票差额', sends.length === 1 && s.from === '0xB', JSON.stringify(s && s.from));
+    check('FTS 转账方法/金额正确(transfer 100 FTS 给 A)',
+      s && s.opt.method === 'transfer' && s.opt.args[0] === '0xA' && s.opt.args[1] === U('100') && s.opt.contract === B.ftsToken,
+      s ? s.opt.method + ' ' + (s.opt.args && ethers.formatUnits(s.opt.args[1], 18)) : 'none');
+  }
+  { // FTS donor 保留额生效: B 只有 100 FTS 且 keep=100 -> 凑不出
+    const A = acct('0xA', { usdt: '100', bnb: 1, fts: '0' }), B = acct('0xB', { usdt: '100', bnb: 1, fts: '100' });
+    const { api, sends } = mkFlex({ FLEX_ENABLED: true, FLEX_FUND_AGGREGATION: true, FLEX_DONOR_KEEP_FTS: 100 }, A, B);
+    await api.tryFlexTopUp(A, 0n, 0n, U('50'));
+    check('FTS donor 扣除保留额后无富余 -> 不转账', sends.length === 0, 'sends=' + sends.length);
+  }
+  { // 三个方向独立节流: 先凑 USDT 不应挡住随后的 FTS 凑单
+    const A = acct('0xA', { usdt: '0', bnb: 1, fts: '0' }), B = acct('0xB', { usdt: '100', bnb: 1, fts: '200' });
+    const { api, sends } = mkFlex({ FLEX_ENABLED: true, FLEX_FUND_AGGREGATION: true }, A, B);
+    await api.tryFlexTopUp(A, U('10'), 0n);
+    await api.tryFlexTopUp(A, 0n, 0n, U('100'));
+    const types = sends.map(s => s.opt.method === 'transfer' ? ethers.formatUnits(s.opt.args[1], 18) : s.opt.method);
+    check('USDT 与 FTS 凑单各自触发一次(互不节流)', sends.length === 2 && types[0] === '10.0' && types[1] === '100.0', JSON.stringify(types));
+  }
 
   // 说明: 原计划的"入房 deadline 缓冲"经真实链核对——roundInfo.deadline 是 48h 领取窗口截止，
   // 并非入场截止(入场能否进由人数是否满 / state 决定，满员时 estimateGas 预检已会拦截，不会白烧 gas)。
@@ -219,14 +253,16 @@ const mkRevert = (msg) => ({
     const stubs = Object.assign({
       CFG: Object.assign({
         FLEX_ENABLED: false, FLEX_GAS_POOLING: false, FLEX_FUND_AGGREGATION: false,
-        FLEX_DONOR_KEEP_USDT: 20, FLEX_DONOR_KEEP_BNB: 0.01, MIN_BNB_GAS: 0.005,
-        TX_WAIT_MS: 1000, QUEUE_ADDR: '0x0000000000000000000000000000000000000042', APPROVE_USD: null, APPROVE_ROUNDS: 1
+        FLEX_DONOR_KEEP_USDT: 20, FLEX_DONOR_KEEP_BNB: 0.01, FLEX_DONOR_KEEP_FTS: 0, MIN_BNB_GAS: 0.005,
+        TX_WAIT_MS: 1000, QUEUE_ADDR: '0x0000000000000000000000000000000000000042',
+        APPROVE_MODE: 'infinite', APPROVE_USD: null, APPROVE_ROUNDS: 1, APPROVE_MAX_ROUNDS: 3, APPROVE_MAX_USD: 100, FSTAR_APPROVE_WEB_ROUNDS: 10
       }, cfg),
       DRY_RUN: false, ethers, instances,
       info: () => { }, warnOnce: () => { }, err: () => { }, errOnce: () => { }, formatError: (e) => String(e && e.message || e),
       roomLabel: () => '房间0',
       buildFeeParams: async () => ({ tx: {}, gasPrice: 0n, desc: 'x', type: 0 }),
       withTimeout: (p) => p,
+      sendTxResult: async (from, opt) => { sends.push({ from: from.address, opt }); return { ok: true, failure: null }; },
       sendTx: async (from, opt) => {
         sends.push({ from: from.address, opt });
         if (opt.method === 'transfer') {   // 凑单转账: 把差额记到收款账号余额上

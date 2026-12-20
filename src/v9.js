@@ -448,8 +448,18 @@ function extensionForMime(mimeType) {
 
 // src/v9/permit/client.mjs
 var DEFAULT_MAX_AUTH_RETRIES = 1;
+var DEFAULT_MAX_LOGIN_RETRIES = 4;
+var RETRYABLE_LOGIN_CODES = /* @__PURE__ */ new Set([
+  "BAD_LOGIN_SIGNATURE",
+  "CHALLENGE_EXPIRED",
+  "INVALID_SIGNATURE",
+  "SESSION_EXPIRED",
+  "CHALLENGE_RESPONSE_INVALID",
+  "PERMIT_NETWORK_ERROR",
+  "PAGE_FETCH_FAILED"
+]);
 var EntryPermitClient = class {
-  constructor({ baseUrl, profilePaths = { challenge: "/challenge", session: "/session", permit: "/permit", captchaRefresh: "/captcha/refresh" }, walletAddress, wallet, transport, logger = null, maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES, clock = () => Date.now(), captchaManager = null, captchaRefreshBody = null } = {}) {
+  constructor({ baseUrl, profilePaths = { challenge: "/challenge", session: "/session", permit: "/permit", captchaRefresh: "/captcha/refresh" }, walletAddress, wallet, transport, logger = null, maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES, maxLoginRetries = DEFAULT_MAX_LOGIN_RETRIES, loginBackoffBaseMs = 150, loginBackoffMaxMs = 1500, clock = () => Date.now(), captchaManager = null, captchaRefreshBody = null, sleepFn = null } = {}) {
     if (!baseUrl) throw new FatrisError("PERMIT_BASE_URL_REQUIRED", "缺少许可服务 baseUrl");
     if (!walletAddress) throw new FatrisError("WALLET_REQUIRED", "缺少钱包地址");
     if (!wallet || typeof wallet.signMessage !== "function") throw new FatrisError("WALLET_REQUIRED", "缺少可签名钱包适配器");
@@ -461,11 +471,23 @@ var EntryPermitClient = class {
     this.transport = transport;
     this.logger = logger;
     this.maxAuthRetries = maxAuthRetries;
+    this.maxLoginRetries = Math.max(1, Math.floor(Number(maxLoginRetries) || DEFAULT_MAX_LOGIN_RETRIES));
+    this.loginBackoffBaseMs = Math.max(0, Number(loginBackoffBaseMs) || 0);
+    this.loginBackoffMaxMs = Math.max(this.loginBackoffBaseMs, Number(loginBackoffMaxMs) || 1500);
+    this.sleepFn = typeof sleepFn === "function" ? sleepFn : (ms) => new Promise((r) => setTimeout(r, ms));
     this.clock = clock;
     this.captchaManager = captchaManager;
     this.captchaRefreshBody = typeof captchaRefreshBody === "function" ? captchaRefreshBody : null;
     this.session = null;
-    this.metrics = { challenges: 0, sessions: 0, permitRequests: 0, sessionRefreshes: 0, captchas: 0 };
+    this.metrics = { challenges: 0, sessions: 0, permitRequests: 0, sessionRefreshes: 0, captchas: 0, loginRetries: 0 };
+  }
+  _isRetryableLoginError(err2) {
+    if (!err2) return false;
+    if (RETRYABLE_LOGIN_CODES.has(String(err2.code || ""))) return true;
+    if (err2.status === 401 || err2.status === 409 || err2.status === 425 || err2.status === 429) return true;
+    if (err2.retryable === true) return true;
+    const msg = String(err2.message || "");
+    return /BAD_LOGIN_SIGNATURE|CHALLENGE_EXPIRED|challenge.*(expired|invalid|superseded|replaced)|login/i.test(msg);
   }
   _clearSession(expected = null) {
     if (!this.session) return;
@@ -491,28 +513,51 @@ var EntryPermitClient = class {
     this.logger?.info?.("permit_challenge", "已获取登录挑战", { messageLength: data.message.length });
     return data.message;
   }
+  // v1.11.0: 登录(挑战→签名→会话)带有限重试 —— 兼容"同一钱包在其它浏览器/网页同时登录"场景:
+  // 并发登录会用新 /challenge 覆盖旧挑战(生产实测返回 401 BAD_LOGIN_SIGNATURE / CHALLENGE_EXPIRED)，
+  // 这不是授权失败；丢弃旧挑战、换全新挑战重试(最多 maxLoginRetries 次，退避+抖动)。
   async createSession() {
-    const message = await this.createChallenge();
-    let signature;
-    try {
-      signature = await this.wallet.signMessage(message);
-    } catch (err2) {
-      if (err2?.code) throw err2;
-      throw new FatrisError("SIGN_FAILED", "登录消息签名失败", { cause: err2 });
+    let lastErr = null;
+    for (let attempt = 1; attempt <= this.maxLoginRetries; attempt++) {
+      try {
+        this.metrics.challenges++;
+        const data = await this._post(this.paths.challenge, { wallet: this.walletAddress });
+        if (typeof data.message !== "string" || data.message.length === 0 || data.message.length > 2e4) {
+          throw new FatrisError("CHALLENGE_RESPONSE_INVALID", "挑战响应缺少有效的 message");
+        }
+        this.logger?.info?.("permit_challenge", "已获取登录挑战", { messageLength: data.message.length, attempt });
+        let signature;
+        try {
+          signature = await this.wallet.signMessage(data.message);
+        } catch (err2) {
+          if (err2?.code) throw err2;
+          throw new FatrisError("SIGN_FAILED", "登录消息签名失败", { cause: err2 });
+        }
+        if (typeof signature !== "string" || !/^0x[0-9a-fA-F]+$/.test(signature)) {
+          throw new FatrisError("SIGNATURE_INVALID", "钱包返回的签名格式无效");
+        }
+        const sess = await this._post(this.paths.session, { wallet: this.walletAddress, signature });
+        if (typeof sess.token !== "string" || sess.token.length < 8) {
+          throw new FatrisError("SESSION_RESPONSE_INVALID", "会话响应缺少有效的 token");
+        }
+        this.metrics.sessions++;
+        const rawExpiresAt = Number(sess.expiresAt);
+        const expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 && rawExpiresAt < 1e12 ? rawExpiresAt * 1e3 : rawExpiresAt;
+        this.session = { token: sess.token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
+        this.logger?.info?.("permit_session", "已换取 Bearer 会话", { expiresAt: this.session.expiresAt, attempt });
+        return { token: this.session.token, expiresAt: this.session.expiresAt };
+      } catch (err2) {
+        lastErr = err2;
+        if (!this._isRetryableLoginError(err2) || attempt >= this.maxLoginRetries) throw err2;
+        this.metrics.loginRetries++;
+        const delay = Math.min(this.loginBackoffMaxMs, this.loginBackoffBaseMs * attempt) + Math.floor(Math.random() * this.loginBackoffBaseMs);
+        const isNetErr = err2?.code === "PERMIT_NETWORK_ERROR" || err2?.code === "PAGE_FETCH_FAILED";
+        this.logger?.warn?.("permit_login_retry", isNetErr ? "登录请求网络异常，换新挑战重试" : "登录挑战被其它浏览器/页面的并发登录覆盖或过期，换新挑战重试", { attempt, maxRetries: this.maxLoginRetries, code: err2?.code || null, delayMs: delay });
+        this.session = null;
+        await this.sleepFn(delay);
+      }
     }
-    if (typeof signature !== "string" || !/^0x[0-9a-fA-F]+$/.test(signature)) {
-      throw new FatrisError("SIGNATURE_INVALID", "钱包返回的签名格式无效");
-    }
-    const data = await this._post(this.paths.session, { wallet: this.walletAddress, signature });
-    if (typeof data.token !== "string" || data.token.length < 8) {
-      throw new FatrisError("SESSION_RESPONSE_INVALID", "会话响应缺少有效的 token");
-    }
-    this.metrics.sessions++;
-    const rawExpiresAt = Number(data.expiresAt);
-    const expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 && rawExpiresAt < 1e12 ? rawExpiresAt * 1e3 : rawExpiresAt;
-    this.session = { token: data.token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
-    this.logger?.info?.("permit_session", "已换取 Bearer 会话", { expiresAt: this.session.expiresAt });
-    return { token: this.session.token, expiresAt: this.session.expiresAt };
+    throw lastErr;
   }
   async ensureSession() {
     if (this.session && this.session.expiresAt && this.session.expiresAt - 6e4 > this.clock()) return { ...this.session };
@@ -762,157 +807,426 @@ var CaptchaManager = class {
 };
 
 // src/v9/captcha/strategies.mjs
+var import_promises = __toESM(require("node:readline/promises"), 1);
+init_errors();
+
+// src/v9/captcha/auto-solver.mjs
 var import_node_fs3 = __toESM(require("node:fs"), 1);
 var import_node_path2 = __toESM(require("node:path"), 1);
 var import_node_crypto2 = __toESM(require("node:crypto"), 1);
-var import_promises = __toESM(require("node:readline/promises"), 1);
 var import_node_child_process = require("node:child_process");
 init_errors();
-function writeCaptchaTemp(challenge, tmpDir, prefix = "captcha") {
-  ensureDir(tmpDir);
-  const file = import_node_path2.default.join(tmpDir, `${prefix}-${import_node_crypto2.default.randomBytes(8).toString("hex")}.${extensionForMime(challenge.mimeType)}`);
-  import_node_fs3.default.writeFileSync(file, challenge.imageBytes, { mode: 384 });
-  return file;
-}
-function removeCaptchaTemp(file) {
+var SOLVER_DIR_NAME = "captcha-solver";
+var PYPI_MIRRORS = ["https://pypi.tuna.tsinghua.edu.cn/simple", "https://mirrors.aliyun.com/pypi/simple/", "https://pypi.org/simple"];
+var NPM_MIRRORS = ["https://registry.npmmirror.com", "https://mirrors.huaweicloud.com/repository/npm/", "https://mirrors.cloud.tencent.com/npm/"];
+var SOLVER_PY = String.raw`#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# FTS captcha auto solver (ddddocr) - 由脚本自动生成/安装；只读取图片并输出一行答案
+import sys, io
+
+def to_png_bytes(im):
+    buf = io.BytesIO()
+    im.save(buf, format='PNG')
+    return buf.getvalue()
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write('usage: solver.py <image>\n')
+        return 2
+    if sys.argv[1] == '--selftest':
+        import ddddocr  # noqa: F401
+        sys.stdout.write('OK\n')
+        return 0
+    try:
+        data = open(sys.argv[1], 'rb').read()
+    except Exception as e:
+        sys.stderr.write('read image failed: %s\n' % e)
+        return 2
+    try:
+        import ddddocr
+    except Exception as e:
+        sys.stderr.write('ddddocr not available: %s\n' % e)
+        return 3
+    ocr = ddddocr.DdddOcr(show_ad=False)
+    cands = []
+    def classify(buf):
+        try:
+            s = (ocr.classification(buf) or '').strip()
+            s = ''.join(ch for ch in s if ch.isalnum())
+            if s:
+                cands.append(s)
+        except Exception:
+            pass
+    classify(data)
+    # 用 Pillow 做几种轻量预处理再识别，多数投票提升复杂图片的准确率(缺少 Pillow 或失败时自动跳过)
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(data))
+        g = ImageOps.grayscale(im)
+        w, h = g.size
+        if max(w, h) < 400:
+            g = g.resize((w * 2, h * 2))
+        classify(to_png_bytes(g))
+        th = g.point(lambda p: 255 if p > 140 else 0)
+        classify(to_png_bytes(th))
+        inv = ImageOps.invert(g)
+        classify(to_png_bytes(inv))
+    except Exception:
+        pass
+    if not cands:
+        sys.stderr.write('empty answer\n')
+        return 4
+    best = max(cands, key=lambda x: (cands.count(x), -cands.index(x)))
+    sys.stdout.write(best + '\n')
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())
+`;
+var SOLVER_CJS = String.raw`#!/usr/bin/env node
+// FTS captcha auto solver (tesseract.js 兜底引擎) - 由脚本自动生成/安装；只读取图片并输出一行答案
+'use strict';
+const fs = require('fs');
+const path = require('path');
+function findLangDir() {
+  // 优先使用 @tesseract.js-data/eng 本地训练数据(离线可用)；找不到则交给 tesseract.js 默认行为
   try {
-    import_node_fs3.default.rmSync(file, { force: true });
-  } catch {
-  }
-}
-function createManualStrategy({ broker = null, tty = Boolean(process.stdin.isTTY && process.stdout.isTTY), tmpDir, promptImpl = null, write = (s) => process.stdout.write(s), timeoutMs = 18e4 } = {}) {
-  return {
-    name: "manual",
-    async solve({ challenge }) {
-      if (broker) {
-        const res = await broker.request({
-          captchaId: challenge.captchaId,
-          prompt: challenge.prompt,
-          imageDataUrl: challenge.imageDataUrl,
-          timeoutMs
-        });
-        return res;
-      }
-      if (!tty) throw new FatrisError("MANUAL_UNAVAILABLE", "验证码需要人工输入，但当前不是交互终端；请使用本地管理面板或配置其他兜底策略");
-      const file = writeCaptchaTemp(challenge, tmpDir, "manual");
-      try {
-        write(`
-[验证码] ${challenge.prompt}
-[验证码] 图片已保存到：${file}
-[验证码] 不会记录你的输入；输入 r 换图，q 取消。
-`);
-        const ask = promptImpl || defaultPrompt;
-        const raw = (await ask("验证码答案: ")).trim();
-        if (raw.toLowerCase() === "r" || raw.toLowerCase() === "refresh") return { action: "refresh" };
-        if (raw.toLowerCase() === "q" || raw.toLowerCase() === "cancel" || raw === "") return { action: "cancel" };
-        return { captchaId: challenge.captchaId, captchaAnswer: raw };
-      } finally {
-        removeCaptchaTemp(file);
+    const pkg = require.resolve('@tesseract.js-data/eng/package.json', { paths: [__dirname] });
+    const base = path.dirname(pkg);
+    const stack = [base];
+    while (stack.length) {
+      const dir = stack.pop();
+      let ents = [];
+      try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { continue; }
+      for (const ent of ents) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) stack.push(full);
+        else if (/^eng\.traineddata(\.gz)?$/.test(ent.name)) return { langPath: dir, file: ent.name };
       }
     }
-  };
+  } catch (e) { }
+  return null;
 }
-async function defaultPrompt(question) {
-  const rl = import_promises.default.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  try {
-    return await rl.question(question);
-  } finally {
-    rl.close();
+async function main() {
+  if (process.argv[2] === '--selftest') {
+    require('tesseract.js');
+    process.stdout.write('OK\n');
+    return 0;
   }
-}
-function createLocalCommandStrategy({ command, args = [], timeoutMs = 45e3, tmpDir, logger = null }) {
-  return {
-    name: "local-command",
-    async solve({ challenge }) {
-      if (!command) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "未配置本地识别命令");
-      const file = writeCaptchaTemp(challenge, tmpDir, "ocr");
-      try {
-        const finalArgs = args.length ? args.map((a) => String(a).replaceAll("{image}", file)) : [file];
-        if (args.length && !args.some((a) => String(a).includes("{image}"))) finalArgs.push(file);
-        const output = await runCommand(command, finalArgs, timeoutMs);
-        const answer = output.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).at(-1) || "";
-        if (!answer) throw new FatrisError("CAPTCHA_SOLVER_EMPTY", "本地识别命令没有输出答案");
-        if (answer.length > 200) throw new FatrisError("CAPTCHA_ANSWER_INVALID", "本地识别输出过长");
-        logger?.info?.("captcha_local_command", "本地识别命令完成", { exitOk: true, answerLength: answer.length });
-        return { captchaId: challenge.captchaId, captchaAnswer: answer };
-      } finally {
-        removeCaptchaTemp(file);
+  const image = process.argv[2];
+  if (!image) { process.stderr.write('usage: solver.cjs <image>\n'); return 2; }
+  const { createWorker, createScheduler, createWorker: cw } = require('tesseract.js');
+  const buf = fs.readFileSync(image);
+  const found = findLangDir();
+  const baseOpts = { cachePath: path.join(__dirname, '.tess-cache'), gzip: true };
+  if (found) baseOpts.langPath = found.langPath;
+  const variants = [];
+  try {
+    const { PNG } = (() => { try { return require('pngjs'); } catch (e) { return {}; } })();
+    variants.push(buf);   // 原图
+    if (PNG) {
+      const png = PNG.sync ? PNG.sync.read(buf) : null;
+      if (png) {
+        // 放大 2x + 灰度 + 二值化 两个变体，多数投票提升准确率
+        const W = png.width * 2, H = png.height * 2;
+        const gray = new PNG({ width: W, height: H });
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const sx = Math.floor(x / 2), sy = Math.floor(y / 2);
+          const i = (sy * png.width + sx) * 4;
+          const g = Math.round(0.299 * png.data[i] + 0.587 * png.data[i + 1] + 0.114 * png.data[i + 2]);
+          const j = (y * W + x) * 4;
+          gray.data[j] = gray.data[j + 1] = gray.data[j + 2] = g; gray.data[j + 3] = 255;
+        }
+        variants.push(PNG.sync.write(gray));
+        const bin = new PNG({ width: W, height: H });
+        for (let k = 0; k < W * H; k++) {
+          const g = gray.data[k * 4];
+          const v = g > 140 ? 255 : 0;
+          bin.data[k * 4] = bin.data[k * 4 + 1] = bin.data[k * 4 + 2] = v; bin.data[k * 4 + 3] = 255;
+        }
+        variants.push(PNG.sync.write(bin));
       }
     }
-  };
+  } catch (e) { /* 只用原图 */ }
+  const cands = [];
+  for (const v of variants) {
+    try {
+      const worker = await createWorker('eng', 1, Object.assign({}, baseOpts));
+      await worker.setParameters({
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
+        tessedit_pageseg_mode: '7',
+      });
+      const { data } = await worker.recognize(v);
+      await worker.terminate();
+      const s = String((data && data.text) || '').replace(/[^A-Za-z0-9]/g, '');
+      if (s) cands.push(s);
+    } catch (e) { /* 尝试下一个变体 */ }
+  }
+  if (!cands.length) { process.stderr.write('empty answer\n'); return 4; }
+  let best = cands[0], bestN = 0;
+  for (const c of cands) { const n = cands.filter(x => x === c).length; if (n > bestN) { bestN = n; best = c; } }
+  process.stdout.write(best + '\n');
+  return 0;
 }
-function runCommand(command, args, timeoutMs) {
+main().then(code => process.exit(code || 0)).catch(err => { process.stderr.write(String((err && err.message) || err) + '\n'); process.exit(1); });
+`;
+function defaultRun(cmd, args, opts = {}) {
+  const r = (0, import_node_child_process.spawnSync)(cmd, args, {
+    encoding: "utf8",
+    timeout: opts.timeoutMs || 12e4,
+    windowsHide: true,
+    env: Object.assign({}, process.env, opts.env || {}),
+    cwd: opts.cwd || void 0
+  });
+  return { status: r.status, stdout: String(r.stdout || ""), stderr: String(r.stderr || ""), error: r.error ? String(r.error.message || r.error) : null };
+}
+function findPython(run, env) {
+  const cands = process.platform === "win32" ? [["py", ["-3"]], ["python", []], ["python3", []]] : [["python3", []], ["python", []]];
+  for (const [cmd, prefix] of cands) {
+    try {
+      const r = run(cmd, [...prefix, "-c", "import sys;print(sys.version_info[0])"], { timeoutMs: 15e3, env });
+      if (r && r.status === 0 && String(r.stdout || "").trim().split(/\s+/).pop() === "3") return { cmd, prefix };
+    } catch (e) {
+    }
+  }
+  return null;
+}
+function tryInstallPython(logger) {
+  if (process.platform === "win32") return false;
+  const attempts = [];
+  const run = (cmd, args) => {
+    try {
+      return (0, import_node_child_process.spawnSync)(cmd, args, { encoding: "utf8", timeout: 3e5, windowsHide: true });
+    } catch (e) {
+      return { status: -1 };
+    }
+  };
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  const sudo = isRoot ? [] : ["sudo", "-n"];
+  const has = (c) => {
+    const r = (0, import_node_child_process.spawnSync)(process.platform === "win32" ? "where" : "which", [c], { encoding: "utf8" });
+    return r.status === 0;
+  };
+  const termux = Boolean(process.env.PREFIX && String(process.env.PREFIX).includes("com.termux"));
+  if (termux && has("pkg")) {
+    attempts.push(["pkg", ["update", "-y"]], ["pkg", ["install", "-y", "python"]]);
+  } else if (has("apt-get")) {
+    attempts.push([...sudo, "apt-get", ["update"]], [...sudo, "apt-get", ["install", "-y", "python3", "python3-pip"]]);
+  } else if (has("dnf")) {
+    attempts.push([...sudo, "dnf", ["install", "-y", "python3", "python3-pip"]]);
+  } else if (has("yum")) {
+    attempts.push([...sudo, "yum", ["install", "-y", "python3", "python3-pip"]]);
+  } else if (has("pacman")) {
+    attempts.push([...sudo, "pacman", ["-Sy", "--noconfirm", "python", "python-pip"]]);
+  } else if (has("apk")) {
+    attempts.push([...sudo, "apk", ["add", "python3", "py3-pip"]]);
+  }
+  for (const [cmd, args] of attempts) {
+    try {
+      logger?.info?.("captcha_python_install", `未找到 Python，尝试自动安装: ${cmd} ${args.join(" ")}`);
+      const r = run(cmd, args);
+      if (r && r.status === 0 && findPython(defaultRun)) return true;
+    } catch (e) {
+    }
+  }
+  return Boolean(findPython(defaultRun));
+}
+function writeSolverFiles(solverDir) {
+  ensureDir(solverDir);
+  import_node_fs3.default.writeFileSync(import_node_path2.default.join(solverDir, "solver.py"), SOLVER_PY, { mode: 420 });
+  import_node_fs3.default.writeFileSync(import_node_path2.default.join(solverDir, "solver.cjs"), SOLVER_CJS, { mode: 420 });
+}
+function ensureCaptchaSolver({
+  solverDir,
+  logger = null,
+  run = defaultRun,
+  env = process.env,
+  platform = process.platform,
+  npmMirrors = NPM_MIRRORS,
+  pypiMirrors = PYPI_MIRRORS,
+  allowInstall = true
+} = {}) {
+  if (!solverDir) throw new FatrisError("CAPTCHA_SOLVER_DIR_MISSING", "缺少验证码求解器目录");
+  const dir = import_node_path2.default.resolve(solverDir);
+  const pyDeps = import_node_path2.default.join(dir, "pydeps");
+  const pyFile = import_node_path2.default.join(dir, "solver.py");
+  const cjsFile = import_node_path2.default.join(dir, "solver.cjs");
+  const marker = import_node_path2.default.join(dir, "installed.json");
+  let meta = {};
+  try {
+    meta = JSON.parse(import_node_fs3.default.readFileSync(marker, "utf8")) || {};
+  } catch (e) {
+    meta = {};
+  }
+  const envWithDeps = { PYTHONPATH: pyDeps + (env.PYTHONPATH ? import_node_path2.default.delimiter + env.PYTHONPATH : ""), PYTHONIOENCODING: "utf-8" };
+  if (import_node_fs3.default.existsSync(cjsFile)) {
+    if (meta.kind === "tesseract" || import_node_fs3.default.existsSync(import_node_path2.default.join(dir, "node_modules", "tesseract.js")) || meta.kind === "custom") {
+      return { kind: meta.kind === "tesseract" ? "tesseract" : "custom", command: process.execPath, args: [cjsFile], env: {}, solverDir: dir };
+    }
+  }
+  const py = findPython(run, env);
+  if (py && import_node_fs3.default.existsSync(pyFile)) {
+    const chk = run(py.cmd, [...py.prefix, pyFile, "--selftest"], { timeoutMs: 3e4, env: envWithDeps });
+    if (chk && chk.status === 0) {
+      return { kind: "ddddocr", command: py.cmd, args: [...py.prefix, pyFile], env: envWithDeps, solverDir: dir };
+    }
+  }
+  if (import_node_fs3.default.existsSync(cjsFile)) {
+    return { kind: "custom", command: process.execPath, args: [cjsFile], env: {}, solverDir: dir };
+  }
+  if (!allowInstall) {
+    throw new FatrisError("CAPTCHA_SOLVER_UNAVAILABLE", "验证码自动识别求解器尚未安装，且当前禁止自动安装(allowInstall=false)");
+  }
+  ensureDir(dir);
+  writeSolverFiles(dir);
+  let pyNow = py;
+  if (!pyNow) {
+    try {
+      if (tryInstallPython(logger)) pyNow = findPython(run, env);
+    } catch (e) {
+      pyNow = null;
+    }
+  }
+  if (pyNow) {
+    for (const mirror of pypiMirrors) {
+      logger?.info?.("captcha_solver_install", `正在自动安装验证码识别引擎 ddddocr（pip 镜像 ${mirror}），首次约需 1~3 分钟…`);
+      const pipArgs = [...pyNow.prefix, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--quiet", "--target", pyDeps, "ddddocr", "-i", mirror];
+      let r = null;
+      try {
+        r = run(pyNow.cmd, pipArgs, { timeoutMs: 6e5, env });
+      } catch (e) {
+        r = null;
+      }
+      if (!r || r.status !== 0) {
+        try {
+          run(pyNow.cmd, [...pyNow.prefix, "-m", "ensurepip", "--upgrade"], { timeoutMs: 12e4, env });
+          r = run(pyNow.cmd, pipArgs, { timeoutMs: 6e5, env });
+        } catch (e) {
+        }
+      }
+      const chk = run(pyNow.cmd, [...pyNow.prefix, pyFile, "--selftest"], { timeoutMs: 6e4, env: envWithDeps });
+      if (chk && chk.status === 0) {
+        try {
+          import_node_fs3.default.writeFileSync(marker, JSON.stringify({ kind: "ddddocr", installedAt: (/* @__PURE__ */ new Date()).toISOString() }, null, 2));
+        } catch (e) {
+        }
+        logger?.info?.("captcha_solver_ready", "验证码识别引擎 ddddocr 已安装并就绪");
+        return { kind: "ddddocr", command: pyNow.cmd, args: [...pyNow.prefix, pyFile], env: envWithDeps, solverDir: dir };
+      }
+      logger?.warn?.("captcha_solver_install_failed", `ddddocr 安装失败(pip 镜像 ${mirror})，尝试下一个镜像/兜底引擎`);
+    }
+  } else {
+    logger?.warn?.("captcha_solver_python_missing", "未找到可用的 Python 3，改用 Node 兜底识别引擎 tesseract.js");
+  }
+  if (platform !== "win32" || true) {
+    const npmCmd = platform === "win32" ? "npm.cmd" : "npm";
+    for (const reg of npmMirrors) {
+      logger?.info?.("captcha_solver_install", `正在自动安装验证码兜底识别引擎 tesseract.js（npm 镜像 ${reg}）…`);
+      try {
+        const r = run(npmCmd, ["install", "--prefix", dir, "--registry", reg, "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error", "tesseract.js"], { timeoutMs: 6e5, cwd: dir });
+        if (r && r.status === 0) {
+          const chk = run(process.execPath, [cjsFile, "--selftest"], { timeoutMs: 6e4, cwd: dir });
+          if (chk && chk.status === 0) {
+            try {
+              import_node_fs3.default.writeFileSync(marker, JSON.stringify({ kind: "tesseract", installedAt: (/* @__PURE__ */ new Date()).toISOString() }, null, 2));
+            } catch (e) {
+            }
+            logger?.info?.("captcha_solver_ready", "验证码识别兜底引擎 tesseract.js 已安装并就绪");
+            return { kind: "tesseract", command: process.execPath, args: [cjsFile], env: {}, solverDir: dir };
+          }
+        }
+      } catch (e) {
+      }
+    }
+  }
+  throw new FatrisError("CAPTCHA_SOLVER_UNAVAILABLE", "验证码自动识别引擎安装失败(ddddocr 与 tesseract.js 均不可用)；已暂停该账号，稍后重试或检查网络");
+}
+function runSolverProcess(solver, imageFile, timeoutMs = 6e4) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = (0, import_node_child_process.spawn)(command, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      child = (0, import_node_child_process.spawn)(solver.command, [...solver.args || [], imageFile], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        env: Object.assign({}, process.env, solver.env || {}),
+        cwd: solver.solverDir || void 0
+      });
     } catch (err2) {
-      reject(new FatrisError("CAPTCHA_SOLVER_FAILED", `无法启动本地识别命令：${err2.message}`, { cause: err2 }));
+      reject(new FatrisError("CAPTCHA_SOLVER_FAILED", `无法启动验证码求解器：${err2.message}`, { cause: err2 }));
       return;
     }
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (fn, value) => {
+    let stdout = "", stderr = "", settled = false;
+    const finish = (fn, v) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      fn(value);
+      fn(v);
     };
     const timer = setTimeout(() => {
       try {
         child.kill();
-      } catch {
+      } catch (e) {
       }
-      finish(reject, new FatrisError("CAPTCHA_SOLVER_TIMEOUT", `本地识别命令超时（${timeoutMs}ms）`));
+      finish(reject, new FatrisError("CAPTCHA_SOLVER_TIMEOUT", `验证码求解器超时（${timeoutMs}ms）`));
     }, timeoutMs);
     timer.unref?.();
     child.stdout.on("data", (d) => {
       stdout += d.toString("utf8");
-      if (stdout.length > 8192) stdout = stdout.slice(0, 8192);
+      if (stdout.length > 4096) stdout = stdout.slice(0, 4096);
     });
     child.stderr.on("data", (d) => {
       stderr += d.toString("utf8");
       if (stderr.length > 2048) stderr = stderr.slice(0, 2048);
     });
-    child.on("error", (err2) => finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `本地识别命令失败：${err2.message}`, { cause: err2 })));
+    child.on("error", (err2) => finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `验证码求解器启动失败：${err2.message}`, { cause: err2 })));
     child.on("close", (code) => {
       if (code === 0) finish(resolve, stdout);
-      else finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `本地识别命令退出码 ${code}`, { details: { exitCode: code } }));
+      else finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `验证码求解器退出码 ${code}${stderr ? "：" + stderr.trim().slice(0, 160) : ""}`, { details: { exitCode: code } }));
     });
   });
 }
-function createExternalStrategy({ endpoint, apiKeyEnv, allowExternalSolving = false, timeoutMs = 3e4, fetchImpl = fetch, env = process.env }) {
+function writeTempImage(challenge, solverDir) {
+  const tmpDir = import_node_path2.default.join(solverDir, "tmp");
+  ensureDir(tmpDir);
+  const file = import_node_path2.default.join(tmpDir, `captcha-${import_node_crypto2.default.randomBytes(8).toString("hex")}.${extensionForMime(challenge.mimeType || "image/png")}`);
+  import_node_fs3.default.writeFileSync(file, challenge.imageBytes, { mode: 384 });
+  return file;
+}
+function normalizeSolverAnswer(raw) {
+  const lines = String(raw || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const answer = (lines[lines.length - 1] || "").replace(/\s+/g, "");
+  if (!answer) throw new FatrisError("CAPTCHA_SOLVER_EMPTY", "验证码识别器没有输出答案");
+  if (answer.length > 100) throw new FatrisError("CAPTCHA_ANSWER_INVALID", "验证码识别输出过长");
+  return answer;
+}
+function createAutoStrategy({ solverDir, logger = null, timeoutMs = 6e4, ensureFn = ensureCaptchaSolver, solveImpl = runSolverProcess, ...ensureOpts } = {}) {
   return {
-    name: "external",
+    name: "auto",
     async solve({ challenge }) {
-      if (!allowExternalSolving) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "外部验证码求解未显式启用");
-      if (!endpoint) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "未配置外部验证码求解地址");
-      const apiKey = apiKeyEnv ? env[apiKeyEnv] : "";
-      let res;
+      let solver = null;
       try {
-        res = await fetchImpl(endpoint, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...apiKey ? { authorization: `Bearer ${apiKey}` } : {} },
-          body: JSON.stringify({ imageDataUrl: challenge.imageDataUrl, captchaId: challenge.captchaId, prompt: challenge.prompt }),
-          signal: AbortSignal.timeout(timeoutMs)
-        });
+        solver = ensureFn({ solverDir, logger, ...ensureOpts });
       } catch (err2) {
-        throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", `外部求解请求失败：${err2.message}`, { cause: err2 });
+        if (err2 && err2.code) throw err2;
+        throw new FatrisError("CAPTCHA_SOLVER_UNAVAILABLE", `验证码求解器准备失败：${err2 && err2.message || err2}`, { cause: err2 });
       }
-      let body;
+      const file = writeTempImage(challenge, solverDir || solver.solverDir);
       try {
-        body = await res.json();
-      } catch {
-        throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", "外部求解返回不是 JSON");
+        const out = await solveImpl(solver, file, timeoutMs);
+        const answer = normalizeSolverAnswer(out);
+        logger?.info?.("captcha_auto_solved", "验证码自动识别完成", { engine: solver.kind, answerLength: answer.length });
+        return { captchaId: challenge.captchaId, captchaAnswer: answer };
+      } finally {
+        try {
+          import_node_fs3.default.rmSync(file, { force: true });
+        } catch (e) {
+        }
       }
-      if (!res.ok) throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", `外部求解返回 HTTP ${res.status}`);
-      const answer = body?.answer ?? body?.captchaAnswer;
-      if (typeof answer !== "string" || !answer.trim()) throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", "外部求解没有返回 answer");
-      return { captchaId: challenge.captchaId, captchaAnswer: answer.trim() };
     }
   };
 }
+
+// src/v9/captcha/strategies.mjs
 function createDisabledStrategy() {
   return { name: "disabled", async solve() {
     throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "验证码兜底已禁用");
@@ -2859,7 +3173,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.10.0"),
+    version: String(raw.version || "1.11.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -2877,20 +3191,15 @@ function normalizeConfig(raw = {}) {
       extensionDir: String(raw.extensionDir || "")
     },
     captcha: {
-      mode: captchaMode,
+      // v1.11.0: 只有一个开关(自动识别)；求解器由脚本自动安装/调用
+      autoSolve: truthy(raw.captchaAutoSolve, true),
       maxAttempts: clampInt(raw.captchaMaxAttempts, 3, 1, 10),
       backoffBaseMs: clampInt(raw.captchaBackoffMs, 1500, 100, 6e4),
       maxBackoffMs: 15e3,
       pauseMs: clampInt(raw.captchaPauseMs, 3e5, 1e3, 864e5),
-      manualTimeoutMs: clampInt(raw.captchaManualTimeoutMs, 18e4, 5e3, 36e5),
       refreshBeforeRetry: true,
-      localCommand: String(raw.captchaCommand || ""),
-      localArgs: [],
-      localTimeoutMs: clampInt(raw.captchaLocalTimeoutMs, 45e3, 1e3, 6e5),
-      externalEndpoint: raw.captchaExternalUrl ? String(raw.captchaExternalUrl) : null,
-      externalApiKeyEnv: String(raw.captchaExternalKeyEnv || "FTS_CAPTCHA_API_KEY"),
-      allowExternalSolving: captchaMode === "external" && Boolean(raw.captchaExternalUrl),
-      externalTimeoutMs: clampInt(raw.captchaExternalTimeoutMs, 3e4, 1e3, 6e5)
+      solverDir: String(raw.captchaSolverDir || import_node_path6.default.join(root, SOLVER_DIR_NAME)),
+      solverTimeoutMs: clampInt(raw.captchaSolverTimeoutMs, 6e4, 5e3, 6e5)
     },
     browserTimeouts: {
       pageMs: clampInt(raw.browserPageTimeoutMs, 2e4, 1e3, 12e4),
@@ -3142,77 +3451,10 @@ async function ensureAccountPage(acct) {
     }
   }
 }
-function buildManualFileStrategy(acct) {
-  const timeoutMs = ctx.captcha.manualTimeoutMs;
-  const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.env.FTS_CAPTCHA_FORCE_FILE !== "1";
-  const tmpDir = import_node_path6.default.join(ctx.root, "logs", "captcha");
-  if (tty) {
-    return createManualStrategy({ broker: null, tty: true, tmpDir, timeoutMs });
-  }
-  const suffix = `${acct.profile}-${acct.address.slice(2, 8)}`;
-  const inbox = import_node_path6.default.join(ctx.root, "logs", `captcha-answer-${suffix}.txt`);
-  const cancelFile = import_node_path6.default.join(ctx.root, "logs", `captcha-cancel-${suffix}.txt`);
-  return {
-    name: "manual-file",
-    async solve({ challenge }) {
-      const file = writeCaptchaTemp(challenge, tmpDir, "manual");
-      try {
-        try {
-          import_node_fs7.default.rmSync(inbox, { force: true });
-          import_node_fs7.default.rmSync(cancelFile, { force: true });
-        } catch {
-        }
-        ctx.logger.warn(
-          "captcha_manual_required",
-          `需要人工验证码（${challenge.prompt}）；图片已保存: ${file}；请将答案写入 ${inbox}（写 r 换图，写 q 暂停）。最多等待 ${Math.round(timeoutMs / 1e3)} 秒。答案文件会在读取后删除，不会写入日志。`
-        );
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          if (import_node_fs7.default.existsSync(cancelFile)) {
-            try {
-              import_node_fs7.default.rmSync(cancelFile, { force: true });
-            } catch {
-            }
-            return { action: "cancel" };
-          }
-          let raw = null;
-          try {
-            raw = import_node_fs7.default.readFileSync(inbox, "utf8");
-          } catch {
-          }
-          if (raw !== null) {
-            try {
-              import_node_fs7.default.rmSync(inbox, { force: true });
-            } catch {
-            }
-            const text = String(raw).trim().slice(0, 200);
-            if (text.toLowerCase() === "r" || text.toLowerCase() === "refresh") return { action: "refresh" };
-            if (text.toLowerCase() === "q" || text.toLowerCase() === "cancel") return { action: "cancel" };
-            if (text) return { captchaId: challenge.captchaId, captchaAnswer: text };
-          }
-          await sleep(400);
-        }
-        throw new FatrisError("USER_CANCELLED", `等待人工验证码超时（${Math.round(timeoutMs / 1e3)} 秒），该账号本实例已暂停`);
-      } finally {
-        removeCaptchaTemp(file);
-        try {
-          import_node_fs7.default.rmSync(inbox, { force: true });
-          import_node_fs7.default.rmSync(cancelFile, { force: true });
-        } catch {
-        }
-      }
-    }
-  };
-}
 function captchaFor(acct) {
   if (acct.captchaManager) return acct.captchaManager;
-  const tmpDir = import_node_path6.default.join(ctx.root, "logs", "captcha");
   const config = { captcha: ctx.captcha };
-  let strategy;
-  if (ctx.captcha.mode === "manual") strategy = buildManualFileStrategy(acct);
-  else if (ctx.captcha.mode === "local-command") strategy = createLocalCommandStrategy({ command: ctx.captcha.localCommand, args: [], timeoutMs: ctx.captcha.localTimeoutMs, tmpDir, logger: ctx.logger });
-  else if (ctx.captcha.mode === "external") strategy = createExternalStrategy({ endpoint: ctx.captcha.externalEndpoint, apiKeyEnv: ctx.captcha.externalApiKeyEnv, allowExternalSolving: ctx.captcha.allowExternalSolving, timeoutMs: ctx.captcha.externalTimeoutMs });
-  else strategy = createDisabledStrategy();
+  const strategy = ctx.captcha.autoSolve ? createAutoStrategy({ solverDir: ctx.captcha.solverDir, logger: ctx.logger, timeoutMs: ctx.captcha.solverTimeoutMs }) : createDisabledStrategy();
   const manager = new CaptchaManager({
     config,
     logger: ctx.logger,
@@ -3306,17 +3548,24 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
     acct.client.captchaManager = captchaFor(acct);
   }
   let raw;
-  try {
-    raw = await acct.client.getPermit(roomNumber, { captchaManager: captchaFor(acct) });
-  } catch (err2) {
-    if (err2?.code === "CAPTCHA_PAUSED" || err2?.code === "USER_CANCELLED" || err2?.code === "CAPTCHA_STRATEGY_DISABLED" || err2?.code === "MANUAL_UNAVAILABLE") {
-      const snap = acct.captchaManager?.snapshot?.() || {};
-      acct.pausedUntil = Number(err2.pausedUntil || snap.pausedUntil) || Date.now() + ctx.captcha.pauseMs;
-      acct.pauseReason = err2.reason || snap.pauseReason || err2.code || "paused";
-      ctx.logger.warn("captcha_paused_account", `[${star.label}] 账号 ${addr.slice(0, 10)}… 验证码暂停约 ${Math.ceil((acct.pausedUntil - Date.now()) / 1e3)} 秒（原因 ${acct.pauseReason}）；不影响其他账号和其他星。`);
+  const runPermit = async () => {
+    try {
+      return await acct.client.getPermit(roomNumber, { captchaManager: captchaFor(acct) });
+    } catch (err2) {
+      if (err2?.code === "CAPTCHA_PAUSED" || err2?.code === "USER_CANCELLED" || err2?.code === "CAPTCHA_STRATEGY_DISABLED" || err2?.code === "MANUAL_UNAVAILABLE" || err2?.code === "CAPTCHA_SOLVER_UNAVAILABLE") {
+        const snap = acct.captchaManager?.snapshot?.() || {};
+        acct.pausedUntil = Number(err2.pausedUntil || snap.pausedUntil) || Date.now() + ctx.captcha.pauseMs;
+        acct.pauseReason = err2.reason || snap.pauseReason || err2.code || "paused";
+        ctx.logger.warn("captcha_paused_account", `[${star.label}] 账号 ${addr.slice(0, 10)}… 验证码暂停约 ${Math.ceil((acct.pausedUntil - Date.now()) / 1e3)} 秒（原因 ${acct.pauseReason}）；不影响其他账号和其他星。`);
+      }
+      throw err2;
     }
-    throw err2;
-  }
+  };
+  const prevLock = acct.lock || Promise.resolve();
+  const chained = prevLock.then(runPermit, runPermit);
+  acct.lock = chained.catch(() => {
+  });
+  raw = await chained;
   const valid = validatePermit(raw, { wallet: addr, room: roomNumber, expectedRound: exp, nowSec: Math.floor(Date.now() / 1e3) });
   return { profile: profileId, permit: valid.permit, signature: valid.signature };
 }

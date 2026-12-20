@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Fatris Page Bridge",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "description": "Optional page-context helper for Fatris entry-permit automation: best-effort page status and allowlisted same-origin POST helper. No keys, no signing, no background network access.",
   "minimum_chrome_version": "111",
   "permissions": ["storage"],

@@ -1,6 +1,33 @@
-# 未验证项 / 推断项清单（v1.10.0）
+# 未验证项 / 推断项清单（v1.11.0）
 
-最后更新：2026-12-20（Asia/Shanghai）。本表把「直接验证过」「只读静态核对」「推断」「未验证」分开，避免把没有执行过的能力当成事实。它适用于原仓库 FTS-Queue-Bot v1.10.0（v1.9.0 的修复版）的 V9 / FStar 入场升级。
+最后更新：2026-12-21（Asia/Shanghai）。本表把「直接验证过」「只读静态核对」「推断」「未验证」分开，避免把没有执行过的能力当成事实。它适用于原仓库 FTS-Queue-Bot **v1.11.0**（基于 v1.10.0）以及 v1.10.0 的 V9 / FStar 入场升级。**v1.11.0 本轮没有发送任何真实链上交易，也没有对真实生产接口做新的 POST 探测**（v1.10.0 记录的真实生产许可 POST / 真实受管浏览器结果保留在下方作为历史记录）；v1.11.0 的新功能全部在本地模拟链 / 单元 / 发行脚本模式测试中验证。
+
+> v1.11.0 的新增未验证项见下面「0. v1.11.0 新增未验证项」；v1.10.0 的完整清单（#1–#36）保留在后面，其中与 v1.11.0 已变化的部分（验证码策略、授权策略、每日场次语义、FStar 领取范围）以第 0 节为准。
+
+## 0. v1.11.0 新增未验证项（先看这里）
+
+| # | 项目 | 状态 | 证据 / 原因 | 影响与复核方法 |
+|---|---|---|---|---|
+| V1 | **真实图形验证码上的 ddddocr / tesseract.js 识别准确率** | **未验证（真实样本）** | 本交付过程没有触发/取得真实 `CAPTCHA_REQUIRED` 图片；自动求解链路的“调用 / 重试 / 暂停 / 答案不落日志 / 临时文件清理”用自绘 `solver.cjs` 验证（S29/S30），求解器准备/复用/兜底安装逻辑用注入桩单元测试验证（`v9-engine.test.mjs`），**没有在真实 captcha 上跑过 ddddocr 或 tesseract.js 的识别率** | 真实首次触发时以官方返回为准；识别失败会按 `CAPTCHA_MAX_ATTEMPTS` 有界重试后暂停该账号 `CAPTCHA_PAUSE_MS`，不绕过验证码。若识别率不理想可在 `captcha-solver/` 查看自动安装的求解器日志 |
+| V2 | 验证码求解器自动安装（pip 装 ddddocr 到 `captcha-solver/pydeps`、npm 装 tesseract.js 到 `captcha-solver/`） | 本地测试（注入桩）+ 未在真实网络/干净旧系统上完整跑过 | 本机已有 python/node，安装路径由单元测试用桩验证；国内镜像列表 tsinghua/aliyun pypi、npmmirror/huaweicloud/tencent npm | 首次真实触发验证码时会现场安装（约 1–3 分钟）；失败（无 python 且 npm 安装失败）会记 `CAPTCHA_SOLVER_UNAVAILABLE` 并按失败处理；请确保磁盘与网络可用 |
+| V3 | **真实链上 FStar 自动领取（claimRefundAndAirdrop / claimWin / claimRefundOnly）** | **未验证（未发送真实交易）** | 遵守“测试不发真实交易”；模拟链实现 `getUserRoundStatus / getRoundInfo / claim*` 与 `claimWin` 最小输出校验，S32 验证分派、防重复、超时退款、未结算不领；真实合约语义/额度/窗口未在链上实测 | 首次开启请用专用小额钱包观察日志与链上结果；`CLAIM_WIN` / `CLAIM_INTERVAL_MS` 可控制节奏 |
+| V4 | V9 / FStar `claimWin` 最小输出与官网一致（`winClaimFloorFts`、`router().getAmountsOut`、`buybackBps`） | 模拟链 + 单元测试（S2、S31、S32）+ 只读 ABI 推断 | 最小输出公式从官网 bundle 的调用逻辑核对并写入模拟链；真实 Router / pair 储备报价、`buybackBps` 返回值未在真实链上调用核对 | 报价失败会回落（V9 用 floor 或 0，FStar 用 1）不阻断领取；真实滑点默认 3%（`CLAIM_WIN_SLIPPAGE_BPS=300`） |
+| V5 | **无限授权优先 / 被拒回落官网页面金额 / 先归零再重试** | 模拟链 + 单元测试（`approve-guard.js`、S1/S7/S27） | 代码逻辑与模拟链的拒绝注入验证；真实 USDT / FTS 代币与队列合约是否接受 `MaxUint256` 未在真实链上验证（绝大多数 ERC20 接受，但未实测） | 被拒绝时会自动回落官网页面金额（V9 1 场、FStar 10 场）并打印日志；真实首次入库前建议 `--dry-run` 或小额观察 |
+| V6 | **同一钱包多浏览器同时登录的登录竞态重试** | 模拟许可 API（生产同款“新挑战覆盖旧挑战”语义）+ 真实生产实测语义（v1.10.0 记录） | 生产实测旧挑战被新挑战覆盖 → 旧签名 `/session` 401 `BAD_LOGIN_SIGNATURE/CHALLENGE_EXPIRED`（v1.10.0 探针记录）；v1.11.0 的换新挑战重试 / `SESSION_EXPIRED` 重认证 / 进程内串行在 S34/S35 与 `v9-engine.test.mjs` 验证；真实多浏览器并发场景未做压测 | 最多重试 4 次（指数退避 + 抖动）；仍失败则本块跳过、下一块继续；不会无限重放 |
+| V7 | **V9 与 FStar 并行入场** | 模拟链（S34：`peakConcurrentPermits>=2`） | 同账号发交易仍由 nonce 互斥串行；真实链并发下的 nonce / gas / 许可 API 限流未实测 | 两通道互不阻塞；若官方限流会按既有退避/暂停处理 |
+| V8 | **站点自动探测 `SITE_DISCOVERY`（真实 fatris.fans 页面 + 实时 bundle）** | 本地测试（`web-sync.js`、`node-and-install.js`、模拟场景）+ 未在真实官网复测 | v1.10.0 时点真实 bundle 出现过相同的 `VITE_*` 键与 `enterQueueWithPermit` 字面量；v1.11.0 新增解析 FStar 键/许可方式/门户/SPA 路由，只用本地夹具与仿站验证；探测到的地址只做链上 `getCode` 校验（不校验合约语义）后覆盖内存配置 | 探测失败/被拒绝会保留内置或 `config.json` 值并打印原因；`sync-web` 可查看探测到的字段与许可方式；若官网大改结构导致探测有误，请以 `--probe` 输出与官网为准，必要时设 `SITE_DISCOVERY=false` 或在 `config.json` 显式覆盖 |
+| V9 | **免密码自动加密（`secret.key` + `wallets.json` v2 + `UPDATE_TOKEN_ENC`）与旧版 v1 迁移** | 本地测试（S21、S37、`auto-encrypt.js`、`wallet-crypto.js`、`update-mock.js`、M10/M11） | 用同格式夹具验证 v1（密码）→ v2（secret.key）迁移、无密码提示、`ftssec1:` Token 加密/解密；**没有真实旧版 v1 密码钱包文件样本** | 旧版 v1 用户：设一次 `FTS_WALLET_PASSWORD` 运行即迁移，之后不再需要；**务必备份 `secret.key`**（丢失后只能 `wadmin clear` 重录） |
+| V10 | **旧系统 / 缺 npm 时自动安装 Node 与依赖（主脚本 + update.sh/ps1）** | 本地测试（`node-and-install.js` 78 项、`update-mock.js` 27 项、M10/M11 管道向导）+ 未在真实干净旧系统 / 真机实测 | 代码路径：Termux `pkg`、Linux 包管理器、官方 Node 二进制到 `runtime/node`、Windows winget / Node zip；下载源 npmmirror / 清华 / nodejs.org 未在本轮真实网络复测（v1.10.0 实测过 Chrome for Testing 下载，不是 Node 下载） | 自动安装失败时会给出明确错误与手动安装提示；需要本机有 `curl/wget/tar`（或 Windows 的 `Expand-Archive`）；真实 Termux 仍需真机复核 |
+| V11 | **PowerShell 版新向导与 `wadmin` 调用** | 本地测试（M11 在 pwsh 7.7.1 上管道跑通 22 项；`update-mock.js` 用 pwsh 跑 `update.ps1`；PowerShell 5.1 仅 Parser 语法校验 errors=0） | Windows 11 自带的是 PowerShell 5.1，本机另有 pwsh 7；**5.1 交互终端下的向导与编码/中文显示未实测** | 若 5.1 下出现异常，可改用 `autofts.sh`（Git Bash/WSL）或安装 PowerShell 7 |
+| V12 | **`wadmin` 子命令（add/del/clear/limit/detect-referrer/set-update-token…）与“添加账号写入失败 / 推荐人检测异常”修复** | 本地测试（S36、S37、M10、M11） | 覆盖重复地址 exit 2、私钥地址不匹配 exit 3、格式错误 exit 4、EIP-55 规范化、推荐人三级解析（V9 链上 → FStar adapter → 官网绑定 API）；`1.txt` 里的具体账号没有在真实链上/真实绑定 API 复测 | 若仍异常，向导会显示 node 给出的具体原因；`node core.js wadmin detect-referrer <地址>` 可单独查看解析结果 |
+| V13 | **灵活资金 FTS 凑单（`FLEX_DONOR_KEEP_FTS` / `ftsToken.transfer`）** | 模拟链（S33）+ `claims-flex.js` | 模拟链验证 B 账号转 3 FTS 给 A 并完成 FStar 入场；真实 FTS 代币 `transfer` 与 FStar 入场扣款未在真实链上验证 | 默认关闭；转出保留额可按需调大（默认 0） |
+| V14 | **v1.10.0 旧脚本用自身 `--update` 升级到 v1.11.0（私有仓库）** | 逻辑/实现：`update-mock.js` 用 v1.11.0 的 `update.js` / `update.sh` / `update.ps1` 在 mock GitHub API 上端到端验证（27 项）；v1.10.0 内嵌更新器已在 2026-12-20 对真实 Release 实测过同一下载路径（Bearer + API asset 回退） | 本轮**没有**用 v1.10.0 脚本对真实 v1.11.0 Release 做一次真实 `--update`（Release 尚未发布时无法预跑；发布后可按 v1.10.0 的 `UP_TO_DATE`→`UPDATED` 逻辑复核） | 若 `--update` 失败，可手动下载 `autofts.sh` / `autofts.ps1` 覆盖；`FTS_UPDATE_TOKEN` / 明文 `UPDATE_TOKEN` 对旧更新器仍有效 |
+| V15 | **设置向导重排（7 大分类）在人机交互终端下的体验** | 自动化管道测试 M10（bash 24 项）/ M11（pwsh 22 项） | 管道输入覆盖了菜单导航与各项保存；真实终端里方向/清屏/滚动等交互未人工逐项点验 | 若有菜单显示问题可反馈；配置项全部可用 `config.json` 手工编辑 |
+| V16 | **`docs/RELEASE_NOTES.md` / README 中未验证描述之外的真实运行效果**（如真实官方的响应码变化、限流/风控、真实浏览器扩展加载在 v1.11.0 的复测） | 未验证 | v1.11.0 未重复 v1.10.0 的真实受管浏览器 / 扩展加载测试（代码未改浏览器/扩展部分，仅版本号与客户端登录重试日志变化） | 见下方 v1.10.0 清单 #23–#25、#34 |
+
+## 1. 总览（v1.10.0 的 10 条，保留历史）
+
+> 以下 #1–#36 为 v1.10.0（2026-12-20）的清单；其中涉及验证码策略（#5、#21、#22）、授权策略（#16）、每日场次语义（#36）、FStar 范围（#7：v1.11.0 起含自动领取）的描述已被 v1.11.0 更新，阅读时以第 0 节与 [RELEASE_NOTES.md](../RELEASE_NOTES.md) 为准。
 
 状态图例：
 
@@ -11,7 +38,7 @@
 - **推断**：基于标准或代码结构的合理推导，未实测；
 - **未验证**：本环境没有执行，不能当作事实。
 
-## 1. 总览（先看这 10 条）
+## 2. 总览（v1.10.0，先看这 10 条）
 
 | # | 结论 / 能力 | 状态 | 说明与影响 |
 |---|---|---|---|
@@ -26,7 +53,7 @@
 | 9 | **扩展在真实浏览器 / 真实页面上的加载** | **已验证（真实 CFT 浏览器 + 真实 fatris 页面，`dist/extension` 固定 ID；2026-12-20）** | 受管无头 Chrome for Testing 加载 `dist/extension`（`EXTENSION_MODE=auto`）：`extension.id = ngpbbjlfpnheagpianioeohabfhgheld`、`loaded=true`、`degraded=false`；同一浏览器在真实 `/dapp/game` 与 `/fstar/` 页面上下文成功取得真实许可。未验证：品牌 Chrome 137+ 是否会忽略 `--load-extension`（可改用 Edge / Chromium / Chrome for Testing）；扩展桥 vs 页面 fetch 两条路径在真实官网各自被走到的比例未单独统计 |
 | 10 | **生产环境限流 / 风控节奏** | **未验证** | 官方可能在任意时刻限频、加验证码、调整许可发放或熔断。脚本只做有界重试/退避/暂停，不绕过；真实运行中遇到 `429` / `CAPTCHA_REQUIRED` / `circuitTripped=true` 等以真实响应为准 |
 
-## 2. 逐项细节
+## 3. 逐项细节（v1.10.0 历史）
 
 | # | 项目 | 状态 | 证据 / 原因 | 影响与复核方法 |
 |---|---|---|---|---|
@@ -57,12 +84,12 @@
 | 35 | V9 `enterQueueWithPermit` 4 参数 ABI 与真实合约的匹配 | **静态核对（2026-12-20 bundle）+ 只读链上 revert + 模拟链端到端** | 官网 bundle ABI 与调用为 4 参数（selector `0xb4772649`）；对真实 V9 队列用 4 参数编码 `eth_call` 返回业务 revert `QueueV9: permit round`（进入许可校验），3 参数 selector 返回 `missing revert data`（#11）；模拟链 S23 等以 4 参数编码实际发送并验签成功 | 真实链上**成功**入场仍需资金钱包实测；本次仅证明编码/selector 被合约识别并走到许可校验，不代表许可有效或资金足够 |
 | 36 | V9 官方每日场次上限（UTC+8 日界）与跨日 | 静态核对（官网前端公式）+ 模拟链 S25 + 真实只读 | 官网前端：`dailyRoundLimit>0 && todayRoundsDay===floor((nowSec+8*3600)/86400) && todayRounds>=dailyRoundLimit`；模拟链 S25 验证当日满额零交易零许可请求、跨日不误判；真实链只读 room0 `todayRounds` 低于上限 | 真实满额时刻未遇到；若官方公式调整，以当时官网/链上为准 |
 
-## 3. 停止条件与本版本处理
+## 4. 停止条件与本版本处理
 
 | 可能触发停止的情况 | 本版本的处理 |
 |---|---|
 | 无法只读核对新接口 / 许可链 | V9 与 FStar 地址/ABI/API 已用 2026-12-19/20 官方 bundle 静态核对，并完成真实生产许可 POST（不上链）与真实受管浏览器页面许可验证；真实链上入场交易明确列为未验证。若线上 bundle 变化导致 `--probe`/只读核对不一致，以最新官网为准，不硬跑 |
-| 模拟链 / 本地测试失败且无法定位 | 见 TEST-REPORT；v1.10.0 的模拟链 S1–S30、V9/FStar 门禁 S23–S30、发行脚本模式 M1–M9 与 `run-all` 21 项均通过；失败时脚本不发送真实交易 |
+| 模拟链 / 本地测试失败且无法定位 | 见 TEST-REPORT；v1.11.0 的模拟链 S1–S37（285 项）、V9/FStar 门禁 S23–S30、发行脚本模式 M1–M11（85 项）与 `run-all` 22 项均通过（v1.10.0 历史：S1–S30、M1–M9、21 项）；失败时脚本不发送真实交易 |
 | 真实 Termux 无头 Chromium/CDP 不可用 | 本机仅做平台适配路径；真机不可用时会告警并降级 Node 最小请求头（仍可能完成许可，但能力有限）；需真机复核 |
 | 扩展自动加载需要超出浏览器支持机制 | 不绕过浏览器策略；`auto` 明确降级 CDP-only，`on` 失败告警并停用受管浏览器并降级 Node 最小请求头，不假装成功；Termux 强制禁用；已在 Chrome for Testing 验证可加载固定 ID 扩展 |
 | 测试需要真实链发送交易 | 所有自动测试都不发真实交易；真实链仅只读（另加真实生产许可 POST，属于链下登录/许可，不上链）。真实入场由用户显式 `--run` 触发 |

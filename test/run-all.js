@@ -27,6 +27,7 @@ const SUITE = [
   ['daily-limit.js', []],
   ['safety-guards.js', []],
   ['update-vercmp.js', []],
+  ['update-mock.js', []],
   ['dep-install.js', []],
   ['release-consistency.js', []],
   ['perf-guards.js', []],

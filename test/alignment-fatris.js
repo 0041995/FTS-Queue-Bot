@@ -127,9 +127,30 @@ for (const sig of SITE_QUEUE_ABI) {
 check('roomConfigs 九字段与官网输出一致',
   abiBlock.includes('function roomConfigs(uint8 room) view returns (uint256 ticketPrice, uint256 maxCapacity, uint256 winnerCount, uint256 loserAirdropUsd, uint256 quotaThreshold, bool enabled, uint16 dailyRoundLimit, uint16 todayRounds, uint32 todayRoundsDay)'));
 // 推荐人解析必须真的调用 referrerOfV2（v1.8.5 前 ABI 缺失导致该功能从未生效）
-check('resolveReferrer 调用 referrerOfV2', /resolveReferrer[\s\S]{0,600}referrerOfV2\(inst\.address\)/.test(core));
-// claimWin 与官网一致传 minFtsOut=0（官网写交易 args:[room, roundId, BigInt(0)]）
-check('claimWin 传参 (room, r, 0) 与官网一致', core.includes("method: 'claimWin'") && /args: \[room, r, 0\]/.test(core));
+// v1.11.0: 与官网 uC() 一致 —— 链上 referrerOfV2 → FStar referralAdapter(同一份链上关系) → 官网绑定 API 回落
+check('resolveReferrer 经 detectReferrerFor 自动识别', /async function resolveReferrer\(inst\)[\s\S]{0,500}detectReferrerFor\(inst\.address/.test(core));
+check('detectReferrerViaRpc 调用 referrerOfV2(address)', /async function detectReferrerViaRpc\(addr, rpcCall\)[\s\S]{0,300}referrerOfV2\(addr\)/.test(core));
+check('detectReferrerFor 回落官网绑定 API /api/game-stats/bindings/user/<地址>',
+  /function fetchBindingReferrer\(addr\)[\s\S]{0,500}\/api\/game-stats\/bindings\/user\//.test(core) && /if \(r\) return r;\s*\n\s*return await fetchBindingReferrer\(addr\);/.test(core));
+check('FStar referralAdapter 地址 = 官网 VITE_REFERRAL_ADAPTER', core.includes("FSTAR_REFERRAL_ADAPTER_ADDR = '0x61773098E9aF2e1a979bF30eCf83dB2915BC48c6'"));
+check('FSTAR_TOKEN_ADDR 默认 = 官方 FStar 代币 VITE_FSTAR_TOKEN', defaultOf('FSTAR_TOKEN_ADDR') === FSTAR.TOKEN, defaultOf('FSTAR_TOKEN_ADDR'));
+check('FTS_TOKEN_ADDR 默认 = 官方 FTS 母币 VITE_FTS_TOKEN', defaultOf('FTS_TOKEN_ADDR') === FSTAR.FTS, defaultOf('FTS_TOKEN_ADDR'));
+// claimWin 与官网当前实现一致: minFtsOut = max(winClaimFloorFts(room), router.getAmountsOut(USDT→FTS)×(1-滑点))
+check('claimWin 传参 (room, r, minFtsOut) —— 不再固定 0', core.includes("method: 'claimWin'") && /args: \[room, r, minFtsOut\]/.test(core) && !/args: \[room, r, 0\]/.test(core));
+check('V9 claimWin minFtsOut 由官网同款公式计算(winClaimFloorFts + router 报价 × 滑点)',
+  /async function computeV9ClaimWinMinOut\(inst, room, ticketPrice\)[\s\S]{0,900}winClaimFloorFts\(room\)[\s\S]{0,600}getAmountsOut\(/.test(core) && abiBlock.includes('function winClaimFloorFts(uint8 room) view returns (uint256)') && abiBlock.includes('function router() view returns (address)'));
+const fstarAbiNow = core.slice(core.indexOf('const FSTAR_QUEUE_ABI = ['), core.indexOf('];', core.indexOf('const FSTAR_QUEUE_ABI = [')));
+check('FStar claimWin minFstarBought 由官网同款公式计算(buybackBps + FTS→FSTAR 报价 × 滑点)',
+  /async function computeFStarClaimMinOut\(inst, ticketFts\)[\s\S]{0,900}buybackBps\(\)[\s\S]{0,600}getAmountsOut\(/.test(core) && fstarAbiNow.includes('function buybackBps() view returns (uint256)') && fstarAbiNow.includes('function router() view returns (address)'));
+check('FStar 自动领取循环(fstarClaimLoop): state2 中奖 claimWin / 未中奖 claimRefundAndAirdrop / state3 claimRefundOnly',
+  core.includes('async function fstarClaimLoop(inst)') && /rec\.state === 2 && isWinner[\s\S]{0,2800}method: 'claimWin'/.test(core)
+  && /rec\.state === 3 \? 'claimRefundOnly' : 'claimRefundAndAirdrop'/.test(core)
+  && /fstarQueueOf\(p\)\.getUserRoundStatus\(room, r, inst\.address\)/.test(core));
+check('FStar 领取循环在启动时自动运行(与 V9 领取并行)',
+  (core.match(/fstarClaimLoop\(inst\)/g) || []).length >= 3);
+check('ROUTER_ABI 含 getAmountsOut(官网 claimWin 报价用)', /const ROUTER_ABI = \[[\s\S]{0,200}function getAmountsOut\(uint256 amountIn, address\[\] path\) view returns \(uint256\[\] amounts\)/.test(core));
+check('APPROVE_MODE 默认 infinite(有无限给无限)', /APPROVE_MODE:[^\n]*?\|\| 'infinite'/.test(core));
+check('SITE_DISCOVERY 默认开启(子母币/市场/许可方式自动探测)', /SITE_DISCOVERY: cfgBool\([^\n]*?, true, 'SITE_DISCOVERY'\)/.test(core));
 // V9/FStar 协议级接线（全部为源码断言，不发交易）
 check('V9 入场先调用 V9ENGINE.acquirePermit(profile=v9)', /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile: 'v9'/.test(core));
 check('FStar 入场调用 V9ENGINE.acquirePermit(profile=fstar)', /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile: 'fstar'/.test(core));
@@ -141,8 +162,12 @@ check('FStar 有独立风控/每日额度/每轮 1 席检查', core.includes('is
 const fstarAbiBlock = core.slice(core.indexOf('const FSTAR_QUEUE_ABI = ['), core.indexOf('];', core.indexOf('const FSTAR_QUEUE_ABI = [')));
 check('FSTAR_QUEUE_ABI 含官方 enterQueueWithPermit 三参数(无 referrer)', fstarAbiBlock.includes('function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)'));
 check('FSTAR_QUEUE_ABI 含 getRoundInfo/getUserRoundStatus/roundsRemainingToday', fstarAbiBlock.includes('function getRoundInfo(') && fstarAbiBlock.includes('function getUserRoundStatus(') && fstarAbiBlock.includes('function roundsRemainingToday('));
-check('FStar 门票使用母币 FTS：精确授权给 FStar queue', /ensureFStarFunds[\s\S]{0,3000}FTS 授权/.test(core) && /args: \[CFG\.FSTAR_QUEUE_ADDR, ticketFts\]/.test(core));
-check('浏览器/验证码开关接入 V9 引擎设置', core.includes('browserAuto: CFG.BROWSER_AUTO') && core.includes('captchaMode: CFG.CAPTCHA_MODE'));
+check('FStar 门票使用母币 FTS：走统一授权策略给 FStar queue(默认无限，被拒回落官网档位)',
+  /async function ensureFStarFunds\(inst, ticketFts, room\)[\s\S]{0,2600}approveEntryAllowance\(inst, \{[\s\S]{0,300}label: 'FTS'[\s\S]{0,200}spender: CFG\.FSTAR_QUEUE_ADDR/.test(core));
+check('打子币缺 FTS 时灵活资金决策同样生效(tryFlexTopUp 传 ticketFts)',
+  /async function ensureFStarFunds[\s\S]{0,700}tryFlexTopUp\(inst, 0n, 0n, ticketFts\)/.test(core));
+check('浏览器/验证码开关接入 V9 引擎设置(验证码只有自动识别开关 CAPTCHA_AUTO_SOLVE)',
+  core.includes('browserAuto: CFG.BROWSER_AUTO') && core.includes('captchaAutoSolve: CFG.CAPTCHA_AUTO_SOLVE !== false') && !core.includes('captchaMode: CFG.CAPTCHA_MODE'));
 
 // ---------- 3. 市场 ABI 与官网 escrow 对齐 ----------
 console.log('\n--- 3. 市场 ABI 对齐 ---');
@@ -209,16 +234,14 @@ check('半残节点 meowrpc 不在任何默认清单', !corePool.some(u => u.inc
 check('失联节点 sentio 不在任何默认清单', !corePool.some(u => u.includes('sentio')) && !probePool.some(u => u.includes('sentio')));
 check('并发脆弱 drpc 不在 HTTP 清单(WSS 保留)', !corePool.some(u => u.includes('drpc')) && !probePool.some(u => u.includes('drpc')));
 check('剥离 revert data 的 blockrazor 不在任何默认清单', !corePool.some(u => u.includes('blockrazor')) && !probePool.some(u => u.includes('blockrazor')));
-// 向导推荐人探测: 与 core 同队列地址，兜底节点不含慢到不可用的 1rpc
-// (sh 模板函数名 detect_referrer，ps1 模板函数名 Get-AutoReferrer)
-for (const [name, tpl, fnName] of [['sh', shTpl, 'detect_referrer'], ['ps1', psTpl, 'Get-AutoReferrer']]) {
-  const at = tpl.indexOf(fnName);
-  check(`向导(${name}) 存在推荐人探测函数 ${fnName}`, at >= 0);
-  const seg = at >= 0 ? tpl.slice(at, at + 1600) : '';
-  check(`向导(${name}) 推荐人探测用 referrerOfV2 + 官网队列地址`,
-    seg.includes('referrerOfV2') && seg.includes(SITE.VITE_P2_QUEUE));
-  check(`向导(${name}) 兜底节点不含 1rpc.io(实测 eth_call 14.6s)`, !seg.includes('1rpc.io'));
+// 向导推荐人探测 v1.11.0: 统一走 `node core.js wadmin detect-referrer <地址>`(链上 referrerOfV2 +
+// FStar referralAdapter + 官网绑定 API 回落，与官网 uC() 一致)；模板不再内联探测脚本，也不含 1rpc.io
+for (const [name, tpl] of [['sh', shTpl], ['ps1', psTpl]]) {
+  check(`向导(${name}) 推荐人检测经 wadmin detect-referrer`, tpl.includes('detect-referrer'));
+  check(`向导(${name}) 不含 1rpc.io(实测 eth_call 14.6s)`, !tpl.includes('1rpc.io'));
 }
+check('core 提供 wadmin detect-referrer 子命令', core.includes("sub === 'detect-referrer'") && core.includes('detectReferrerFor(addr)'));
+check('core 默认节点池不含 1rpc.io', !corePool.some(u => u.includes('1rpc.io')));
 
 // ---------- 7. 失效命令文案清理 ----------
 console.log('\n--- 7. 命令文案 ---');

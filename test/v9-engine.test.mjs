@@ -14,6 +14,7 @@ import { CaptchaManager } from '../src/v9/captcha/manager.mjs';
 import { LocalWalletAdapter } from '../src/v9/wallet/adapters.mjs';
 import { buildMinimalHeaders } from '../src/v9/http/headers.mjs';
 import { findChromeExecutable } from '../src/v9/platform.mjs';
+import { ensureCaptchaSolver, normalizeSolverAnswer, createAutoStrategy, _test as autoSolverTest } from '../src/v9/captcha/auto-solver.mjs';
 
 const require = createRequire(import.meta.url);
 const V9 = require('../src/v9.js');
@@ -49,6 +50,13 @@ function makeServer(opts = {}) {
     fstarExpected: opts.fstarExpected || 120,
     requireCaptchaV9: Boolean(opts.requireCaptchaV9),
     fstarCaptchaFlow: Boolean(opts.fstarCaptchaFlow),
+    // v1.11.0: 生产实测语义 —— 同一钱包新的 /challenge 会覆盖旧挑战；/session 用旧签名 -> BAD_LOGIN_SIGNATURE，
+    // 已用过的挑战 -> CHALLENGE_EXPIRED。另提供 raceSessions(模拟其它浏览器并发登录抢先覆盖) 与 expireSessionOnce。
+    raceSessions: Number(opts.raceSessions || 0),
+    raceLeft: Number(opts.raceSessions || 0),
+    expireSessionOnce: Boolean(opts.expireSessionOnce),
+    expiredOnce: false,
+    verifyOldChallenge: Boolean(opts.verifyOldChallenge),
   };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -68,16 +76,27 @@ function makeServer(opts = {}) {
     const action = m[2];
     if (action === 'challenge') {
       const wallet = String(body?.wallet || '').toLowerCase();
-      const message = `fts-${profile}-login:${wallet}:${Date.now()}:${Math.random()}`;
-      state.challenges.set(`${profile}|${wallet}`, message);
+      const message = `fts-${profile}-login:${wallet}:${Date.now()}:${++state.nonce}:${Math.random()}`;
+      state.challenges.set(`${profile}|${wallet}`, { message, used: false });
       return json(200, { message });
     }
     if (action === 'session') {
       const wallet = String(body?.wallet || '').toLowerCase();
-      const message = state.challenges.get(`${profile}|${wallet}`);
+      const ch = state.challenges.get(`${profile}|${wallet}`);
+      const message = ch && ch.message;
+      if (state.raceLeft > 0) {
+        // 模拟: 请求发出后、/session 之前，另一个浏览器/网页登录同一钱包并把挑战覆盖成新的
+        state.raceLeft--;
+        const newer = `fts-${profile}-login:${wallet}:${Date.now()}:${++state.nonce}:other-browser`;
+        state.challenges.set(`${profile}|${wallet}`, { message: newer, used: false });
+        return json(401, { error: 'BAD_LOGIN_SIGNATURE', message: '钱包登录签名无效' });
+      }
       let signer = null;
       try { signer = verifyMessage(message || '', String(body?.signature || '')); } catch { signer = null; }
-      if (!message || !signer || signer.toLowerCase() !== wallet) return json(401, { error: 'INVALID_SIGNATURE', message: 'bad signature' });
+      if (!message || !signer || signer.toLowerCase() !== wallet) return json(401, { error: 'BAD_LOGIN_SIGNATURE', message: '钱包登录签名无效' });
+      if (state.verifyOldChallenge && ch.used) return json(401, { error: 'CHALLENGE_EXPIRED', message: '登录挑战已过期' });
+      if (state.verifyOldChallenge && message && String(body?.message || '') && body.message !== message) return json(401, { error: 'BAD_LOGIN_SIGNATURE', message: '钱包登录签名无效' });
+      if (ch) ch.used = true;
       const token = `${profile}-token-${++state.token}`;
       state.sessions.set(token, { profile, wallet });
       const expiresAt = profile === 'fstar' ? Math.floor(Date.now() / 1000) + 3600 : Date.now() + 3600 * 1000;
@@ -94,6 +113,11 @@ function makeServer(opts = {}) {
       return json(200, profile === 'fstar' ? { ok: true, details } : details);
     }
     if (action === 'permit') {
+      if (state.expireSessionOnce && !state.expiredOnce) {
+        state.expiredOnce = true;
+        state.sessions.delete(token);
+        return json(401, { error: 'SESSION_EXPIRED', message: '会话已过期' });
+      }
       const room = Number(body?.room);
       if (!Number.isInteger(room) || room < 0 || room > 255) return json(400, { error: 'BAD_ROOM' });
       if (profile === 'v9') {
@@ -148,7 +172,7 @@ async function waitFor(fn, timeoutMs = 8000, label = 'condition') {
 function testConfig(server, root, logger, extra = {}) {
   return {
     root,
-    version: '1.9.0',
+    version: '1.11.0',
     gameUrl: `${server.url}/game`,
     fstarGameUrl: `${server.url}/fstar/`,
     permitApiBase: `${server.url}/api/entry-permit`,
@@ -159,11 +183,12 @@ function testConfig(server, root, logger, extra = {}) {
     browserEnvVary: true,
     browserStaggerMs: 0,
     extensionMode: 'off',
-    captchaMode: 'disabled',
+    // v1.11.0: 验证码只有一个开关 captchaAutoSolve；测试默认关闭，验证码用例单独打开
+    captchaAutoSolve: false,
     captchaMaxAttempts: 2,
     captchaBackoffMs: 100,
     captchaPauseMs: 1000,
-    captchaManualTimeoutMs: 10000,
+    captchaSolverTimeoutMs: 5000,
     logger: logger.logger,
     ...extra,
   };
@@ -229,36 +254,236 @@ test('V9: 许可 round 与本地 expectedRound 不一致时拒绝（不提交过
   }
 });
 
-test('验证码: CAPTCHA_REQUIRED 通过人工文件通道作答，答案不落日志且临时文件被清理', async () => {
+test('验证码(自动识别): CAPTCHA_REQUIRED 由脚本自动调用求解器作答，答案不落日志且临时图被清理', async () => {
   const server = await makeServer({ requireCaptchaV9: true });
   const root = tempRoot();
   const cap = makeLogger();
-  process.env.FTS_CAPTCHA_FORCE_FILE = '1';
   try {
-    V9.configure(testConfig(server, root, cap, { captchaMode: 'manual', captchaMaxAttempts: 2 }));
+    // 测试夹具: <root>/captcha-solver/solver.cjs (与真实自动安装/自定义求解器同一入口)
+    const solverDir = path.join(root, 'captcha-solver');
+    fs.mkdirSync(solverDir, { recursive: true });
+    fs.writeFileSync(path.join(solverDir, 'solver.cjs'), "process.stdout.write('ABCDE\\n');\n", 'utf8');
+    V9.configure(testConfig(server, root, cap, { captchaAutoSolve: true, captchaMaxAttempts: 2 }));
     const wallet = Wallet.createRandom();
-    const answerPath = path.join(root, 'logs', `captcha-answer-v9-${wallet.address.slice(2, 8).toLowerCase()}.txt`);
-    const solving = V9.acquirePermit({ profile: 'v9', address: wallet.address, privateKey: wallet.privateKey, room: 0, expectedRound: '840' });
-    await waitFor(() => {
-      const dir = path.join(root, 'logs', 'captcha');
-      return fs.existsSync(dir) && fs.readdirSync(dir).some((f) => f.startsWith('manual-'));
-    }, 8000, 'manual captcha image');
-    fs.mkdirSync(path.dirname(answerPath), { recursive: true });
-    fs.writeFileSync(answerPath, 'ABCDE', 'utf8');
-    const res = await solving;
+    const res = await V9.acquirePermit({ profile: 'v9', address: wallet.address, privateKey: wallet.privateKey, room: 0, expectedRound: '840' });
     assert.equal(res.permit.round, '840');
-    assert.equal(fs.existsSync(answerPath), false);
-    const capDir = path.join(root, 'logs', 'captcha');
-    assert.equal(fs.existsSync(capDir) ? fs.readdirSync(capDir).length : 0, 0);
-    assert.ok(cap.messages.some((m) => m.includes('需要人工验证码')));
+    assert.ok(cap.messages.some((m) => m.includes('验证码自动识别完成')), '应记录自动识别完成事件');
     assert.equal(cap.messages.join('\n').includes('ABCDE'), false, '答案绝不能出现在日志消息中');
-    // 答案文件被读取后立即删除；服务器只看到一次带验证码的 POST。
+    const tmpDir = path.join(solverDir, 'tmp');
+    assert.equal(fs.existsSync(tmpDir) ? fs.readdirSync(tmpDir).length : 0, 0, '验证码临时图片应清理');
     const permitReqs = server.state.requests.filter((r) => r.path === '/api/entry-permit/permit');
-    assert.equal(permitReqs.filter((r) => r.body?.captchaAnswer).length, 1);
+    const withAnswer = permitReqs.filter((r) => r.body?.captchaAnswer);
+    assert.equal(withAnswer.length, 1);
+    assert.equal(withAnswer[0].body.captchaAnswer, 'ABCDE');
   } finally {
-    delete process.env.FTS_CAPTCHA_FORCE_FILE;
     await V9.close();
     await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('验证码(自动识别): 连续错误达上限后暂停账号(CAPTCHA_PAUSED)，暂停期内不再请求许可接口', async () => {
+  const server = await makeServer({ requireCaptchaV9: true });
+  const root = tempRoot();
+  const cap = makeLogger();
+  try {
+    const solverDir = path.join(root, 'captcha-solver');
+    fs.mkdirSync(solverDir, { recursive: true });
+    fs.writeFileSync(path.join(solverDir, 'solver.cjs'), "process.stdout.write('ZZZZZ\\n');\n", 'utf8');
+    V9.configure(testConfig(server, root, cap, { captchaAutoSolve: true, captchaMaxAttempts: 2, captchaBackoffMs: 20, captchaPauseMs: 5000 }));
+    const wallet = Wallet.createRandom();
+    const args = { profile: 'v9', address: wallet.address, privateKey: wallet.privateKey, room: 0, expectedRound: '840' };
+    await assert.rejects(() => V9.acquirePermit(args), (err) => err.code === 'CAPTCHA_PAUSED' || /验证码/.test(String(err.message)));
+    const withAnswer = server.state.requests.filter((r) => r.path === '/api/entry-permit/permit' && r.body?.captchaAnswer);
+    assert.equal(withAnswer.length, 2, '最多提交 maxAttempts 次答案，不会无限重试');
+    assert.ok(cap.messages.some((m) => m.includes('验证码暂停')), '应记录账号暂停');
+    const before = server.state.requests.length;
+    await assert.rejects(() => V9.acquirePermit(args), (err) => err.code === 'CAPTCHA_PAUSED' || /暂停/.test(String(err.message)));
+    assert.equal(server.state.requests.length, before, '暂停窗口内不应再发任何许可请求');
+    assert.equal(cap.messages.join('\n').includes('ZZZZZ'), false);
+  } finally {
+    await V9.close();
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('验证码(自动识别): 关闭开关时遇到验证码不识别、直接暂停该账号', async () => {
+  const server = await makeServer({ requireCaptchaV9: true });
+  const root = tempRoot();
+  const cap = makeLogger();
+  try {
+    V9.configure(testConfig(server, root, cap, { captchaAutoSolve: false }));
+    const wallet = Wallet.createRandom();
+    const args = { profile: 'v9', address: wallet.address, privateKey: wallet.privateKey, room: 0, expectedRound: '840' };
+    await assert.rejects(() => V9.acquirePermit(args));
+    const withAnswer = server.state.requests.filter((r) => r.path === '/api/entry-permit/permit' && (r.body?.captchaAnswer || r.body?.captchaId));
+    assert.equal(withAnswer.length, 0, '关闭自动识别后不提交任何验证码答案');
+    assert.ok(cap.messages.some((m) => m.includes('验证码暂停') || m.includes('暂停')));
+  } finally {
+    await V9.close();
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('登录竞态(多浏览器同时登录同一钱包): /session 被并发挑战覆盖(401 BAD_LOGIN_SIGNATURE)自动换新挑战重试成功', async () => {
+  const server = await makeServer({ raceSessions: 2 });
+  const root = tempRoot();
+  const logger = makeLogger();
+  try {
+    const wallet = Wallet.createRandom();
+    const baseUrl = `${server.url}/api/entry-permit`;
+    const client = new EntryPermitClient({
+      baseUrl,
+      walletAddress: wallet.address,
+      wallet: new LocalWalletAdapter({ privateKey: wallet.privateKey }),
+      transport: createNodeTransport({ baseUrl, headersBuilder: ({ token }) => buildMinimalHeaders({ token }) }),
+      logger: logger.logger,
+      maxLoginRetries: 4,
+      loginBackoffBaseMs: 1,
+      loginBackoffMaxMs: 5,
+    });
+    const data = await client.getPermit(0);
+    assert.equal(data.permit.round, '840');
+    const sessionCalls = server.state.requests.filter((r) => r.path === '/api/entry-permit/session');
+    assert.equal(sessionCalls.length, 3, '2 次被并发登录覆盖 + 1 次成功');
+    assert.equal(client.metrics.loginRetries, 2);
+    assert.ok(logger.messages.some((m) => m.includes('并发登录覆盖')), '应记录登录重试原因');
+    assert.equal(logger.messages.join('\n').includes(wallet.privateKey), false);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('登录竞态: 超过 maxLoginRetries 次仍被覆盖则明确失败(不会无限重试)', async () => {
+  const server = await makeServer({ raceSessions: 5 });
+  const root = tempRoot();
+  const logger = makeLogger();
+  try {
+    const wallet = Wallet.createRandom();
+    const baseUrl = `${server.url}/api/entry-permit`;
+    const client = new EntryPermitClient({
+      baseUrl, walletAddress: wallet.address,
+      wallet: new LocalWalletAdapter({ privateKey: wallet.privateKey }),
+      transport: createNodeTransport({ baseUrl, headersBuilder: ({ token }) => buildMinimalHeaders({ token }) }),
+      logger: logger.logger, maxLoginRetries: 2, loginBackoffBaseMs: 1, loginBackoffMaxMs: 2,
+    });
+    await assert.rejects(() => client.getPermit(0), (err) => err.code === 'BAD_LOGIN_SIGNATURE');
+    const sessionCalls = server.state.requests.filter((r) => r.path === '/api/entry-permit/session');
+    assert.equal(sessionCalls.length, 2);
+    assert.equal(client.metrics.loginRetries, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('会话过期(SESSION_EXPIRED): 自动清会话、重新挑战登录并重试一次成功', async () => {
+  const server = await makeServer({ expireSessionOnce: true });
+  const root = tempRoot();
+  const logger = makeLogger();
+  try {
+    const wallet = Wallet.createRandom();
+    const baseUrl = `${server.url}/api/entry-permit`;
+    const client = new EntryPermitClient({
+      baseUrl, walletAddress: wallet.address,
+      wallet: new LocalWalletAdapter({ privateKey: wallet.privateKey }),
+      transport: createNodeTransport({ baseUrl, headersBuilder: ({ token }) => buildMinimalHeaders({ token }) }),
+      logger: logger.logger, maxLoginRetries: 3, loginBackoffBaseMs: 1, loginBackoffMaxMs: 2,
+    });
+    const data = await client.getPermit(0);
+    assert.equal(data.permit.round, '840');
+    assert.equal(server.state.requests.filter((r) => r.path === '/api/entry-permit/challenge').length, 2);
+    assert.equal(server.state.requests.filter((r) => r.path === '/api/entry-permit/session').length, 2);
+    assert.equal(client.metrics.sessionRefreshes, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('同账号并发申请许可: 引擎按账号串行化，登录只做一次(不会互相覆盖挑战)', async () => {
+  const server = await makeServer();
+  const root = tempRoot();
+  try {
+    V9.configure(testConfig(server, root, makeLogger()));
+    const wallet = Wallet.createRandom();
+    const args = { profile: 'v9', address: wallet.address, privateKey: wallet.privateKey, room: 0, expectedRound: '840' };
+    const [a, b] = await Promise.all([V9.acquirePermit(args), V9.acquirePermit(args)]);
+    assert.equal(a.permit.round, '840');
+    assert.equal(b.permit.round, '840');
+    assert.notEqual(a.permit.nonce, b.permit.nonce);
+    const challenges = server.state.requests.filter((r) => r.path === '/api/entry-permit/challenge').length;
+    assert.equal(challenges, 1, '串行化后第二次申请复用会话，只登录一次');
+    assert.equal(server.state.requests.filter((r) => r.path === '/api/entry-permit/permit').length, 2);
+  } finally {
+    await V9.close();
+    await server.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('验证码求解器: 自动准备/复用/兜底安装逻辑(注入桩，不联网) + 答案规范化', async () => {
+  const root = tempRoot();
+  try {
+    // 1) 已有自定义 solver.cjs 直接复用
+    const dir1 = path.join(root, 's1');
+    fs.mkdirSync(dir1, { recursive: true });
+    fs.writeFileSync(path.join(dir1, 'solver.cjs'), "process.stdout.write('AB12\\n');\n");
+    const d1 = ensureCaptchaSolver({ solverDir: dir1, run: () => ({ status: 1, stdout: '', stderr: '' }), platform: 'linux', env: {} });
+    assert.equal(d1.kind, 'custom');
+    assert.equal(d1.command, process.execPath);
+    // 2) Python 可用 -> 安装 ddddocr 到 solverDir/pydeps 并 selftest 通过
+    const dir2 = path.join(root, 's2');
+    const calls2 = [];
+    const run2 = (cmd, args) => {
+      calls2.push([cmd, ...args].join(' '));
+      if (args.includes('-c')) return { status: 0, stdout: '3\n', stderr: '' };
+      if (args.includes('install') && args.includes('ddddocr')) return { status: 0, stdout: '', stderr: '' };
+      if (args.includes('--selftest')) return { status: 0, stdout: 'OK\n', stderr: '' };
+      return { status: 1, stdout: '', stderr: '' };
+    };
+    const d2 = ensureCaptchaSolver({ solverDir: dir2, run: run2, platform: 'linux', env: {}, npmMirrors: ['https://registry.npmmirror.com'], pypiMirrors: ['https://pypi.tuna.tsinghua.edu.cn/simple'], pypiMirrors2: [] });
+    assert.equal(d2.kind, 'ddddocr');
+    assert.ok(calls2.some((c) => c.includes('pip') && c.includes('install') && c.includes('ddddocr') && c.includes('pypi.tuna.tsinghua.edu.cn') && c.includes('--target')), '应使用国内 pip 镜像安装到脚本目录');
+    assert.ok(fs.existsSync(path.join(dir2, 'installed.json')));
+    // 3) 无 Python -> 走 npm 镜像安装 tesseract.js 兜底
+    const dir3 = path.join(root, 's3');
+    const calls3 = [];
+    const run3 = (cmd, args) => {
+      calls3.push([cmd, ...args].join(' '));
+      if (cmd === 'python3' || cmd === 'python' || cmd === 'py') return { status: 127, stdout: '', stderr: 'not found' };
+      if (cmd === 'npm' && args[0] === 'install') {
+        fs.mkdirSync(path.join(dir3, 'node_modules', 'tesseract.js'), { recursive: true });
+        fs.writeFileSync(path.join(dir3, 'node_modules', 'tesseract.js', 'package.json'), '{}');
+        return { status: 0, stdout: '', stderr: '' };
+      }
+      if (args.includes('--selftest')) return { status: 0, stdout: 'OK\n', stderr: '' };
+      return { status: 1, stdout: '', stderr: '' };
+    };
+    const d3 = ensureCaptchaSolver({ solverDir: dir3, run: run3, platform: 'linux', env: {}, npmMirrors: ['https://registry.npmmirror.com'], pypiMirrors: ['https://pypi.tuna.tsinghua.edu.cn/simple'] });
+    assert.equal(d3.kind, 'tesseract');
+    assert.ok(calls3.some((c) => c.includes('npm install') && c.includes('registry.npmmirror.com') && c.includes('tesseract.js')), '应使用国内 npm 镜像安装 tesseract.js');
+    // 4) 答案规范化: 取最后一行/去空白/空/过长拒绝
+    assert.equal(normalizeSolverAnswer('noise\n AB 12 \n'), 'AB12');
+    assert.throws(() => normalizeSolverAnswer('  \n'), (e) => e.code === 'CAPTCHA_SOLVER_EMPTY');
+    assert.throws(() => normalizeSolverAnswer('x'.repeat(101)), (e) => e.code === 'CAPTCHA_ANSWER_INVALID');
+    // 5) createAutoStrategy 走注入求解器，只输出答案且临时图清理
+    const dir4 = path.join(root, 's4');
+    fs.mkdirSync(dir4, { recursive: true });
+    const logs = [];
+    const strat = createAutoStrategy({
+      solverDir: dir4, logger: { info: (e, m, f) => logs.push([e, m, f]), warn: () => { } }, timeoutMs: 2000,
+      ensureFn: () => ({ kind: 'custom', command: 'x', args: [], solverDir: dir4 }),
+      solveImpl: async (solver, file) => { assert.ok(fs.existsSync(file), '临时图应存在'); return 'Q7W9\n'; },
+    });
+    const out = await strat.solve({ challenge: { captchaId: 'c1', mimeType: 'image/png', imageBytes: Buffer.from([1, 2, 3]) } });
+    assert.deepEqual(out, { captchaId: 'c1', captchaAnswer: 'Q7W9' });
+    assert.equal(JSON.stringify(logs).includes('Q7W9'), false, '日志/字段只含答案长度，不含答案');
+    assert.equal(fs.readdirSync(path.join(dir4, 'tmp')).length, 0);
+  } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

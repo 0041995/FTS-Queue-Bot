@@ -1,3 +1,147 @@
+# v1.11.0 — FStar 子币自动领取 + 每日场次新语义 / 单账号删除 + 免密码自动加密 + 验证码单开关自动 OCR + 双币统一与站点自动探测 + 向导重排 + 旧系统自动装 Node + 并发登录/无限授权/并行入场修复
+
+发布日期：2026-12-21。基于 v1.10.0。**原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1` 即可；旧 `config.json` / `wallets.json` 自动兼容（旧验证码字段、旧每日场次数值、明文 `UPDATE_TOKEN`、旧版 v1 密码加密钱包见第 14 节）。**不需要手动设置任何密码、验证码命令或 FStar 合约地址。** 本轮没有发送任何真实链上交易（详见第 16 节与 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)）。
+
+## 1. FStar 子币自动领取（与 V9 母币同一套领取机制）
+
+- **领取循环**：`fstarClaimLoop` 与 V9 `claimLoop` 同构——定时扫描 / 节流冷却 / `staticCall` 预检 / 终态短路 / 广播后后台确认；由 `CLAIM_WIN`、`CLAIM_INTERVAL_MS`、`FSTAR_ROOMS` 等既有开关控制，不需要新开关。
+- **按链上状态分派**（`getUserRoundStatus` 的 `joined / isWinner / refundClaimed / winClaimed` + `getRoundInfo` 的 `state / winnerClaimDeadline`）：
+  - `state=2` 未中奖 → `claimRefundAndAirdrop(room, round)`（返利 + 空投）；
+  - `state=2` 中奖 → `claimWin(room, round, minFstarBought)`（中奖奖励）；
+  - `state=3` 超时 → `claimRefundOnly(room, round)`（只退门票）；
+  - 未参与、未结算（state 0）、中奖窗口已过、已领过（refund/win 各自独立记录）→ 不发交易；同一轮不会重复领取。
+- **`claimWin` 最小输出与官网一致（V9 与 FStar）**：
+  - V9：`minFtsOut = max(winClaimFloorFts(room), router().getAmountsOut(票价, [USDT, FTS]) × (1 − CLAIM_WIN_SLIPPAGE_BPS/10000))`；
+  - FStar：`minFstarBought = buybackBps()/10000 × router().getAmountsOut(ftsIn, [FTS, FSTAR]) × (1 − 滑点)`，任一读数/报价失败回落 `1`（不阻断领取）；
+  - 滑点 `CLAIM_WIN_SLIPPAGE_BPS` 默认 `300`（3%，范围 0–5000）；旧 `claimWin` 调用改为带最小输出参数。
+- **FTS 划转修复**：`FSTAR_ERC20_ABI` 补上 `transfer`（灵活资金 FTS 凑单会调用 `ftsToken.transfer`，缺此项会在发送前编码失败）。
+- 模拟链新增 FStar 退款/中奖独立领取记录、`claimWin` 最小输出校验、`getRoundInfo.userRoundStatus`；新场景 S31（V9 claimWin 最小输出）、S32（FStar 自动领取：未中奖/中奖/超时/未结算/未参与/已领不重复）。
+
+## 2. 每日场次：0 = 0 场；“不限”= 关闭开关
+
+- 新语义（V9 与 FStar 独立、同构）：`DAILY_ENTRY_LIMIT_ENABLED` + `DAILY_ENTRY_LIMIT`；`FSTAR_DAILY_ENTRY_LIMIT_ENABLED` + `FSTAR_DAILY_ENTRY_LIMIT`。
+  - 开关**开启**时数值 `0` 就是**当天 0 场（不允许入场）**，不再代表不限；
+  - **不限**必须**关闭开关**（`ENABLED=false`，此时数值被忽略）；
+  - 旧配置兼容：只有旧 `DAILY_ENTRY_LIMIT > 0` 且没写 `ENABLED` 时仍按“开启该场数”；旧 `0`/缺省 → 关闭（不限）。
+  - 单账号覆盖（`wallets.json` 的 `DAILY_ENTRY_LIMIT_ENABLED / DAILY_ENTRY_LIMIT`）：`true` + `0` = 该账号 0 场；`false` = 该账号不限；未设置 = 跟随全局。
+- **检查提前到资金/授权之前**：V9 与 FStar 达到上限（含 0 场）时直接跳过：**零交易、零授权、零许可请求**，日志 `全局每日场次限制为 0 场` 等；不再白白发授权交易。
+- 场景 S8（五个子场景）、单元测试 `daily-limit.js`（21 项）重写锁定新语义。
+
+## 3. 账号管理：删除单个账号 + 统一走 `wadmin`
+
+- 向导 `[1] 账号管理`：`查看账号` / `添加账号` / **`删除单个账号`** / `清空全部重录` / `单账号每日场次限制`。
+- 新增内部子命令 `node core.js wadmin <子命令>`（向导全部经它读写 `wallets.json`，自动解密/加密、原子写入）：
+  - `count` / `list`（JSON）/ `list-text` / `check`；
+  - `add`：stdin 三行（私钥 / 地址 / 推荐人），统一保存 EIP-55 校验和地址；重复地址 exit 2、私钥与地址不匹配 exit 3、格式/私钥无效 exit 4，并给出具体原因；
+  - `del <索引>`（输出被删地址）；`clear`（**不需要解密旧文件**——旧版密码加密忘记密码时也能重录）；`limit <索引> <数字|off|keep>`；
+  - `detect-referrer <地址>`、`set-update-token`（stdin，空 = 清除）、`token-status`、`get-update-token`、`encrypt`/`autoencrypt`、`legacy-snipe-count`、`legacy-snipe-clear`。
+- **修复“添加账号写入失败”**：v1.10.0 向导的内联脚本直接读 `wallets.json`，遇到加密文件（旧版密码加密或自动加密）就报笼统的“写入失败”。现在统一经 `wadmin add`，回显具体错误；推荐人留空时向导先调 `wadmin detect-referrer` 自动识别。
+- 场景 S37 覆盖 `wadmin` 全量 CLI（增删改查、错误码、Token 加密、旧版钱包计数/清空）。
+
+## 4. 免密码自动加密（只加密私钥、钱包地址、GitHub 更新 Token）
+
+- 脚本自动生成/使用运行目录的 `secret.key`（32 字节随机、权限 0600）；**没有任何输入密码的交互**，也不需要 `FTS_WALLET_PASSWORD`。
+- `wallets.json` 自动加密（v2：AES-256-GCM + scrypt，私钥**与钱包地址**都在密文里）；`wadmin add/del/limit` 自动解密再加密；旧版明文 `wallets.json` 首次启动/向导保存时自动迁移。
+- `config.json` 的 GitHub 更新 Token 保存为 `UPDATE_TOKEN_ENC: "ftssec1:<base64>"`（同一把 `secret.key`；删除明文 `UPDATE_TOKEN`）；界面只显示“已加密保存（不显示）”，输入不回显。
+- 旧版 v1 密码加密钱包：设置一次环境变量 `FTS_WALLET_PASSWORD` 启动即自动迁移为自动加密（之后不再需要）；没有旧密码时保持可读性提示，不影响其它功能。
+- 新场景 S21（免环境变量自动加密 + v1 旧文件无密码 exit 21 / 有密码迁移 / 迁移后无密码重启）；单元测试 `auto-encrypt.js`（12 项）、`wallet-crypto.js` 重写。
+
+## 5. 验证码：只保留一个开关，自动安装并调用 OCR 求解器
+
+- 设置只剩 `CAPTCHA_AUTO_SOLVE`（默认 `true`，向导 `[6] 网站与自动化` 里一个 开/关），外加既有 `CAPTCHA_MAX_ATTEMPTS=3`、`CAPTCHA_PAUSE_MS=300000`、`CAPTCHA_BACKOFF_MS=1500`；**移除了** `CAPTCHA_MODE` / `CAPTCHA_COMMAND` / `CAPTCHA_EXTERNAL_URL` / `CAPTCHA_MANUAL_TIMEOUT_MS` 等用户配置（向导保存时自动删除旧字段）。
+- 开启后遇到官方 `CAPTCHA_REQUIRED` 时由 `src/v9/captcha/auto-solver.mjs` 自动准备求解器到 `<运行目录>/captcha-solver/`：
+  - 优先 **ddddocr**（Python）：自动找 python / 用系统包管理器装 python3-pip，国内镜像（清华/阿里 pypi）装到 `captcha-solver/pydeps`，多轮预处理（原图/灰度/二值/反色）投票；
+  - Python 不可用则兜底 **tesseract.js**（npm 国内镜像 npmmirror 装到 `captcha-solver/`）；已装好的直接复用，不重复安装；
+  - 求解器不可用（`CAPTCHA_SOLVER_UNAVAILABLE`）按验证码失败处理，有界重试后暂停该账号。
+- 答案只提交给官方接口，不写日志/状态；临时图片用完即删；连续失败达 `CAPTCHA_MAX_ATTEMPTS` 暂停该账号 `CAPTCHA_PAUSE_MS`；关闭开关时遇到验证码直接暂停（有界）。
+- 场景 S29/S30（自动调用自绘 `solver.cjs`：通过 / 连续错误达上限暂停 / 关闭开关不请求求解器）；`v9-engine.test.mjs` 求解器准备/复用/兜底安装单元测试。
+
+## 6. FStar 与 V9 全面统一；站点主域名输入即可自动探测双币合约/市场/许可方式
+
+- **设置统一**：向导里 V9 与 FStar 共用 授权 / 灵活资金 / 每日场次 / 验证码 / 浏览器 / 网站设置；`[3] 子币 FStar` 只剩 `FSTAR_ENABLED`、`FSTAR_ROOMS`、`FSTAR_DAILY_ENTRY_LIMIT_ENABLED`、`FSTAR_DAILY_ENTRY_LIMIT`。
+- **站点自动探测**（`SITE_DISCOVERY` 默认 `true`）：只需设置站点主域名或域名下任意页面（如 `https://fatris.fans`、`https://fatris.fans/dapp/game`、`https://fatris.fans/fstar/`），`GAME_URL` 同域派生 `MARKET_URL`、`PERMIT_API_BASE`、`FSTAR_API_BASE`、`FSTAR_GAME_URL`；启动 / `--probe` 时 `discoverSiteConfig` 从页面与 JS bundle 探测：
+  - V9 母币队列 / 风控 / entryVerifier / FTS 代币 / 市场合约，以及 FStar 子币队列 / FStar 代币 / FTS / 风控 / entryVerifier（从页面 `VITE_*` 映射提取，缺失时用 ABI 特征兜底识别；扫同域页面、递归 JS chunk 与 SPA 路由）；
+  - V9 / FStar 许可 API 路径（`PERMIT_API_BASE` / `FSTAR_API_BASE`，取 bundle 的 `VITE_*_PERMIT_API` 或标准路径字面量）、子币门户（`FSTAR_GAME_URL`）与 `enterQueueWithPermit` 许可方式（V9 4 参数含 referrer / FStar 3 参数 / 旧版 `enterQueue`）；
+  - 做链上 `getCode` 校验与同源校验；**只应用到本次运行的内存配置，不写回 `config.json`**；探测失败保留内置/配置值。
+- 向导清除旧的 `FSTAR_QUEUE_ADDR` / `FSTAR_API_BASE` / `FSTAR_GAME_URL` 手填字段（高级用户仍可在 `config.json` / 环境变量显式覆盖）；`--probe` 启动时跑轻量探测，`sync-web` 打印探测到的许可方式与被拒绝字段。
+- 旧 `WEB_AUTO_SYNC` / `WEB_SYNC_ALLOW_FUNDS_KEYS`（写回文件）保持默认关闭。
+
+## 7. 灵活资金决策覆盖 FTS（打 FStar 缺门票时自动凑 FTS）
+
+- `FLEX_DECISION` + `FLEX_FUND_AGGREGATION` 打开时，FStar 门票（FTS）不足的账号可从富余账号转入差额，保留额 `FLEX_DONOR_KEEP_FTS`（默认 0）；与 USDT / BNB 调拨并列、各自独立节流；转出前按余额与保留额计算可转金额，转出交易走 `ftsToken.transfer`。
+- 场景 S33（账号 B 富余 FTS 转给 A，A 完成 FStar 入场，余额核对）；`claims-flex.js` 增补 FTS 用例。
+
+## 8. 授权额度：无限优先，被拒自动回落官网页面金额
+
+- 默认 `APPROVE_MODE=infinite`：能授无限（`MaxUint256`）就一次授满（V9 的 USDT→队列、FStar 的 FTS→队列都如此）；
+- 代币/合约拒绝无限授权（`approveRejectInfinite`）→ 自动回落**官网页面金额**（V9 = 恰好 1 场票价；FStar = 官网默认档位 `FSTAR_APPROVE_WEB_ROUNDS`=10 场票价），并记录日志；
+- 当前授权非零且预检失败时先 `approve(0)` 再重试（兼容需归零的代币）；旧 `rounds` / `usd` 有限模式保留（受 `APPROVE_MAX_ROUNDS=3` / `APPROVE_MAX_USD=100` 约束）；
+- 场景 S1/S7（三子场景）/S27，`approve-guard.js` 重写。
+
+## 9. 同一钱包多浏览器同时登录导致认证失败 — 修复
+
+- 生产实测语义：同一钱包新的 `/challenge` 会让旧挑战失效（旧签名 `/session` → 401 `BAD_LOGIN_SIGNATURE` / `CHALLENGE_EXPIRED`）。现在登录对这类可重试错误**换全新挑战**有限重试（默认最多 4 次，指数退避 + 抖动，日志 `permit_login_retry`）；
+- `SESSION_EXPIRED`：自动清会话、重新挑战登录并仅重试一次；
+- 同一账号同一通道的并发许可申请在本进程内串行化（`permit` 并发互斥）；
+- 网络错误（`PERMIT_NETWORK_ERROR` / `PAGE_FETCH_FAILED`）与竞态错误的日志提示分开，都换新挑战重试；
+- 模拟许可 API 升级为生产同款“新挑战覆盖旧挑战”语义，新增竞态/会话过期/延迟注入：S34（并行申请，`peakConcurrentPermits>=2`）、S35（`raceSessions=2` + `expireSessionOnPermit=1` 仍入场成功，`races=2 badLoginSignature=2 sessionExpired=1 permits=1`）。
+
+## 10. V9 与 FStar 同时开场 → 并行处理
+
+- `snipeWithState` 的 tick 用 `await Promise.all([runV9, runFstar])` 并行申请许可与入场（不再是先 V9 跑完再 FStar）；同账号发交易仍由 nonce 互斥串行，互不阻塞；
+- 场景 S34 锁定并行度与两通道各自许可/入场。
+
+## 11. 设置向导重排为 7 大分类
+
+- 顶层菜单：`[1] 账号管理`、`[2] 入场与房间`、`[3] 子币 FStar`、`[4] 资金与授权`、`[5] 市场与领取`、`[6] 网站与自动化`、`[7] 手续费/Gas`、`[8] 恢复默认值`、`[9] 保存并退出`；顶部摘要分组显示当前值；GitHub Token 只显示“已加密保存（不显示）”。
+- bash 与 PowerShell 两个模板同步重排，菜单/编号/交互一致；支持 `FTS_ALLOW_PIPE_INIT=1` 管道输入（供自动化测试与脚本化配置）；`FTS_WALLET_PASSWORD=''` 不再需要。
+- 新增模式测试 M10（bash 管道 `--init`，24 项）与 M11（PowerShell 7 管道 `--init`，22 项）：完整走向导、核对 `config.json` / `wallets.json` / `secret.key` / Token 加密 / `wadmin` 输出 / 无密码提示。
+
+## 12. 旧系统 / 缺 npm 时自动装好 Node、npm 与依赖（主脚本与 update 脚本都有）
+
+- 主脚本（`autofts.sh` / `autofts.ps1`）与 `scripts/update.sh` / `scripts/update.ps1` 在启动前都会检查 Node/npm：Node 无法运行、版本过低（<18）或 npm 缺失时自动修复：
+  - **Termux**：`pkg install` nodejs / npm；
+  - **Linux**：依次刷新 apt / dnf / yum / pacman / apk / zypper 并安装 nodejs / npm；
+  - 仍不可用：从 npmmirror / 清华 / nodejs.org 下载官方 Node 二进制到 `runtime/node`（Windows：`winget` 或 Node zip 解压到 `runtime\node`）；
+  - 之后照常安装固定版本 `ethers@6.15.0` / `ws@8.18.0`（`--ignore-scripts`，装完校验版本）。
+- 新增 `test/update-mock.js` 用 mock GitHub API 端到端测试 `update.js`、`scripts/update.sh`、`scripts/update.ps1`（Token 解密、`browser_download_url` 404 → API asset 回退、校验和替换、旧明文 Token / 环境变量 / 无 Token 跳过、`update.ps1` 经 pwsh 7 全流程等，共 27 项）；`node-and-install.js` 扩展为 78 项。
+
+## 13. 修复 `1.txt` 报告的两个线上问题
+
+- **添加账号写入失败或异常（账号并未重复）**：根因是 v1.10.0 向导的内联 JS 直接读明文 `wallets.json`，文件一旦是加密格式（旧版密码加密或新自动加密）就会抛错 → 笼统的“写入失败”。现在向导所有增删改统一走 `node core.js wadmin add/del/clear/limit`（自动解密/加密、原子写入、EIP-55 规范化、精确错误码与中文原因）；推荐人留空时先自动检测。
+- **推荐人检测异常（显示无关系）**：旧脚本只读 V9 队列 `referrerOfV2`；对在官网用签名绑定过（绑定 API 有记录）但链上尚未写入的账号会误判成“无推荐人”。现在与官网前端一致，三级解析：`V9 队列 referrerOfV2` → `FStar referralAdapter.referrerOf`（同一份链上关系）→ **官网绑定 API** `GET /api/game-stats/bindings/user/<地址>`（仅 `bound:true` 且非零、非自身时采用）；向导添加账号（空推荐人）与运行时 `resolveReferrer` 同样走此顺序。
+- 场景 S36（MockSite：V9 链上 > adapter > 绑定 API > 零地址；4 个钱包按关系入场）、S37（`wadmin detect-referrer`）。
+
+## 14. 自动更新兼容 & 升级注意
+
+- `src/update.js`（v1.11.0）与 `scripts/update.sh` / `scripts/update.ps1` 会读取并解密 `config.json` 的 `UPDATE_TOKEN_ENC`（同目录 `secret.key`），仍兼容明文 `UPDATE_TOKEN` 和 `FTS_UPDATE_TOKEN` 环境变量；`FTS_GITHUB_API_BASE` 可指向自建/镜像/测试 API。
+- **v1.10.0 → v1.11.0**：v1.10.0 内嵌的更新器已具备私有仓库 API asset 回退，直接 `--update` 即可（旧明文 `UPDATE_TOKEN` 或 `FTS_UPDATE_TOKEN` 对旧更新器仍然有效）；也可以手动下载 v1.11.0 的 `autofts.sh` / `autofts.ps1` 覆盖。升级后首次运行/保存向导时自动迁移：明文钱包 → 自动加密 v2；旧明文 `UPDATE_TOKEN` → `UPDATE_TOKEN_ENC`（向导保存时）；旧验证码字段/旧每日场次数值自动兼容。**备份 `secret.key` 与 `wallets.json` 同等重要**——`secret.key` 丢失后加密的 `wallets.json` 无法解密，只能清空重录（`wadmin clear` 不需要旧密钥）。
+- **≤ v1.10.0 的手动覆盖说明**：v1.10.0 起 `--update` 已修复并可用；更旧版本（≤ v1.9.0）仍需手动覆盖一次。不要拷贝旧运行目录的 `core.js` / `probe.js` / `update.js`（启动器每次重写）。
+- 扩展附件名称变为 `autofts-extension-1.11.0.zip` / `.crx`；扩展 ID、公钥与 `manifest.key` 不变（固定 `ngpbbjlfpnheagipianioeohabfhgheld`）。
+- 完整迁移清单见 [docs/MIGRATION.md](docs/MIGRATION.md)。
+
+## 15. 测试结果（2026-12-21，Windows 开发机，Node v25.2.1）
+
+- `node test/run-all.js`：**22/22 项全部 PASS**（exit 0；含 `update-mock.js` 27 项、`v9-engine.test.mjs` 13/13、`v9-sim-e2e.js` 8/8 场景 47 秒）。
+- 模拟链场景 `node test/sim/scenarios.js`：**37 个场景（S1–S37）全部通过：285 项通过 / 0 失败，用时 242 秒**。
+- V9/FStar 许可链门禁 `node test/v9-sim-e2e.js`：**8/8 场景通过，73 项断言（47 秒）**。
+- 发行脚本模式 `node test/sim/modes.js`：**11 个模式（M1–M11）全部通过：85 项通过 / 0 失败，用时 127 秒**（新增 M10 bash 管道向导 24 项、M11 PowerShell 7 管道向导 22 项）。
+- `node --test test/v9-engine.test.mjs`：**13/13 通过**；扩展自身测试 `node --test extension/test/*.test.mjs`：**37/37 通过**；`node test/update-mock.js`：**27/27 通过**。
+- 单元测试：`alignment-fatris.js` 105 项、`node-and-install.js` 78 项、`approve-guard.js` 47 个 ✅、`claims-flex.js` 36 项、`daily-limit.js` 21 项、`dep-install.js` 18 项、`auto-encrypt.js` 12 项、`wallet-crypto.js` 20 个 ✅、`web-sync.js` 9 个 ✅、`rate-limits.js` 8 个 ✅、`safety-guards.js` 23 个 ✅、`update-vercmp.js` 24 个 ✅ 等全部通过（本轮修掉了 `rate-limits.js` 暴露的 `validateCfg` 对缺省字段误报问题，改回“缺字段静默补默认值”）。
+- 构建：`node build/build-v9.mjs`（`src/v9.js` 148.6 KB）、`node build/build-extension.mjs`（v1.11.0，固定 ID；zip 38,088 B、crx 38,681 B）、`python build/build.py`（`autofts.sh` 561,295 B sha256 `4d184af1…e148`；`autofts.ps1` 586,625 B `df782288…b112`；`update.js` 13,002 B `b3fde3d8…2151`；`SHA256SUMS.txt` 10 条）、`node build/build-extension.mjs --verify`、`bash -n`、`node --check`、PowerShell Parser（`autofts.ps1` / `update.ps1` errors=0）、`sha256sum -c SHA256SUMS.txt` 10/10 OK：**全部通过**。
+- 最终数字与哈希见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。
+
+## 16. 未验证项（不要当成通过）
+
+- **真实图形验证码的 ddddocr / tesseract.js 识别准确率**：本交付过程没有取得真实 `CAPTCHA_REQUIRED` 图片；只用自绘 `solver.cjs` 验证了自动调用、重试、暂停链路与求解器准备/安装逻辑（注入桩）。
+- **真实链上 live 入场与领取交易（V9 / FStar）**：遵守“测试不发真实交易”，未发送；FStar 自动领取、V9 claimWin 最小输出、无限授权等仅在模拟链/单元测试验证。
+- **真实 Termux 设备、Windows PowerShell 5.1 交互终端**：未实测（PowerShell 管道向导在 pwsh 7 上通过 M11；5.1 仅 Parser 语法校验）。
+- **旧版 v1 密码加密 `wallets.json` 的真实旧文件**：用同格式夹具验证迁移（S21）。
+- **真实官网上的 `SITE_DISCOVERY` 全链路**：用本地仿站与单元测试（`web-sync.js`、`node-and-install.js`、真实官网页面未复测）。
+- 详见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。
+
+---
+
 # v1.10.0 — 修复 V9 真实入场 ABI（4 参数含 referrer）+ 每日上限 / 不重复申请许可 + V9·FStar 模拟链端到端 + 真实生产许可 POST / 受管浏览器实测
 
 发布日期：2026-12-20。基于 v1.9.0。**原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1` 即可；`config.json` / `wallets.json` 不需要改；向导 1–17 项与 [18][19][20]、命令、旧模块都保留。**v1.9.0 用户必须升级**——v1.9.0 的 V9 入场 ABI 写错，真实 V9 live 入场永远发不出去。

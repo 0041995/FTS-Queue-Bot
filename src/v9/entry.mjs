@@ -6,7 +6,8 @@ import { detectPlatform, defaultExtensionDir } from './platform.mjs';
 import { buildMinimalHeaders } from './http/headers.mjs';
 import { EntryPermitClient, createNodeTransport } from './permit/client.mjs';
 import { CaptchaManager } from './captcha/manager.mjs';
-import { createManualStrategy, createLocalCommandStrategy, createExternalStrategy, createDisabledStrategy, writeCaptchaTemp, removeCaptchaTemp } from './captcha/strategies.mjs';
+import { createDisabledStrategy } from './captcha/strategies.mjs';
+import { createAutoStrategy, SOLVER_DIR_NAME } from './captcha/auto-solver.mjs';
 import { LocalWalletAdapter } from './wallet/adapters.mjs';
 import { validatePermit } from './chain/guards.mjs';
 import { createEnvironmentProfile } from './environment/profiles.mjs';
@@ -61,7 +62,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : 'manual';
   const out = {
     root,
-    version: String(raw.version || '1.10.0'),
+    version: String(raw.version || '1.11.0'),
     gameUrl: String(raw.gameUrl || 'https://fatris.fans/dapp/game'),
     permitApiBase: String(raw.permitApiBase || 'https://fatris.fans/api/entry-permit').replace(/\/+$/, ''),
     fstarGameUrl: String(raw.fstarGameUrl || 'https://fatris.fans/fstar/'),
@@ -79,20 +80,15 @@ function normalizeConfig(raw = {}) {
       extensionDir: String(raw.extensionDir || ''),
     },
     captcha: {
-      mode: captchaMode,
+      // v1.11.0: 只有一个开关(自动识别)；求解器由脚本自动安装/调用
+      autoSolve: truthy(raw.captchaAutoSolve, true),
       maxAttempts: clampInt(raw.captchaMaxAttempts, 3, 1, 10),
       backoffBaseMs: clampInt(raw.captchaBackoffMs, 1500, 100, 60000),
       maxBackoffMs: 15000,
       pauseMs: clampInt(raw.captchaPauseMs, 300000, 1000, 86400000),
-      manualTimeoutMs: clampInt(raw.captchaManualTimeoutMs, 180000, 5000, 3600000),
       refreshBeforeRetry: true,
-      localCommand: String(raw.captchaCommand || ''),
-      localArgs: [],
-      localTimeoutMs: clampInt(raw.captchaLocalTimeoutMs, 45000, 1000, 600000),
-      externalEndpoint: raw.captchaExternalUrl ? String(raw.captchaExternalUrl) : null,
-      externalApiKeyEnv: String(raw.captchaExternalKeyEnv || 'FTS_CAPTCHA_API_KEY'),
-      allowExternalSolving: captchaMode === 'external' && Boolean(raw.captchaExternalUrl),
-      externalTimeoutMs: clampInt(raw.captchaExternalTimeoutMs, 30000, 1000, 600000),
+      solverDir: String(raw.captchaSolverDir || path.join(root, SOLVER_DIR_NAME)),
+      solverTimeoutMs: clampInt(raw.captchaSolverTimeoutMs, 60000, 5000, 600000),
     },
     browserTimeouts: {
       pageMs: clampInt(raw.browserPageTimeoutMs, 20000, 1000, 120000),
@@ -347,63 +343,14 @@ async function ensureAccountPage(acct) {
   }
 }
 
-function buildManualFileStrategy(acct) {
-  const timeoutMs = ctx.captcha.manualTimeoutMs;
-  const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.env.FTS_CAPTCHA_FORCE_FILE !== '1';
-  const tmpDir = path.join(ctx.root, 'logs', 'captcha');
-  if (tty) {
-    return createManualStrategy({ broker: null, tty: true, tmpDir, timeoutMs });
-  }
-  const suffix = `${acct.profile}-${acct.address.slice(2, 8)}`;
-  const inbox = path.join(ctx.root, 'logs', `captcha-answer-${suffix}.txt`);
-  const cancelFile = path.join(ctx.root, 'logs', `captcha-cancel-${suffix}.txt`);
-  return {
-    name: 'manual-file',
-    async solve({ challenge }) {
-      const file = writeCaptchaTemp(challenge, tmpDir, 'manual');
-      try {
-        try { fs.rmSync(inbox, { force: true }); fs.rmSync(cancelFile, { force: true }); } catch { /* ignore */ }
-        ctx.logger.warn(
-          'captcha_manual_required',
-          `需要人工验证码（${challenge.prompt}）；图片已保存: ${file}；请将答案写入 ${inbox}（写 r 换图，写 q 暂停）。最多等待 ${Math.round(timeoutMs / 1000)} 秒。答案文件会在读取后删除，不会写入日志。`,
-        );
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          if (fs.existsSync(cancelFile)) {
-            try { fs.rmSync(cancelFile, { force: true }); } catch { /* ignore */ }
-            return { action: 'cancel' };
-          }
-          let raw = null;
-          try { raw = fs.readFileSync(inbox, 'utf8'); } catch { /* not answered yet */ }
-          if (raw !== null) {
-            try { fs.rmSync(inbox, { force: true }); } catch { /* ignore */ }
-            const text = String(raw).trim().slice(0, 200);
-            if (text.toLowerCase() === 'r' || text.toLowerCase() === 'refresh') return { action: 'refresh' };
-            if (text.toLowerCase() === 'q' || text.toLowerCase() === 'cancel') return { action: 'cancel' };
-            if (text) return { captchaId: challenge.captchaId, captchaAnswer: text };
-          }
-          await sleep(400);
-        }
-        // A manual wait timing out is not a solver failure worth retrying three times; pause the
-        // account instead so it cannot spin or hammer the API.
-        throw new FatrisError('USER_CANCELLED', `等待人工验证码超时（${Math.round(timeoutMs / 1000)} 秒），该账号本实例已暂停`);
-      } finally {
-        removeCaptchaTemp(file);
-        try { fs.rmSync(inbox, { force: true }); fs.rmSync(cancelFile, { force: true }); } catch { /* ignore */ }
-      }
-    },
-  };
-}
-
 function captchaFor(acct) {
   if (acct.captchaManager) return acct.captchaManager;
-  const tmpDir = path.join(ctx.root, 'logs', 'captcha');
   const config = { captcha: ctx.captcha };
-  let strategy;
-  if (ctx.captcha.mode === 'manual') strategy = buildManualFileStrategy(acct);
-  else if (ctx.captcha.mode === 'local-command') strategy = createLocalCommandStrategy({ command: ctx.captcha.localCommand, args: [], timeoutMs: ctx.captcha.localTimeoutMs, tmpDir, logger: ctx.logger });
-  else if (ctx.captcha.mode === 'external') strategy = createExternalStrategy({ endpoint: ctx.captcha.externalEndpoint, apiKeyEnv: ctx.captcha.externalApiKeyEnv, allowExternalSolving: ctx.captcha.allowExternalSolving, timeoutMs: ctx.captcha.externalTimeoutMs });
-  else strategy = createDisabledStrategy();
+  // v1.11.0: 只有一个开关 CAPTCHA_AUTO_SOLVE —— 开启则自动安装/调用识别引擎(ddddocr 优先, tesseract.js 兜底)；
+  // 关闭则遇到验证码直接暂停该账号(有界，不绕过官方校验)。
+  const strategy = ctx.captcha.autoSolve
+    ? createAutoStrategy({ solverDir: ctx.captcha.solverDir, logger: ctx.logger, timeoutMs: ctx.captcha.solverTimeoutMs })
+    : createDisabledStrategy();
   const manager = new CaptchaManager({
     config,
     logger: ctx.logger,
@@ -502,17 +449,24 @@ export async function acquirePermit({ profile = 'v9', address, privateKey, room,
     acct.client.captchaManager = captchaFor(acct);
   }
   let raw;
-  try {
-    raw = await acct.client.getPermit(roomNumber, { captchaManager: captchaFor(acct) });
-  } catch (err) {
-    if (err?.code === 'CAPTCHA_PAUSED' || err?.code === 'USER_CANCELLED' || err?.code === 'CAPTCHA_STRATEGY_DISABLED' || err?.code === 'MANUAL_UNAVAILABLE') {
-      const snap = acct.captchaManager?.snapshot?.() || {};
-      acct.pausedUntil = Number(err.pausedUntil || snap.pausedUntil) || (Date.now() + ctx.captcha.pauseMs);
-      acct.pauseReason = err.reason || snap.pauseReason || err.code || 'paused';
-      ctx.logger.warn('captcha_paused_account', `[${star.label}] 账号 ${addr.slice(0, 10)}… 验证码暂停约 ${Math.ceil((acct.pausedUntil - Date.now()) / 1000)} 秒（原因 ${acct.pauseReason}）；不影响其他账号和其他星。`);
+  const runPermit = async () => {
+    try {
+      return await acct.client.getPermit(roomNumber, { captchaManager: captchaFor(acct) });
+    } catch (err) {
+      if (err?.code === 'CAPTCHA_PAUSED' || err?.code === 'USER_CANCELLED' || err?.code === 'CAPTCHA_STRATEGY_DISABLED' || err?.code === 'MANUAL_UNAVAILABLE' || err?.code === 'CAPTCHA_SOLVER_UNAVAILABLE') {
+        const snap = acct.captchaManager?.snapshot?.() || {};
+        acct.pausedUntil = Number(err.pausedUntil || snap.pausedUntil) || (Date.now() + ctx.captcha.pauseMs);
+        acct.pauseReason = err.reason || snap.pauseReason || err.code || 'paused';
+        ctx.logger.warn('captcha_paused_account', `[${star.label}] 账号 ${addr.slice(0, 10)}… 验证码暂停约 ${Math.ceil((acct.pausedUntil - Date.now()) / 1000)} 秒（原因 ${acct.pauseReason}）；不影响其他账号和其他星。`);
+      }
+      throw err;
     }
-    throw err;
-  }
+  };
+  // v1.11.0: 同一账号(同通道+同钱包)的许可申请串行化 —— 避免本进程内并发登录互相覆盖挑战
+  const prevLock = acct.lock || Promise.resolve();
+  const chained = prevLock.then(runPermit, runPermit);
+  acct.lock = chained.catch(() => { });
+  raw = await chained;
   const valid = validatePermit(raw, { wallet: addr, room: roomNumber, expectedRound: exp, nowSec: Math.floor(Date.now() / 1000) });
   return { profile: profileId, permit: valid.permit, signature: valid.signature };
 }

@@ -31,3 +31,8 @@ Thumbs.db
 
 # v1.9.0: FStar 独立每日场次计数（运行时生成）
 /fstar-entry-counter.json
+
+# v1.11.0: 自动加密密钥(运行时生成，绝不入库) / 验证码自动求解器 / 自动下载的 Node 运行时
+/secret.key
+/captcha-solver/
+/runtime/

@@ -99,6 +99,7 @@ function Set-FileAcl {
 }
 Set-FileAcl 'wallets.json'
 Set-FileAcl 'config.json'
+Set-FileAcl 'secret.key'
 
 # 清掉上次遗留的临时 .js（正常只有十来个，别让它无限增长）
 Get-ChildItem -Path $Script:TmpJsDir -Filter '*.js' -ErrorAction SilentlyContinue |
@@ -144,7 +145,8 @@ function Show-Usage {
 
 说明:
   · 依赖安装: 只用国内公开镜像( npmmirror / 华为云 / 腾讯云 )，依次自动切换；官方源禁用
-  · 加密可选: 设了环境变量 FTS_WALLET_PASSWORD 就自动加密，不设则保持明文(不影响运行)
+  · 自动安装: 未安装 Node.js 18+ 或 npm 时，脚本会自动用 winget / 国内镜像下载官方 Node 包安装，无需手动装
+  · 自动加密: wallets.json(私钥+钱包地址)与 GitHub 更新 Token 由脚本用本目录 secret.key 自动加密，不需要任何密码
   · 停止运行: 直接 Ctrl+C
 
 建议首次使用顺序:
@@ -160,8 +162,8 @@ function Show-Usage {
   MINING_CLAIM_MS    矿机产出领取扫描间隔，默认 45000（只要可领就立刻领）
   MINER_ENABLED      是否自动组矿机；MINER_MODE=old/new/both
   外联域名          BSC RPC/WSS、fatris.fans、api.github.com、国内npm镜像(npmmirror/华为云/腾讯云)
-  UPDATE_TOKEN       可选：仅私有仓库需要的 GitHub 只读 token；公开仓库无需 token
-  AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [10] 显式开启）
+  UPDATE_TOKEN_ENC   向导里设置的 GitHub 只读 token(自动加密保存；公开仓库无需 token)
+  AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [6]→[5] 显式开启）
   UPDATE_CHECK_MS    自动更新检查间隔，默认 1200000（20 分钟，仅在空闲窗口替换）
 '@
     exit 0
@@ -274,21 +276,129 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 }
 
 # ============================================================
-Write-Step "[1/5] 检查运行环境..."
+Write-Step "[1/8] 检查运行环境..."
 Write-Host "PowerShell $Script:PSVer ($($PSVersionTable.PSEdition))"
 
-# --- Node.js ---
-$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
-if (-not $nodeCmd) {
-    # v1.7.1: 不再自动下载安装运行时 —— 自动装 Node 会静默扩大攻击面，且 PATH 刷新不可靠。
-    Write-Die "未找到 Node.js 18+。请自行安装: https://nodejs.org/ 或 winget install OpenJS.NodeJS.LTS"
+# --- Node.js (v1.11.0: 系统过旧/未安装 Node 或 npm 时自动安装，无需手动操作) ---
+function Test-NodeOk {
+    param([string]$Exe)
+    if (-not $Exe -or -not (Test-Path -LiteralPath $Exe)) { return $false }
+    try {
+        $v = & $Exe -v 2>$null
+        if ("$v" -match '^v(\d+)' -and [int]$Matches[1] -ge 18) { return $true }
+    } catch { }
+    return $false
 }
-$Script:NodeExe = $nodeCmd.Source
+function Find-NodeExe {
+    $c = Get-Command node -ErrorAction SilentlyContinue
+    if ($c -and (Test-NodeOk $c.Source)) { return $c.Source }
+    $cands = @()
+    if ($env:ProgramFiles) { $cands += (Join-Path $env:ProgramFiles 'nodejs\node.exe') }
+    if (${env:ProgramFiles(x86)}) { $cands += (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe') }
+    if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe') }
+    $cands += (Join-Path $Script:WorkDir 'runtime\node\node.exe')
+    foreach ($p in $cands) { if (Test-NodeOk $p) { return $p } }
+    return $null
+}
+function Add-UserPath {
+    param([string]$Dir)
+    try {
+        $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if (-not $cur) { $cur = '' }
+        $parts = @($cur -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ne $Dir.TrimEnd('\')) })
+        $parts += $Dir
+        $newPath = ($parts -join ';')
+        if ($cur.TrimEnd(';') -ne $newPath) { [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') }
+    } catch { }
+    if ($env:Path -notlike "*$Dir*") { $env:Path = "$Dir;$env:Path" }
+}
+function Download-File {
+    param([string]$Url, [string]$Dest)
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+    try {
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add('User-Agent', 'FTS-Queue-Bot')
+        $wc.DownloadFile($Url, $Dest)
+        if ((Test-Path -LiteralPath $Dest) -and ((Get-Item -LiteralPath $Dest).Length -gt 1024)) { return $true }
+    } catch { }
+    return $false
+}
+function Ensure-Node {
+    $exe = Find-NodeExe
+    if ($exe) { return $exe }
+    Write-WarnMsg "未找到 Node.js 18+，尝试自动安装(winget / 国内镜像下载官方 Node 包)..."
+    # 1) winget (Win10 1809+ 自带 App Installer；Windows 11 一般有)
+    $wg = Get-Command winget -ErrorAction SilentlyContinue
+    if ($wg) {
+        try {
+            Write-Host "  尝试 winget install OpenJS.NodeJS.LTS ..."
+            & $wg.Source install --id OpenJS.NodeJS.LTS -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
+        } catch { }
+        $exe = Find-NodeExe
+        if ($exe) { return $exe }
+    }
+    # 2) 官方 Node zip 从国内镜像/官网下载到 runtime\node
+    $arch = 'x64'
+    try { if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { $arch = 'arm64' } } catch { }
+    if ($arch -eq 'arm64') { $versions = @('v22.14.0', 'v20.19.0') }
+    else { $versions = @('v22.14.0', 'v20.19.0', 'v18.20.4') }
+    $mirrors = @(
+        'https://npmmirror.com/mirrors/node',
+        'https://mirrors.tuna.tsinghua.edu.cn/nodejs-release',
+        'https://nodejs.org/dist'
+    )
+    if ($env:FTS_NODE_MIRRORS) { $mirrors = @($env:FTS_NODE_MIRRORS -split '\s+' | Where-Object { $_ }) }
+    $runtimeRoot = Join-Path $Script:WorkDir 'runtime'
+    $nodeDir = Join-Path $runtimeRoot 'node'
+    try { if (-not (Test-Path -LiteralPath $runtimeRoot)) { New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null } } catch { }
+    foreach ($ver in $versions) {
+        $zipName = "node-$ver-win-$arch.zip"
+        foreach ($m in $mirrors) {
+            $url = "$($m.TrimEnd('/'))/$ver/$zipName"
+            $zip = Join-Path $runtimeRoot $zipName
+            Write-Host "  下载 Node $ver ($arch): $m"
+            if (-not (Download-File $url $zip)) { continue }
+            $tmpDir = Join-Path $runtimeRoot 'extract-tmp'
+            try { if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force } } catch { }
+            try { Expand-Archive -LiteralPath $zip -DestinationPath $tmpDir -Force } catch { Write-WarnMsg "解压失败: $($_.Exception.Message)"; continue }
+            $inner = @(Get-ChildItem -LiteralPath $tmpDir -Directory | Select-Object -First 1)
+            if ($inner.Count -eq 0) { continue }
+            try { if (Test-Path -LiteralPath $nodeDir) { Remove-Item -LiteralPath $nodeDir -Recurse -Force } } catch { }
+            try { Move-Item -LiteralPath $inner[0].FullName -Destination $nodeDir } catch { }
+            try { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+            try { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue } catch { }
+            $cand = Join-Path $nodeDir 'node.exe'
+            if (Test-NodeOk $cand) {
+                Add-UserPath $nodeDir
+                return $cand
+            }
+        }
+    }
+    return $null
+}
+$Script:NodeExe = Ensure-Node
+if (-not $Script:NodeExe) {
+    Write-Die "未找到 Node.js 18+，自动安装失败。请检查网络后重试，或手动安装: https://nodejs.org/ 或 winget install OpenJS.NodeJS.LTS"
+}
+$nodeDir = Split-Path -Parent $Script:NodeExe
+if ($env:Path -notlike "*$nodeDir*") { $env:Path = "$nodeDir;$env:Path" }
 $nodeVer = (& $Script:NodeExe -v 2>$null)
 $nodeMajor = 0
-if ($nodeVer -match '^v(\d+)') { $nodeMajor = [int]$Matches[1] }
+if ("$nodeVer" -match '^v(\d+)') { $nodeMajor = [int]$Matches[1] }
 if ($nodeMajor -lt 18) { Write-Die "Node 版本过低 ($nodeVer)，需要 >= 18" }
 Write-Ok "Node $nodeVer"
+# npm: node 自带 npm.cmd(同目录)；缺失时 Install-Deps 会用同目录 node_modules\npm\bin\npm-cli.js 兜底
+$Script:NpmExe = $null
+$npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+if ($npmCmd) { $Script:NpmExe = $npmCmd.Source }
+if (-not $Script:NpmExe) {
+    $candNpm = Join-Path $nodeDir 'npm.cmd'
+    if (Test-Path -LiteralPath $candNpm) { $Script:NpmExe = $candNpm }
+}
+if (-not $Script:NpmExe -and -not (Test-Path -LiteralPath (Join-Path $nodeDir 'node_modules\npm\bin\npm-cli.js'))) {
+    Write-WarnMsg "未找到 npm (Node 安装可能不完整)，装依赖时会再尝试修复"
+}
 
 # ------------------------------------------------------------
 # 关键兼容点: PowerShell 5.1 把参数传给原生程序时，会把字符串里的双引号吃掉，
@@ -340,9 +450,15 @@ function Ensure-PackageJson {
 function Install-Deps {
     if (Test-DepsOk) { Write-Ok "依赖已就绪 (ethers $($Script:EthersVersion) / ws $($Script:WsVersion))"; return }
     Ensure-PackageJson
-    $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-    if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
-    if (-not $npmCmd) { Write-Die "未找到 npm，请重装 Node.js" }
+    # npm 来源: PATH 里的 npm.cmd → node 同目录 npm.cmd → node 同目录 npm-cli.js(直接 node 调用)
+    $npmExe = $Script:NpmExe
+    if (-not $npmExe) {
+        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+        if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+        if ($npmCmd) { $npmExe = $npmCmd.Source }
+    }
+    $npmCli = Join-Path (Split-Path -Parent $Script:NodeExe) 'node_modules\npm\bin\npm-cli.js'
+    if (-not $npmExe -and -not (Test-Path -LiteralPath $npmCli)) { Write-Die "未找到 npm(且 Node 目录缺少 npm-cli.js)，请重装 Node.js 后重试" }
     # CI=1 + npm_config_yes=true + --yes 三保险: 杜绝任何交互式 y/n 提示卡住自动化
     $oldCI = $env:CI; $oldYes = $env:npm_config_yes
     $env:CI = '1'; $env:npm_config_yes = 'true'
@@ -350,7 +466,11 @@ function Install-Deps {
       foreach ($reg in $Script:NpmRegistries) {
         Write-Host "  尝试镜像: $reg"
         for ($t = 1; $t -le 2; $t++) {
-            & $npmCmd.Source install --yes --registry="$reg" --no-audit --no-fund --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 2>&1 | Out-Null
+            if ($npmExe) {
+                & $npmExe install --yes --registry="$reg" --no-audit --no-fund --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 2>&1 | Out-Null
+            } else {
+                & $Script:NodeExe $npmCli install --yes --registry="$reg" --no-audit --no-fund --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 2>&1 | Out-Null
+            }
             if (Test-DepsOk) { Write-Ok "依赖安装成功 (镜像 $reg)"; return }
             if ($t -eq 1) { Write-WarnMsg "镜像 $reg 第 $t 次未成功，再试一次..." }
         }
@@ -376,7 +496,7 @@ Install-Deps
 $ethVer = Invoke-NodeJs 'ver-ethers' 'console.log(require("ethers").version);'
 Write-Ok "ethers $ethVer 已就绪"
 
-Write-Step "[2/5] 写入核心引擎..."
+Write-Step "[2/8] 写入核心引擎..."
 $CoreJs = @'
 @@CORE_JS@@
 '@
@@ -417,7 +537,7 @@ if ($Mode -eq 'probe') {
     exit $LASTEXITCODE
 }
 
-# --update: 原地替换脚本（私有仓库需在 config.json 写 UPDATE_TOKEN）
+# --update: 原地替换脚本（私有仓库需在向导里设置 GitHub Token，自动加密保存）
 if ($Mode -eq 'update') {
     Write-Host ""
     & $Script:NodeExe update.js --apply --current="@@VERSION@@" --asset=autofts.ps1
@@ -425,9 +545,12 @@ if ($Mode -eq 'update') {
 }
 
 # ============================================================
-# [3/5] 引导配置页
+# [3/8] 引导配置页 (v1.11.0 整理: 顶层按类别分组，子菜单只放同类设置)
 # ============================================================
-# 只放"日常真的要改"的项；节点池、并发、超时等高级参数请直接改 config.json
+# 只放"日常真的要改"的项；节点池、并发、超时等高级参数请直接改 config.json。
+# v1.11.0: 账号增删改全部经 node core.js wadmin(自动加密的 wallets.json 也能正常读写)；
+#          授权默认无限额度 / 每日场次 0 就是 0 场 / 验证码只有一个开关；
+#          网站只填 GAME_URL 自动探测子母币合约与许可方式；GitHub Token 只加密保存。
 
 $Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
 $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
@@ -435,14 +558,19 @@ $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
 $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
 $Script:WizFlex = '0'
 $Script:WizUpdateToken = ''
+$Script:WizLegacyUpdateToken = ''
+$Script:WizTokenAction = 'keep'      # keep | set | clear
+$Script:WizTokenConfigured = '0'
 $Script:WizAutoUpdate = '0'   # v1.7.1: 自动更新开关与 token 解绑，默认关
 $Script:WizBuyOn = '0'; $Script:WizBuyMaxPrice = ''; $Script:WizBuyMaxTotal = ''
 $Script:WizSellOn = '0'; $Script:WizSellMode = 'fixed'; $Script:WizSellPrice = ''; $Script:WizSellAmount = ''
-$Script:WizApproveMode = 'rounds'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''
+# 授权额度(v1.11.0): infinite(默认, 有无限给无限) / webpage(跟随官网) / rounds / usd
+$Script:WizApproveMode = 'infinite'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''; $Script:WizFstarWebRounds = '10'
 $Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
-$Script:WizDailyLimit = '0'
-# ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
-# 布尔在向导内用 '0'/'1' 表示，写入 config.json 时统一序列化为 true/false。
+# 每日场次(v1.11.0): '1' 才是开启限制，此时数值 0 就是 0 场；'0' = 关闭限制(不限)
+$Script:WizDailyLimitOn = '0'; $Script:WizDailyLimit = '0'
+$Script:WizFstarDailyLimitOn = '0'; $Script:WizFstarDailyEntryLimit = '0'
+# 浏览器自动化 / 扩展 (布尔在向导内用 '0'/'1'，写入 config.json 统一序列化为 true/false)
 $Script:WizBrowserAuto = '1'
 $Script:WizBrowserAutoInstall = '1'
 $Script:WizBrowserHeadless = '1'
@@ -452,30 +580,39 @@ $Script:WizBrowserEnvVary = '1'
 $Script:WizBrowserStaggerMs = '1200'
 $Script:WizExtensionMode = 'auto'
 $Script:WizExtensionDir = ''
-$Script:WizCaptchaMode = 'manual'
+# 验证码(v1.11.0): 只有一个开关；求解器由脚本自动安装/调用
+$Script:WizCaptchaAuto = '1'
 $Script:WizCaptchaMaxAttempts = '3'
 $Script:WizCaptchaPauseMs = '300000'
-$Script:WizCaptchaCommand = ''
-# FStar 已上线子币（星辰计划）: 与 V9 母币同时参与，有自己的房间/每日上限/队列/许可 API
+# FStar 子币: 与 V9 同时参与；队列/合约/许可 API 由站点地址自动探测
 $Script:WizFstarEnabled = '1'
 $Script:WizFstarRooms = '0,1,2'
-$Script:WizFstarDailyEntryLimit = '0'
-$Script:WizFstarQueueAddr = '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1'
-$Script:WizFstarApiBase = 'https://fatris.fans/api/fstar-permit'
-$Script:WizAccountCount = -1   # -1 = 未缓存；每次重绘都起 node 会明显卡顿
-$Script:WizAccountStamp = [datetime]::MinValue   # 缓存时 wallets.json 的 mtime
+# 站点(GAME_URL)与自动探测
+$Script:WizGameUrl = ''
+$Script:WizSiteDiscovery = '1'
 
-# 手改 config.json 写成 "abc" 时，后面的 [int] 转换会抛异常把整个向导搞崩。
-# 统一在这里挡一道: 不是合法数字就保留默认值。
 function Test-IsNum { param([string]$v) return ($v -match '^[0-9]+([.][0-9]+)?$') }
 
+# 调用 core.js 子命令(经 stdin 传敏感内容，不放进环境变量/命令行参数)
+function Invoke-Core {
+    param([string[]]$CoreArgs, [string]$StdinText = $null)
+    if ($null -ne $StdinText) {
+        $out = $StdinText | & $Script:NodeExe 'core.js' @CoreArgs 2>&1
+    } else {
+        $out = & $Script:NodeExe 'core.js' @CoreArgs 2>&1
+    }
+    $Script:LastNodeExit = $LASTEXITCODE
+    return $out
+}
+
 function Load-Wiz {
-    if (-not (Test-Path -LiteralPath 'config.json')) { return }
+    if (-not (Test-Path -LiteralPath 'config.json')) { Load-TokenState; return }
     $code = @'
 const fs=require("fs");
 let c={};
-try{c=JSON.parse(fs.readFileSync("config.json","utf8"))}catch(e){}
+try{c=JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,""))}catch(e){}
 const put=(k,v)=>{ if(v!==undefined&&v!==null&&v!=="") console.log(k+"="+(Array.isArray(v)?v.join(","):String(v))); };
+const truthy=v=>v===true||v===1||v==="1"||v==="true"||v==="on";
 put("ROOMS",c.ROOMS);
 put("SNIPE_MIN_COUNT",c.SNIPE_MIN_COUNT);
 put("SNIPE_MAX_COUNT",c.SNIPE_MAX_COUNT);
@@ -486,25 +623,40 @@ console.log("GAS_MODE="+(c.GAS_GWEI===null?"auto":"fixed"));
 put("GAS_GWEI",c.GAS_GWEI);
 put("GAS_MAX_GWEI",c.GAS_MAX_GWEI);
 put("GAS_MULT",c.GAS_MULT);
-console.log("MINER_ENABLED="+(c.MINER_ENABLED===true||c.MINER_ENABLED==="true"||c.MINER_ENABLED===1?"1":"0"));
+console.log("MINER_ENABLED="+(truthy(c.MINER_ENABLED)?"1":"0"));
 put("MINER_USD",c.MINER_USD);
 console.log("CLAIM_WIN="+(c.CLAIM_WIN===false||c.CLAIM_WIN===0||c.CLAIM_WIN==="0"||c.CLAIM_WIN==="false"?"0":"1"));
 put("MINER_MODE",c.MINER_MODE);
-console.log("FLEX="+(c.FLEX_DECISION===true||c.FLEX_DECISION==="true"||c.FLEX_DECISION===1?"1":"0"));
-console.log("TRADE_BUY="+(c.TRADE_BUY_ENABLED===true||c.TRADE_BUY_ENABLED==="true"||c.TRADE_BUY_ENABLED===1?"1":"0"));
+console.log("FLEX="+(truthy(c.FLEX_DECISION)?"1":"0"));
+console.log("TRADE_BUY="+(truthy(c.TRADE_BUY_ENABLED)?"1":"0"));
 put("TRADE_BUY_MAX_PRICE",c.TRADE_BUY_MAX_PRICE);
 put("TRADE_BUY_MAX_TOTAL",c.TRADE_BUY_MAX_TOTAL);
-console.log("TRADE_SELL="+(c.TRADE_SELL_ENABLED===true||c.TRADE_SELL_ENABLED==="true"||c.TRADE_SELL_ENABLED===1?"1":"0"));
+console.log("TRADE_SELL="+(truthy(c.TRADE_SELL_ENABLED)?"1":"0"));
 put("TRADE_SELL_MODE",c.TRADE_SELL_MODE);
 put("TRADE_SELL_PRICE",c.TRADE_SELL_PRICE);
 put("TRADE_SELL_AMOUNT",c.TRADE_SELL_AMOUNT);
-if(c.APPROVE_USD!==undefined&&c.APPROVE_USD!==null){console.log("APPROVE_MODE=usd");put("APPROVE_USD",c.APPROVE_USD);}
-else{console.log("APPROVE_MODE=rounds");put("APPROVE_ROUNDS",c.APPROVE_ROUNDS);}
-console.log("AUTO_UPDATE="+(c.AUTO_UPDATE===true||c.AUTO_UPDATE===1||c.AUTO_UPDATE==="true"?"1":"0"));
+const am=String(c.APPROVE_MODE||"").toLowerCase();
+if(["infinite","webpage","rounds","usd"].indexOf(am)>=0) console.log("APPROVE_MODE="+am);
+else if(c.APPROVE_USD!==undefined&&c.APPROVE_USD!==null) console.log("APPROVE_MODE=usd");
+else console.log("APPROVE_MODE=rounds");
+put("APPROVE_USD",c.APPROVE_USD);
+put("APPROVE_ROUNDS",c.APPROVE_ROUNDS);
+put("FSTAR_APPROVE_WEB_ROUNDS",c.FSTAR_APPROVE_WEB_ROUNDS);
+console.log("AUTO_UPDATE="+(truthy(c.AUTO_UPDATE)?"1":"0"));
 put("DAILY_ENTRY_LIMIT",c.DAILY_ENTRY_LIMIT);
-console.log("WEB_SYNC="+(c.WEB_AUTO_SYNC===true||c.WEB_AUTO_SYNC===1||c.WEB_AUTO_SYNC==="true"?"1":"0"));
-console.log("WEB_FUNDS="+(c.WEB_SYNC_ALLOW_FUNDS_KEYS===true||c.WEB_SYNC_ALLOW_FUNDS_KEYS===1||c.WEB_SYNC_ALLOW_FUNDS_KEYS==="true"?"1":"0"));
-// ---- v1.9.0 追加字段: 缺失/空值不输出，向导保持默认；只有 config 里确实有值才覆盖 ----
+{
+  const on=(c.DAILY_ENTRY_LIMIT_ENABLED!==undefined&&c.DAILY_ENTRY_LIMIT_ENABLED!==null&&c.DAILY_ENTRY_LIMIT_ENABLED!=="")
+    ? truthy(c.DAILY_ENTRY_LIMIT_ENABLED) : (Number(c.DAILY_ENTRY_LIMIT)>0);
+  console.log("DAILY_LIMIT_ON="+(on?"1":"0"));
+}
+put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
+{
+  const on=(c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!==undefined&&c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!==null&&c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!=="")
+    ? truthy(c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED) : (Number(c.FSTAR_DAILY_ENTRY_LIMIT)>0);
+  console.log("FSTAR_DAILY_LIMIT_ON="+(on?"1":"0"));
+}
+console.log("WEB_SYNC="+(truthy(c.WEB_AUTO_SYNC)?"1":"0"));
+console.log("WEB_FUNDS="+(truthy(c.WEB_SYNC_ALLOW_FUNDS_KEYS)?"1":"0"));
 put("BROWSER_AUTO",c.BROWSER_AUTO);
 put("BROWSER_AUTO_INSTALL",c.BROWSER_AUTO_INSTALL);
 put("BROWSER_HEADLESS",c.BROWSER_HEADLESS);
@@ -514,19 +666,18 @@ put("BROWSER_ENV_VARY",c.BROWSER_ENV_VARY);
 put("BROWSER_STAGGER_MS",c.BROWSER_STAGGER_MS);
 put("EXTENSION_MODE",c.EXTENSION_MODE);
 put("EXTENSION_DIR",c.EXTENSION_DIR);
-put("CAPTCHA_MODE",c.CAPTCHA_MODE);
+if(c.CAPTCHA_AUTO_SOLVE!==undefined&&c.CAPTCHA_AUTO_SOLVE!==null&&c.CAPTCHA_AUTO_SOLVE!=="") console.log("CAPTCHA_AUTO="+(truthy(c.CAPTCHA_AUTO_SOLVE)?"1":"0"));
+else console.log("CAPTCHA_AUTO="+(String(c.CAPTCHA_MODE||"").toLowerCase()==="disabled"?"0":"1"));
 put("CAPTCHA_MAX_ATTEMPTS",c.CAPTCHA_MAX_ATTEMPTS);
 put("CAPTCHA_PAUSE_MS",c.CAPTCHA_PAUSE_MS);
-put("CAPTCHA_COMMAND",c.CAPTCHA_COMMAND);
 put("FSTAR_ENABLED",c.FSTAR_ENABLED);
 put("FSTAR_ROOMS",c.FSTAR_ROOMS);
-put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
-put("FSTAR_QUEUE_ADDR",c.FSTAR_QUEUE_ADDR);
-put("FSTAR_API_BASE",c.FSTAR_API_BASE);
+put("GAME_URL",c.GAME_URL);
+console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===null||c.SITE_DISCOVERY===""?"1":(truthy(c.SITE_DISCOVERY)?"1":"0")));
 '@
     $lines = Invoke-NodeJs 'cfg-read' $code
     foreach ($l in $lines) {
-        if ($l -match '^([A-Z_]+)=(.*)$') {
+        if ("$l" -match '^([A-Z_]+)=(.*)$') {
             $k = $Matches[1]; $v = $Matches[2]
             switch ($k) {
                 'ROOMS'             { if ($v -match '^[0-2](,[0-2])*$') { $Script:WizRooms = $v } }
@@ -537,8 +688,6 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                     # config.json 被手改成非法值时不能把整个向导搞崩
                     try {
                         $Script:WizClaim = [string][int]([double]$v / 1000)
-                        # 500ms 会被截成 0；存回去就是 0 -> claimLoop 几乎不停顿，
-                        # 退款扫描会把节点打到 429，反而漏领
                         if ([int]$Script:WizClaim -lt 10) { $Script:WizClaim = '10' }
                     } catch { }
                 }
@@ -550,7 +699,6 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                 'MINER_ENABLED'     { if ($v -eq '1') { $Script:WizMiner = '1' } else { $Script:WizMiner = '0' } }
                 'MINER_USD'         { if (Test-IsNum $v) { $Script:WizMinerUsd = $v } }
                 'CLAIM_WIN'         { if ($v -eq '1') { $Script:WizClaimWin = '1' } else { $Script:WizClaimWin = '0' } }
-                'UPDATE_TOKEN'      { $Script:WizUpdateToken = $v }
                 'AUTO_UPDATE'       { if ($v -eq '1' -or $v -eq 'true') { $Script:WizAutoUpdate = '1' } else { $Script:WizAutoUpdate = '0' } }
                 'MINER_MODE'        { if ($v -in @('old','new','both')) { $Script:WizMinerMode = $v } }
                 'FLEX'              { if ($v -eq '1') { $Script:WizFlex = '1' } else { $Script:WizFlex = '0' } }
@@ -561,13 +709,25 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                 'TRADE_SELL_MODE'   { if ($v -in @('fixed','spotminus')) { $Script:WizSellMode = $v } }
                 'TRADE_SELL_PRICE'  { if (Test-IsNum $v) { $Script:WizSellPrice = $v } }
                 'TRADE_SELL_AMOUNT' { if (Test-IsNum $v) { $Script:WizSellAmount = $v } }
-                'DAILY_ENTRY_LIMIT' { if (Test-IsNum $v) { $Script:WizDailyLimit = $v } }
                 'WEB_SYNC'          { if ($v -eq '1') { $Script:WizWebSync = '1' } else { $Script:WizWebSync = '0' } }
                 'WEB_FUNDS'         { if ($v -eq '1') { $Script:WizWebFunds = '1' } else { $Script:WizWebFunds = '0' } }
-                'APPROVE_MODE'      { if ($v -in @('rounds','usd')) { $Script:WizApproveMode = $v } }
+                'APPROVE_MODE'      { if ($v -in @('infinite','webpage','rounds','usd')) { $Script:WizApproveMode = $v } }
                 'APPROVE_ROUNDS'    { if (Test-IsNum $v) { $Script:WizApproveRounds = $v } }
                 'APPROVE_USD'       { if (Test-IsNum $v) { $Script:WizApproveUsd = $v } }
-                # ---- v1.9.0 新字段: 只在 config.json 里确实有合法值时才覆盖默认 ----
+                'FSTAR_APPROVE_WEB_ROUNDS' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 1 -and $n -le 100) { $Script:WizFstarWebRounds = [string]$n }
+                }
+                'DAILY_LIMIT_ON'    { if ($v -eq '1') { $Script:WizDailyLimitOn = '1' } else { $Script:WizDailyLimitOn = '0' } }
+                'DAILY_ENTRY_LIMIT' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0) { $Script:WizDailyLimit = [string]$n }
+                }
+                'FSTAR_DAILY_LIMIT_ON' { if ($v -eq '1') { $Script:WizFstarDailyLimitOn = '1' } else { $Script:WizFstarDailyLimitOn = '0' } }
+                'FSTAR_DAILY_ENTRY_LIMIT' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0) { $Script:WizFstarDailyEntryLimit = [string]$n }
+                }
                 'BROWSER_AUTO'         { if ($v -in @('true','1','on')) { $Script:WizBrowserAuto = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserAuto = '0' } }
                 'BROWSER_AUTO_INSTALL' { if ($v -in @('true','1','on')) { $Script:WizBrowserAutoInstall = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserAutoInstall = '0' } }
                 'BROWSER_HEADLESS'     { if ($v -in @('true','1','on')) { $Script:WizBrowserHeadless = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserHeadless = '0' } }
@@ -580,7 +740,7 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                 }
                 'EXTENSION_MODE'       { if ($v -in @('auto','on','off')) { $Script:WizExtensionMode = $v.ToLowerInvariant() } }
                 'EXTENSION_DIR'        { $Script:WizExtensionDir = $v }
-                'CAPTCHA_MODE'         { if ($v -in @('manual','local-command','external','disabled')) { $Script:WizCaptchaMode = $v.ToLowerInvariant() } }
+                'CAPTCHA_AUTO'         { if ($v -eq '1') { $Script:WizCaptchaAuto = '1' } else { $Script:WizCaptchaAuto = '0' } }
                 'CAPTCHA_MAX_ATTEMPTS' {
                     $n = [long]0
                     if ([long]::TryParse($v, [ref]$n) -and $n -ge 1 -and $n -le 10) { $Script:WizCaptchaMaxAttempts = [string]$n }
@@ -589,17 +749,26 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                     $n = [long]0
                     if ([long]::TryParse($v, [ref]$n) -and $n -ge 1000) { $Script:WizCaptchaPauseMs = [string]$n }
                 }
-                'CAPTCHA_COMMAND'      { $Script:WizCaptchaCommand = $v }
                 'FSTAR_ENABLED'        { if ($v -in @('true','1','on')) { $Script:WizFstarEnabled = '1' } elseif ($v -in @('false','0','off')) { $Script:WizFstarEnabled = '0' } }
                 'FSTAR_ROOMS'          { if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v } }
-                'FSTAR_DAILY_ENTRY_LIMIT' {
-                    $n = [long]0
-                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0) { $Script:WizFstarDailyEntryLimit = [string]$n }
-                }
-                'FSTAR_QUEUE_ADDR'     { $Script:WizFstarQueueAddr = $v }
-                'FSTAR_API_BASE'       { $Script:WizFstarApiBase = $v }
+                'GAME_URL'             { $Script:WizGameUrl = $v }
+                'SITE_DISCOVERY'       { if ($v -eq '1') { $Script:WizSiteDiscovery = '1' } else { $Script:WizSiteDiscovery = '0' } }
             }
         }
+    }
+    Load-TokenState
+}
+
+function Load-TokenState {
+    $Script:WizTokenAction = 'keep'
+    $Script:WizUpdateToken = ''
+    $Script:WizLegacyUpdateToken = ''
+    $Script:WizTokenConfigured = '0'
+    $out = Invoke-Core @('wadmin','get-update-token')
+    $tok = (@($out | ForEach-Object { "$_" }) -join '').Trim()
+    if ($Script:LastNodeExit -eq 0 -and $tok) {
+        $Script:WizTokenConfigured = '1'
+        $Script:WizLegacyUpdateToken = $tok
     }
 }
 
@@ -616,7 +785,7 @@ function Get-RoomsText {
         }
     }
     if ($out.Count -eq 0) { return '未选择' }
-    return ($out -join ' / ')
+    return ($out -join ' · ')
 }
 
 function Get-GasText {
@@ -636,49 +805,42 @@ function Get-MinerText {
 function Get-UpdateText {
     $sw = '关'
     if ($Script:WizAutoUpdate -eq '1') { $sw = '开' }
-    if ([string]::IsNullOrWhiteSpace($Script:WizUpdateToken)) { return "自动更新=$sw | Token 未配置（公开仓库无需 token）" }
-    $t = $Script:WizUpdateToken
-    if ($t.Length -gt 10) { return "自动更新=$sw | Token 已配置（" + $t.Substring(0, 4) + "****" + $t.Substring($t.Length - 4) + "）" }
-    return "自动更新=$sw | Token 已配置"
+    $tk = '未配置'
+    if ($Script:WizTokenAction -eq 'clear') { $tk = '保存后清除' }
+    elseif ($Script:WizTokenAction -eq 'set') { $tk = '已输入新 Token（保存时自动加密，不回显）' }
+    elseif ($Script:WizTokenConfigured -eq '1') { $tk = '已加密保存（不显示）' }
+    return "自动更新=$sw | Token: $tk"
 }
 
 function Edit-Update {
     Show-WizHeader
-    $sw = Read-Menu "    是否启用自动更新? [y/N]（默认关；公开仓库无需 token）"
-    if ($sw -eq 'y' -or $sw -eq 'Y' -or $sw -eq '1') { $Script:WizAutoUpdate = '1' }
-    elseif ($sw -eq 'n' -or $sw -eq 'N' -or $sw -eq '0' -or [string]::IsNullOrWhiteSpace($sw)) { $Script:WizAutoUpdate = '0' }
-    Write-Host "    ---- 自动更新开关 / Token ----"
-    Write-Host "      公开仓库无需 token；只有私有仓库才需要 GitHub 只读 token"
-    Write-Host "      自动更新默认关闭，开启后仍只在空闲窗口替换，不会打断抢单"
-    Write-Host "      Token 直接回车 = 保持；输入 - = 仅清除 Token（不影响开关）"
+    Write-Host "    ---- 自动更新开关 / GitHub Token ----"
+    Write-Host "      公开仓库无需 token；只有私有仓库才需要 GitHub 只读 token。"
+    Write-Host "      Token 由脚本用本目录 secret.key 自动加密保存(UPDATE_TOKEN_ENC)，配置里不留明文，界面不显示。"
+    Write-Host "      自动更新开启后仍只在空闲窗口替换，不会打断抢单。"
     Write-Host "    当前: $(Get-UpdateText)"
-    if ([Console]::IsInputRedirected) {
-        $tok = "$(Read-Host '    粘贴 Token')".Trim()
-    } else {
-        $sec = Read-Host "    粘贴 Token (输入不显示)" -AsSecureString
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-        try { $tok = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-        $tok = "$tok".Trim()
-    }
+    $Script:WizAutoUpdate = Ask-Bool "启用自动更新?" $Script:WizAutoUpdate
+    Write-Host "      Token 操作: 直接回车=保持；输入 - = 清除；粘贴新 Token = 更新(输入不显示)"
+    $tok = "$(Read-SecretMenu '    GitHub Token')".Trim()
     if ([string]::IsNullOrWhiteSpace($tok)) { return }
-    if ($tok -eq '-') { $Script:WizUpdateToken = ''; Write-Ok "已清除 Token（不影响自动更新开关）"; return }
+    if ($tok -eq '-') { $Script:WizUpdateToken = ''; $Script:WizTokenAction = 'clear'; Write-Ok "将在保存时清除 Token（不影响自动更新开关）"; return }
     if ($tok -notmatch '^(gh[pousr]_\w+|github_pat_\w+)$') { Write-WarnMsg "看起来不像 GitHub token，仍按输入保存" }
-    $Script:WizUpdateToken = $tok
-    Write-Ok "已保存 Token（明文写入本地 config.json，请自行收紧文件权限）"
+    $Script:WizUpdateToken = $tok; $Script:WizTokenAction = 'set'
+    Write-Ok "已记录新 Token（保存配置时自动加密写入，界面不回显）"
 }
 
 function Get-FlexText {
-    if ($Script:WizFlex -eq '1') { return '开(某账号 USDT/BNB 不足时，从富余账号凑转账)' }
-    return '关(各账号独立，不足即跳过)'
+    if ($Script:WizFlex -eq '1') { return '开启 (USDT / BNB / FTS 可互匀)' }
+    return '关闭'
 }
 
 function Edit-Flex {
     Show-WizHeader
     Write-Host "    ---- 灵活资金决策 ----"
-    Write-Host "      开启后: 当某账号 USDT 或 BNB 不足以入场/组矿机时，"
-    Write-Host "      自动从其余富余账号凑 USDT / 匀 BNB 完成本次操作(真实链上转账)。"
+    Write-Host "      开启后: 某账号 USDT / BNB / FTS 不足以入场或组机时，"
+    Write-Host "      自动从其余富余账号匀 USDT、匀 BNB、转 FTS 完成本次操作(真实链上转账)。"
+    Write-Host "      打子币 FStar 需要 FTS 门票：母币账号的富余 FTS 也会被计入并转给不足的账号。"
     Write-Host "      关闭(默认): 各账号独立，不足即跳过，不互相转钱。"
-    Write-Host "      注意: 只在报资金不足时才会触发，余额够时不做任何转账。"
     Write-Host "    当前: $(Get-FlexText)"
     Write-Host "      [1] 开启    [2] 关闭"
     $ans = Read-Menu "    请选择 [1/2]"
@@ -744,32 +906,63 @@ function Edit-Sell {
 }
 
 function Get-DailyText {
-    if ($Script:WizDailyLimit -eq '0' -or [string]::IsNullOrWhiteSpace($Script:WizDailyLimit)) { return '关闭(不限)' }
-    return "每天最多 $($Script:WizDailyLimit) 场(全局)"
+    if ($Script:WizDailyLimitOn -ne '1') { return '不限(关闭限制)' }
+    if ($Script:WizDailyLimit -eq '0') { return '开启: 每天 0 场(不允许入场)' }
+    return "开启: 每天最多 $($Script:WizDailyLimit) 场"
 }
+
 function Edit-Daily {
     Show-WizHeader
-    Write-Host "    ---- 每日场次限制 ----"
-    Write-Host "      限制每天最多入场多少次，控制成本与风险。默认关闭。"
-    Write-Host "      全局限制在此设置；单个账号可在 [7] 账号管理 里单独设(留空跟随全局)。"
+    Write-Host "    ---- 每日场次限制 (V9 母币) ----"
+    Write-Host "      关闭 = 不限场次。开启后输入每天最多入场多少场。"
+    Write-Host "      注意: 开启后数值 0 就是 0 场(当天不允许入场)，不是不限；不限请关闭限制。"
+    Write-Host "      单账号可在 [1] 账号管理 → [4] 单账号每日场次限制 单独覆盖(off/数字)。"
     Write-Host "      计数按本地日期，存在 entry-counter.json，重启不清零。"
     Write-Host "    当前: $(Get-DailyText)"
-    $v = Read-Menu "    每天最多多少场 (0=关闭，留空保持)"
-    if ($v) {
-        if ($v -match '^\d+$' -and [int]$v -le 100000) { $Script:WizDailyLimit = $v }
-        else { Write-WarnMsg "需为 0~100000 的整数，保持原值" }
+    $Script:WizDailyLimitOn = Ask-Bool "开启每日场次限制?" $Script:WizDailyLimitOn
+    if ($Script:WizDailyLimitOn -eq '1') {
+        $Script:WizDailyLimit = Ask-Int "每天最多入场场次(0 = 当天 0 场，不允许入场)" $Script:WizDailyLimit 0 100000
     }
-    Start-Sleep -Seconds 1
+}
+
+function Get-FstarDailyText {
+    if ($Script:WizFstarDailyLimitOn -ne '1') { return '不限(关闭限制)' }
+    if ($Script:WizFstarDailyEntryLimit -eq '0') { return '开启: 每天 0 场(不允许入场)' }
+    return "开启: 每天最多 $($Script:WizFstarDailyEntryLimit) 场"
+}
+
+function Edit-FstarDaily {
+    Show-WizHeader
+    Write-Host "    ---- FStar 每日场次限制 ----"
+    Write-Host "      关闭 = 不限场次(与 V9 分开计数)。开启后输入每天最多入场多少场。"
+    Write-Host "      注意: 开启后数值 0 就是 0 场(当天不允许入场)，不是不限；不限请关闭限制。"
+    Write-Host "    当前: $(Get-FstarDailyText)"
+    $Script:WizFstarDailyLimitOn = Ask-Bool "开启 FStar 每日场次限制?" $Script:WizFstarDailyLimitOn
+    if ($Script:WizFstarDailyLimitOn -eq '1') {
+        $Script:WizFstarDailyEntryLimit = Ask-Int "FStar 每天最多入场场次(0 = 当天 0 场，不允许入场)" $Script:WizFstarDailyEntryLimit 0 100000
+    }
+}
+
+function Edit-FstarRooms {
+    Show-WizHeader
+    Write-Host "    ---- FStar 房间 ----"
+    Write-Host "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
+    Write-Host "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
+    Write-Host "      当前: $($Script:WizFstarRooms)"
+    $v = Read-Menu "    请输入(如 0 或 0,1,2；留空保持)"
+    if ([string]::IsNullOrWhiteSpace($v)) { $v = $Script:WizFstarRooms }
+    $v = $v -replace '\s', ''
+    if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v }
+    else { Write-WarnMsg "只能填 0~5，用英文逗号分隔，本次修改已放弃"; Start-Sleep -Seconds 1 }
 }
 
 # ================================================================
-# v1.9.0 追加子菜单: [18] 浏览器自动化 / [19] 验证码兜底 / [20] 子币 / FStar（星辰计划）
-# 只读写新增的 $Script:Wiz* 变量；原 1~17 项的编辑函数一律不动
+# v1.11.0 整理: 按类别分组的子菜单
 # ================================================================
 function Edit-Browser {
     while ($true) {
         Show-WizHeader
-        Write-Host "    ---- 浏览器自动化 ----"
+        Write-Host "    ---- 浏览器自动化 / 扩展 ----"
         Write-Host "      自动选择浏览器: 已安装的 Chrome/Chromium 可直接用；没有时在 [2] 允许的情况下"
         Write-Host "      自动下载受管 Chromium 到脚本目录 browser-cache；也可以 [4] 指定系统/自定义路径。"
         Write-Host "      [1] 自动浏览器       : $(Get-OnOff $Script:WizBrowserAuto)（关闭=只用原 HTTP/链上流程）"
@@ -837,120 +1030,15 @@ function Edit-Browser {
 }
 
 function Edit-Captcha {
-    while ($true) {
-        Show-WizHeader
-        Write-Host "    ---- 验证码兜底 ----"
-        Write-Host "      默认 manual=人工处理，不自动识别；超限后按暂停时间冷却，不会无限重试刷接口。"
-        Write-Host "      [1] 验证码模式       : $($Script:WizCaptchaMode)"
-        Write-Host "          manual=人工处理（默认）; local-command=调用本地识别命令;"
-        Write-Host "          external=外部识别服务（需在 config.json 显式配置安全字段）; disabled=关闭处理"
-        Write-Host "      [2] 最大尝试次数     : $($Script:WizCaptchaMaxAttempts)（1~10）"
-        Write-Host "      [3] 超限暂停         : $(Get-CaptchaPauseSeconds) 秒（至少 1 秒，保存为毫秒）"
-        $cmdText = $Script:WizCaptchaCommand
-        if ([string]::IsNullOrWhiteSpace($cmdText)) { $cmdText = '未配置（选 local-command 前必须先配置）' }
-        Write-Host "      [4] 本地识别命令     : $cmdText"
-        Write-Host "      [0] 返回"
-        Write-Host "      说明: local-command 会把验证码临时图片路径传给命令，只读取 stdout 最后一行作为答案；"
-        Write-Host "            命令留空时 local-command 不可用，需在此或 config.json 里配置 CAPTCHA_COMMAND。"
-        Write-Host "            external 必须在 config.json 中显式填写安全字段，向导不收集/不显示任何密钥。"
-        $ch = Read-Menu "    请选择"
-        switch ($ch) {
-            '1' {
-                Write-Host "      请选择模式: [1] manual [2] local-command [3] external [4] disabled"
-                $v = Read-Menu "    请选择 [1/2/3/4，回车保持]"
-                switch ($v) {
-                    '1' { $Script:WizCaptchaMode = 'manual' }
-                    'manual' { $Script:WizCaptchaMode = 'manual' }
-                    '2' { $Script:WizCaptchaMode = 'local-command' }
-                    'local-command' { $Script:WizCaptchaMode = 'local-command' }
-                    '3' { $Script:WizCaptchaMode = 'external' }
-                    'external' { $Script:WizCaptchaMode = 'external' }
-                    '4' { $Script:WizCaptchaMode = 'disabled' }
-                    'disabled' { $Script:WizCaptchaMode = 'disabled' }
-                    '' { }
-                    default { Write-WarnMsg "无效选择，保持原值" }
-                }
-                if ($Script:WizCaptchaMode -eq 'local-command' -and [string]::IsNullOrWhiteSpace($Script:WizCaptchaCommand)) {
-                    Write-WarnMsg "local-command 模式还没有配置本地识别命令，请选择 [4] 填写"
-                }
-            }
-            '2' { $Script:WizCaptchaMaxAttempts = Ask-Int "最大尝试次数" $Script:WizCaptchaMaxAttempts 1 10 }
-            '3' {
-                $pauseLong = [long]0
-                if ([long]::TryParse("$($Script:WizCaptchaPauseMs)", [ref]$pauseLong)) { $def = [string][long]($pauseLong / 1000) } else { $def = '300' }
-                if ([long]$def -lt 1) { $def = '1' }
-                $secs = Ask-Int "暂停时间(秒，超过最大尝试后冷却)" $def 1 86400
-                $Script:WizCaptchaPauseMs = [string]([long]$secs * 1000)
-            }
-            '4' {
-                Write-Host "      命令会在调用时收到验证码临时图片路径作为参数，并需把答案写到 stdout 最后一行。"
-                $v = Read-Menu "    本地识别命令 (留空=清除；local-command 模式需先配置)"
-                $Script:WizCaptchaCommand = "$v".Trim()
-                if ($Script:WizCaptchaCommand) {
-                    Write-Ok "已保存本地识别命令"
-                    if ($Script:WizCaptchaMode -ne 'local-command') { Write-Host "    提示: 当前模式是 $($Script:WizCaptchaMode)，切换到 local-command 后才会使用命令" }
-                } else {
-                    Write-WarnMsg "命令已清空；local-command 模式需要先配置命令才能识别"
-                }
-            }
-            '0' { return }
-            default { }
-        }
-    }
-}
-
-function Edit-Fstar {
-    while ($true) {
-        Show-WizHeader
-        Write-Host "    ---- 子币 / FStar（星辰计划） ----"
-        Write-Host "      FStar 是已上线子币，与 V9 母币在同一份单脚本里同时参与；共用浏览器/环境/错峰/验证码/抢位区间/延迟。"
-        Write-Host "      FStar 有独立房间列表、每日上限（与 V9 分开计数）和独立许可 API；门票以 FTS 支付，需先 approve FTS 给 FStar 队列。"
-        Write-Host "      [1] FStar 同时入场   : $(Get-OnOff $Script:WizFstarEnabled)（默认开；FTS 不足/熔断/未开场自动跳过，不影响 V9 母币）"
-        Write-Host "      [2] FStar 房间       : $($Script:WizFstarRooms)（0/1/2 已开放: 门票 3/10/30 FTS；3/4/5 暂未开放）"
-        Write-Host "      [3] FStar 每日上限   : $($Script:WizFstarDailyEntryLimit)（0=不额外限制；链上每日额度始终生效；与 V9 分开计数）"
-        $queueText = $Script:WizFstarQueueAddr
-        if ([string]::IsNullOrWhiteSpace($queueText)) { $queueText = '官方默认（留空）' }
-        $apiText = $Script:WizFstarApiBase
-        if ([string]::IsNullOrWhiteSpace($apiText)) { $apiText = '官方默认（留空）' }
-        Write-Host "      [4] FStar 队列地址   : $queueText"
-        Write-Host "      [5] FStar 许可 API   : $apiText"
-        Write-Host "      [0] 返回"
-        Write-Host "      说明: FStar 官方门户 https://fatris.fans/fstar/ ；每房 100 席、2 名赢家、每地址每轮 1 席。"
-        Write-Host "            [4][5] 是高级项，留空=回落官方默认；FStar 也有自己的 circuitTripped 熔断与每日额度。"
-        $ch = Read-Menu "    请选择"
-        switch ($ch) {
-            '1' { $Script:WizFstarEnabled = Ask-Bool "启用 FStar 子币同时入场?" $Script:WizFstarEnabled }
-            '2' {
-                Write-Host "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
-                Write-Host "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
-                Write-Host "      当前: $($Script:WizFstarRooms)"
-                $v = Read-Menu "    请输入(如 0 或 0,1,2；留空保持)"
-                if ([string]::IsNullOrWhiteSpace($v)) { $v = $Script:WizFstarRooms }
-                $v = $v -replace '\s', ''
-                if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v }
-                else { Write-WarnMsg "只能填 0~5，用英文逗号分隔，本次修改已放弃" }
-            }
-            '3' { $Script:WizFstarDailyEntryLimit = Ask-Int "FStar 每日场次上限(0=不额外限制，链上每日额度始终生效)" $Script:WizFstarDailyEntryLimit 0 100000 }
-            '4' {
-                Write-Host "      当前: $queueText"
-                Write-Host "      官方默认 FStar lotteryQueue: 0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
-                Write-Host "      高级项: 只有确认过的 FStar 队列地址才填；留空=回落官方默认。"
-                $v = Read-Menu "    FStar 队列地址 (留空=官方默认)"
-                $Script:WizFstarQueueAddr = "$v".Trim()
-                if ($Script:WizFstarQueueAddr) { Write-Ok "已设置 FStar 队列地址" } else { Write-Ok "已清空，使用官方默认 FStar 队列地址" }
-            }
-            '5' {
-                Write-Host "      当前: $apiText"
-                Write-Host "      官方默认 FStar 许可 API: https://fatris.fans/api/fstar-permit"
-                Write-Host "      高级项: 许可流程 challenge -> session -> permit；留空=回落官方默认。"
-                $v = Read-Menu "    FStar 许可 API 基础地址 (留空=官方默认)"
-                $Script:WizFstarApiBase = "$v".Trim()
-                if ($Script:WizFstarApiBase) { Write-Ok "已设置 FStar 许可 API" } else { Write-Ok "已清空，使用官方默认 FStar 许可 API" }
-            }
-            '0' { return }
-            default { }
-        }
-    }
+    Show-WizHeader
+    Write-Host "    ---- 验证码自动识别 ----"
+    Write-Host "      开启(默认): 遇到官方验证码时，由脚本自动安装并调用 OCR 求解器识别"
+    Write-Host "                  (ddddocr 优先，tesseract.js 兜底；多轮预处理投票提高准确率)，"
+    Write-Host "                  答案只交给官方验证码接口；连续失败达上限暂停该账号冷却，不会无限刷。"
+    Write-Host "      关闭: 遇到验证码不识别，直接暂停该账号并提示。"
+    Write-Host "      不需要也不支持设置任何命令/脚本/环境变量。"
+    Write-Host "    当前: $(Get-CaptchaText)"
+    $Script:WizCaptchaAuto = Ask-Bool "开启验证码自动识别?" $Script:WizCaptchaAuto
 }
 
 function Get-WebText {
@@ -962,8 +1050,8 @@ function Get-WebText {
 function Edit-WebSync {
     Show-WizHeader
     Write-Host "    ---- 网页合约自动同步 ----"
-    Write-Host "      游戏网页会换合约。开启后从网页自动读取最新合约地址。"
-    Write-Host "      默认关闭；资金字段写回需单独确认。"
+    Write-Host "      游戏网页会换合约。开启后从网页自动读取最新合约地址(含子母币/市场/许可 API)。"
+    Write-Host "      默认关闭；资金字段写回需单独确认。启动时的站点自动探测由 [6] 网站地址与探测 控制。"
     Write-Host "    当前: $(Get-WebText)"
     Write-Host "      [1] 开启自动同步    [2] 关闭自动同步"
     Write-Host "      [3] 允许资金字段写回 [4] 禁止资金字段写回"
@@ -978,35 +1066,82 @@ function Edit-WebSync {
     Start-Sleep -Seconds 1
 }
 
-function Get-ApproveText {
-    if ($Script:WizApproveMode -eq 'usd') {
-        if ($Script:WizApproveUsd -eq '0') { return '按 U 数: 0 已废弃，将按 1 场票价授权' }
-        $u = if ($Script:WizApproveUsd) { $Script:WizApproveUsd } else { '未设' }
-        return "按 U 数: 每次授权 ${u} U (上限 100U)"
+function Get-SiteText {
+    $url = $Script:WizGameUrl
+    if ([string]::IsNullOrWhiteSpace($url)) { $url = 'https://fatris.fans/dapp/game' }
+    return "站点 $url · 自动探测 $(Get-OnOff $Script:WizSiteDiscovery)"
+}
+
+function Edit-Site {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 网站地址与自动探测 ----"
+        Write-Host "      只需填站点主域名或域名下的任意网页(如 https://fatris.fans 或 https://fatris.fans/dapp/game)。"
+        Write-Host "      脚本会自动从该站点的页面/JS 探测: V9 母币合约、FStar 子币合约、市场合约、"
+        Write-Host "      子母币入场许可 API 与入场许可方式(enterQueueWithPermit 参数)，并做链上代码校验与同源校验。"
+        $gu = $Script:WizGameUrl
+        if ([string]::IsNullOrWhiteSpace($gu)) { $gu = '默认 https://fatris.fans/dapp/game' }
+        Write-Host "      [1] 网站地址 (GAME_URL) : $gu"
+        Write-Host "      [2] 启动自动探测        : $(Get-OnOff $Script:WizSiteDiscovery)（关闭=只用内置/已配置地址）"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' {
+                Write-Host "      留空=恢复官方默认(https://fatris.fans/dapp/game)。"
+                $v = "$(Read-Menu '    网站地址')".Trim() -replace '\s', ''
+                if ([string]::IsNullOrWhiteSpace($v)) { $Script:WizGameUrl = ''; Write-Ok "已恢复默认站点地址" }
+                elseif ($v -match '^https?://[^/]+') { $Script:WizGameUrl = $v.TrimEnd('/'); Write-Ok "已设置网站地址: $($Script:WizGameUrl)" }
+                else { Write-WarnMsg "网址必须以 http:// 或 https:// 开头" }
+                Start-Sleep -Seconds 1
+            }
+            '2' { $Script:WizSiteDiscovery = Ask-Bool "启用启动时站点自动探测?" $Script:WizSiteDiscovery }
+            '0' { return }
+        }
     }
-    return "按场数: 每次授权 $($Script:WizApproveRounds) 场的票价 (上限 3 场)"
+}
+
+function Get-ApproveText {
+    switch ($Script:WizApproveMode) {
+        'infinite' { return '无限额度优先（有无限给无限，不可用自动回落官网额度）' }
+        'webpage'  { return "跟随官网（V9 1 场票价；FStar $($Script:WizFstarWebRounds) 场票价）" }
+        'usd'      {
+            $u = if ($Script:WizApproveUsd) { $Script:WizApproveUsd } else { '1' }
+            return "按 U 数: ${u} U"
+        }
+        default    { return "按场数: $($Script:WizApproveRounds) 场票价" }
+    }
 }
 function Edit-Approve {
     Show-WizHeader
-    Write-Host "    ---- 授权额度 (USDT approve 的大小) ----"
+    Write-Host "    ---- 授权额度 (approve 大小) ----"
     Write-Host "      每轮入场前都会检查授权，不足时自动补授权。这里决定补多少："
-    Write-Host "        按场数: 授权 = 当前房间票价 x 场数 (例如 10U 房 x 3 场 = 30U)"
-    Write-Host "        按 U 数: 授权 = 固定金额 (v1.7.1 起填 0 已废弃，按 1 场票价处理)"
-    Write-Host "      上限: 按场数最多 3 场、按 U 数最多 100U。approve 不锁资金，减小的是 spender 可划走的上限，不是资金占用。"
+    Write-Host "        [1] 无限额度优先 (默认): 能授无限(MaxUint256)就授无限，一次授权长期可用；"
+    Write-Host "            若代币/合约拒绝无限授权，自动改用官网页面额度"
+    Write-Host "        [2] 跟随官网页面: V9 授权恰好 1 场票价；FStar 授权官网默认档位($($Script:WizFstarWebRounds) 场票价)"
+    Write-Host "        [3] 按场数: 授权 = 房间票价 x 场数 (旧版有限额度)"
+    Write-Host "        [4] 按 U 数: 固定金额 (旧版有限额度)"
+    Write-Host "      approve 不锁资金，减少的是 spender 可划走的上限，不是资金占用。"
     Write-Host "    当前: $(Get-ApproveText)"
-    Write-Host "      [1] 按场数    [2] 按 U 数"
-    $ch = Read-Menu "    请选择 [1/2]"
-    if ($ch -eq '2') {
-        $Script:WizApproveMode = 'usd'
-        $v = Read-Menu "    每次授权多少 U (填 0 已废弃，将按 1 场票价)"
-        if (Test-IsNum $v) { $Script:WizApproveUsd = $v } elseif ($v) { Write-WarnMsg "无效数字，保持原值" }
-        if (-not $Script:WizApproveUsd) { $Script:WizApproveUsd = '1' }
-    } else {
-        $Script:WizApproveMode = 'rounds'
-        $v = Read-Menu "    每次授权多少场的票价 (整数，默认 1)"
-        if ($v -match '^\d+$' -and [int]$v -ge 1 -and [int]$v -le 100) { $Script:WizApproveRounds = $v }
-        elseif ($v) { Write-WarnMsg "需为 1~100 的整数，保持原值" }
+    $ch = Read-Menu "    请选择 [1/2/3/4，回车保持]"
+    switch ($ch) {
+        '1' { $Script:WizApproveMode = 'infinite' }
+        '2' { $Script:WizApproveMode = 'webpage' }
+        '3' {
+            $Script:WizApproveMode = 'rounds'
+            $v = Read-Menu "    每次授权多少场的票价 (整数，默认 $($Script:WizApproveRounds))"
+            if ($v -match '^\d+$' -and [int]$v -ge 1 -and [int]$v -le 100) { $Script:WizApproveRounds = $v }
+            elseif ($v) { Write-WarnMsg "需为 1~100 的整数，保持原值" }
+        }
+        '4' {
+            $Script:WizApproveMode = 'usd'
+            $v = Read-Menu "    每次授权多少 U (留空保持，默认 $($Script:WizApproveUsd))"
+            if (Test-IsNum $v) { $Script:WizApproveUsd = $v } elseif ($v) { Write-WarnMsg "无效数字，保持原值" }
+            if (-not $Script:WizApproveUsd) { $Script:WizApproveUsd = '1' }
+        }
+        '' { }
+        default { Write-WarnMsg "无效选择，保持原值" }
     }
+    Start-Sleep -Seconds 1
 }
 
 function Get-ClaimWinText {
@@ -1015,20 +1150,13 @@ function Get-ClaimWinText {
 }
 
 function Get-AccountCount {
-    $wf = Join-Path $Script:WorkDir 'wallets.json'
-    $stamp = [datetime]::MinValue
-    if (Test-Path -LiteralPath $wf) { $stamp = (Get-Item -LiteralPath $wf).LastWriteTimeUtc }
-    # 缓存有效 = 有值 且 文件没被外部改过
-    if ($Script:WizAccountCount -ge 0 -and $Script:WizAccountStamp -eq $stamp) { return $Script:WizAccountCount }
-    if (-not (Test-Path -LiteralPath $wf)) { $Script:WizAccountCount = 0; $Script:WizAccountStamp = $stamp; return 0 }
-    $code = 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));console.log((d.wallets||[]).length)}catch(e){console.log(0)}'
-    $n = Invoke-NodeJs 'acc-count' $code
-    if ("$n" -match '^\d+$') { $Script:WizAccountCount = [int]$n } else { $Script:WizAccountCount = 0 }
-    $Script:WizAccountStamp = $stamp
-    return $Script:WizAccountCount
+    $out = Invoke-Core @('wadmin','count')
+    $n = "$(@($out | ForEach-Object { "$_" }) | Select-Object -Last 1)".Trim()
+    if ($n -match '^\d+$') { return [int]$n }
+    return 0
 }
 
-# ---- v1.9.0 追加: 浏览器 / 扩展 / 验证码 / FStar 子币 摘要文本 ----
+# ---- v1.9.0/v1.11.0 摘要文本 ----
 function Get-OnOff {
     param([string]$v)
     if ($v -eq '1') { return '开' }
@@ -1069,16 +1197,15 @@ function Get-CaptchaPauseSeconds {
 }
 
 function Get-CaptchaText {
-    return "$($Script:WizCaptchaMode) · 最多 $($Script:WizCaptchaMaxAttempts) 次 · 暂停 $(Get-CaptchaPauseSeconds) 秒"
+    if ($Script:WizCaptchaAuto -eq '1') {
+        return "自动识别=开 · 最多 $($Script:WizCaptchaMaxAttempts) 次 · 暂停 $(Get-CaptchaPauseSeconds) 秒（求解器自动安装/调用）"
+    }
+    return '自动识别=关（遇到验证码暂停该账号并提示）'
 }
 
 function Get-FstarText {
     if ($Script:WizFstarEnabled -ne '1') { return '关' }
-    $out = "开 · 房间 $($Script:WizFstarRooms)"
-    if ($Script:WizFstarDailyEntryLimit -and $Script:WizFstarDailyEntryLimit -ne '0') {
-        $out += " · 每日上限 $($Script:WizFstarDailyEntryLimit)"
-    }
-    return $out
+    return "开 · 房间 $($Script:WizFstarRooms) · $(Get-FstarDailyText)"
 }
 
 function Show-WizHeader {
@@ -1088,26 +1215,19 @@ function Show-WizHeader {
     Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkCyan
     Write-Host "  |          FTS 自动打金 - 引导配置                   |" -ForegroundColor DarkCyan
     Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkCyan
-    Write-Host "    账号数量   : $(Get-AccountCount) 个"
-    Write-Host "    参与房间   : $(Get-RoomsText)"
-    Write-Host "    抢位区间   : $($Script:WizMin) ~ $($Script:WizMax) 人"
-    Write-Host "    抢单延迟   : $($Script:WizDelay) ms"
-    Write-Host "    手续费     : $(Get-GasText)"
-    Write-Host "    领取间隔   : $($Script:WizClaim) 秒"
-    Write-Host "    最低 BNB   : $($Script:WizBnb)"
-    Write-Host "    组矿机     : $(Get-MinerText)"
-    Write-Host "    中奖处理   : $(Get-ClaimWinText)"
-    Write-Host "    灵活资金   : $(Get-FlexText)"
-    Write-Host "    FTS 买入   : $(Get-BuyText)"
-    Write-Host "    FTS 卖出   : $(Get-SellText)"
-    Write-Host "    授权额度   : $(Get-ApproveText)"
-    Write-Host "    网页合约   : $(Get-WebText)"
-    Write-Host "    每日场次   : $(Get-DailyText)"
-    Write-Host "    自动更新   : $(Get-UpdateText)"
-    Write-Host "    浏览器     : $(Get-BrowserText)"
-    Write-Host "    扩展       : $(Get-ExtensionText)"
-    Write-Host "    验证码     : $(Get-CaptchaText)"
-    Write-Host "    FStar 联动 : $(Get-FstarText)"
+    Write-Host "    账号数量 : $(Get-AccountCount) 个"
+    Write-Host "    站点     : $(Get-SiteText)"
+    Write-Host "    参与房间 : V9 $(Get-RoomsText) | FStar $(Get-FstarText)"
+    Write-Host "    抢位     : 区间 $($Script:WizMin)~$($Script:WizMax) 人 · 延迟 $($Script:WizDelay) ms · 手续费 $(Get-GasText)"
+    Write-Host "    资金     : 授权 $(Get-ApproveText)"
+    Write-Host "               每日 V9 $(Get-DailyText) / FStar $(Get-FstarDailyText)"
+    Write-Host "               灵活 $(Get-FlexText) · 最低BNB $($Script:WizBnb) · 领取间隔 $($Script:WizClaim) 秒"
+    Write-Host "    奖励     : $(Get-ClaimWinText) · 组矿机 $(Get-MinerText)"
+    Write-Host "    交易     : 买入 $(Get-BuyText) · 卖出 $(Get-SellText)"
+    Write-Host "    自动化   : 浏览器 $(Get-BrowserText)"
+    Write-Host "               扩展 $(Get-ExtensionText) · 验证码 $(Get-CaptchaText)"
+    Write-Host "    其它     : 网页同步 $(Get-WebText)"
+    Write-Host "               自动更新 $(Get-UpdateText)"
     Write-Host "  ----------------------------------------------------"
 }
 
@@ -1152,7 +1272,7 @@ function Ask-Bool {
 }
 
 function Read-SecretMenu {
-    # 敏感输入(如带账号密码的代理地址): 交互式用 SecureString 不回显；
+    # 敏感输入(如带账号密码的代理地址/Token): 交互式用 SecureString 不回显；
     # 重定向/管道输入不能走 Read-Host(会把输入回显到输出)，改从 stdin 直接读，
     # EOF 返回 $null 时同样按 EOF 退出，绝不无限重试。
     param([string]$Prompt)
@@ -1170,6 +1290,7 @@ function Read-SecretMenu {
 
 function Edit-Rooms {
     Show-WizHeader
+    Write-Host "    ---- V9 参与房间 ----"
     Write-Host "    选择参与的房间(可多选，逗号分隔)"
     Write-Host "      0 = 10U    1 = 50U    2 = 100U"
     Write-Host "    当前: $($Script:WizRooms)"
@@ -1184,7 +1305,8 @@ function Edit-Rooms {
 
 function Edit-Range {
     Show-WizHeader
-    Write-Host "    抢位区间: 当前轮排队人数落在这个范围内才入场"
+    Write-Host "    ---- 抢位人数区间 ----"
+    Write-Host "    当前轮排队人数落在这个范围内才入场"
     Write-Host "      太小 -> 还没轮到你名额就满了；太大 -> 中签率低"
     $lo = Ask-Int "人数下限" $Script:WizMin 0 9999
     $hi = Ask-Int "人数上限" $Script:WizMax 1 10000
@@ -1194,7 +1316,8 @@ function Edit-Range {
 
 function Edit-Delay {
     Show-WizHeader
-    Write-Host "    抢单延迟: 轮次开始后等待多少毫秒再入场"
+    Write-Host "    ---- 抢单延迟 ----"
+    Write-Host "    轮次开始后等待多少毫秒再入场"
     Write-Host "      0 = 立即入场；适当延迟可避开开轮瞬间的拥堵"
     $Script:WizDelay = Ask-Int "延迟(毫秒)" $Script:WizDelay 0 60000
 }
@@ -1220,29 +1343,35 @@ function Edit-Gas {
 
 function Edit-Claim {
     Show-WizHeader
-    Write-Host "    领取返利间隔: 每隔多少秒扫一次可领取的退款/空投"
+    Write-Host "    ---- 领取间隔 ----"
+    Write-Host "    每隔多少秒扫一次可领取的退款/空投/中奖额度(FStar 子币也用这个间隔)"
     Write-Host "      太小浪费节点额度，太大会漏领"
     $Script:WizClaim = Ask-Int "间隔(秒)" $Script:WizClaim 10 3600
 }
 
 function Edit-Bnb {
     Show-WizHeader
-    Write-Host "    最低 BNB 余额: 低于这个值只提醒，不中断运行"
+    Write-Host "    ---- 最低 BNB 余额 ----"
+    Write-Host "    低于这个值只提醒，不中断运行"
     $Script:WizBnb = Ask-Dec "最低 BNB" $Script:WizBnb 0 1
+}
+
+function Edit-ClaimWin {
+    Show-WizHeader
+    Write-Host "    ---- 中奖处理 ----"
+    Write-Host "      每轮 100 席抽 2 名中奖者，由链上 VRF 随机决定，脚本无法操控中不中奖。"
+    Write-Host "      中奖 = 门票自动换成 FTS + 获得等额矿机额度(需在 48 小时内领取)。"
+    Write-Host "    当前: $(Get-ClaimWinText)"
+    Write-Host "      [1] 中奖后自动领取额度    [2] 中奖后不领取"
+    $cw = Read-Menu "    请选择 [1/2]"
+    $Script:WizClaimWin = if ($cw -eq '2') { '0' } else { '1' }
 }
 
 function Edit-Miner {
     Show-WizHeader
-    Write-Host "    ---- 中奖处理 / 组矿机 ----"
-    Write-Host "      说明: 每轮 100 席抽 2 名中奖者，由链上 VRF 随机决定，脚本无法操控中不中奖。"
-    Write-Host "            中奖 = 门票自动换成 FTS + 获得等额矿机额度(需在 48 小时内领取)。"
-    Write-Host "            老系统保留 formLP 接口: 老额度 >= 房间阈值(通常 100U) 后，"
-    Write-Host "            固定支付 100 USDT + 等值 FTS 即可组机，与额度多少无关。"
-    Write-Host "    当前中奖处理: $(Get-ClaimWinText)"
-    Write-Host "      [1] 中奖后自动领取额度    [2] 中奖后不领取"
-    $cw = Read-Menu "    请选择 [1/2]"
-    $Script:WizClaimWin = if ($cw -eq '2') { '0' } else { '1' }
-    Write-Host ""
+    Write-Host "    ---- 组矿机 ----"
+    Write-Host "      老系统保留 formLP 接口: 老额度 >= 房间阈值(通常 100U) 后，固定支付 100 USDT + 等值 FTS 即可组机。"
+    Write-Host "      新版额度按额度实额支付。"
     Write-Host "    当前组矿机: $(Get-MinerText)"
     Write-Host "      [1] 开启组矿机    [2] 关闭"
     $ch = Read-Menu "    请选择 [1/2]"
@@ -1263,46 +1392,21 @@ function Edit-Miner {
     }
 }
 
-function Get-AutoReferrer {
-    param([string]$Addr)
-    $code = @'
-const { JsonRpcProvider, Contract } = require("ethers");
-(async () => {
-  const fs = require("fs");
-  const addr = fs.readFileSync(0, "utf8").trim();
-  const abi = ["function referrerOfV2(address) view returns (address)"];
-  // V9 队列仍保留 referrerOfV2；默认查 V9。若 config.json 里显式配置了 QUEUE_ADDR，则跟随它。
-  let queue = "0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E";
-  try {
-    const cfg = JSON.parse(fs.readFileSync("config.json", "utf8"));
-    if (typeof cfg.QUEUE_ADDR === "string" && /^0x[a-fA-F0-9]{40}$/.test(cfg.QUEUE_ADDR)) queue = cfg.QUEUE_ADDR;
-  } catch (e) {}
-  for (const u of ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed3.bnbchain.org", "https://rpc-bsc.48.club"]) {
-    try {
-      const p = new JsonRpcProvider(u, 56, { staticNetwork: true });
-      const c = new Contract(queue, abi, p);
-      const r = await Promise.race([
-        c.referrerOfV2(addr),
-        new Promise((_, j) => setTimeout(() => j(new Error("timeout")), 12000))
-      ]);
-      console.log(r);
-      process.exit(0);
-    } catch (e) {}
-  }
-  console.log("");
-})();
-'@
-    $out = Invoke-NodeJs 'ref-detect' $code $Addr
-    $line = @($out | Where-Object { $_ -match '^0x[a-fA-F0-9]{40}$' } | Select-Object -Last 1)
-    if ($line.Count -gt 0) { return [string]$line[0] }
-    return ''
+# ---- 账号管理(全部经 node core.js wadmin；自动加密的 wallets.json 也能正常增删改) ----
+function Show-AccountsList {
+    $out = Invoke-Core @('wadmin','list-text')
+    if ($Script:LastNodeExit -ne 0) {
+        foreach ($l in $out) { if ("$l".Trim()) { Write-Host "    $l" -ForegroundColor Yellow } }
+        Write-Host "    （旧版密码加密的 wallets.json 需迁移一次: 设一次旧密码环境变量 FTS_WALLET_PASSWORD 启动即可自动改为免密码自动加密；"
+        Write-Host "      或直接 [3] 清空全部重录。新版加密全程自动，不需要任何密码）"
+        return
+    }
+    foreach ($l in $out) { Write-Host "$l" }
 }
 
 function Add-Account {
     Show-WizHeader
     Write-Host "    ---- 添加账号 ----"
-    if (-not (Test-Path -LiteralPath 'wallets.json')) { Set-Content -LiteralPath 'wallets.json' -Value '{"wallets": []}' -Encoding ASCII }
-
     $pk = ''
     # 注意: Read-Host -AsSecureString 在 stdin 被重定向时(管道/文件)会永久挂起，
     # 既不报错也不返回。所以重定向时退回普通 Read-Host —— 反正没有回显。
@@ -1324,13 +1428,14 @@ function Add-Account {
             $eof++
             if ($eof -ge 3) { Write-Die "输入已结束(EOF)，配置向导退出" }
         } else { $eof = 0 }
-        if ($pk -match '^0x') { $pk = $pk.Substring(2) }
+        $pk = $pk -replace '\s', ''
+        if ($pk -match '^0[xX]') { $pk = $pk.Substring(2) }
         if ($pk -match '^[0-9a-fA-F]{64}$') { break }
         Write-WarnMsg "私钥格式错误(必须是 64 位十六进制)"
     }
     $addr = ''
     while ($true) {
-        $addr = "$(Read-Host '    钱包地址 (0x开头)')".Trim()
+        $addr = "$(Read-Host '    钱包地址 (0x开头)')".Trim() -replace '\s', ''
         if ($pipeMode -and [string]::IsNullOrWhiteSpace($addr)) {
             $eof++
             if ($eof -ge 3) { Write-Die "输入已结束(EOF)，配置向导退出" }
@@ -1340,21 +1445,23 @@ function Add-Account {
     }
     $ref = ''
     $zeroRef = '0x0000000000000000000000000000000000000000'
-    Write-Host "    推荐人地址: 直接回车 = 自动检测链上绑定；确认没有推荐人可填 $zeroRef"
+    Write-Host "    推荐人地址: 直接回车 = 自动检测(链上绑定 + 官网绑定记录)；确认没有推荐人可填 $zeroRef"
     while ($true) {
-        $ref = "$(Read-Host '    推荐人地址 [自动检测]')".Trim()
+        $ref = "$(Read-Host '    推荐人地址 [自动检测]')".Trim() -replace '\s', ''
         if ($pipeMode -and [string]::IsNullOrWhiteSpace($ref)) {
             $eof++
             if ($eof -ge 3) { Write-Die "输入已结束(EOF)，配置向导退出" }
         } else { $eof = 0 }
         if ([string]::IsNullOrWhiteSpace($ref)) {
-            Write-Host "    正在链上查询推荐关系..."
-            $auto = Get-AutoReferrer $addr
-            if ($auto -match '^0x[a-fA-F0-9]{40}$' -and $auto.ToLower() -ne $zeroRef) {
+            Write-Host "    正在链上/官网查询推荐关系..."
+            $out = Invoke-Core @('wadmin','detect-referrer',$addr)
+            $auto = ''
+            foreach ($l in $out) { if ("$l".Trim() -match '^0x[a-fA-F0-9]{40}$') { $auto = "$($l.Trim())" } }
+            if ($auto -and $auto.ToLower() -ne $zeroRef) {
                 $ref = $auto
                 Write-Ok "已自动识别推荐人: $ref"
             } else {
-                Write-WarnMsg "链上没有已绑定的推荐人，将使用零地址（无推荐人）"
+                Write-WarnMsg "链上和官网绑定记录里都没有该地址的推荐人，将使用零地址（无推荐人）"
                 $ref = $zeroRef
             }
             break
@@ -1363,45 +1470,59 @@ function Add-Account {
         Write-WarnMsg "地址格式错误（0x + 40 位十六进制），或直接回车自动检测"
     }
 
-    # 私钥不放进环境变量(同用户可用 Process Explorer / WMI 读到)，改从 stdin 传
-    $code = @'
-const fs=require("fs");
-const lines=fs.readFileSync(0,"utf8").split("\n");
-const pk=(lines[0]||"").trim(), addr=(lines[1]||"").trim(), ref=(lines[2]||"").trim();
-// v1.7.1: 落盘前即时校验私钥是否对应该地址
-const { Wallet }=require("ethers");
-const derived=new Wallet("0x"+pk).address;
-if(derived.toLowerCase()!==addr.toLowerCase()){
-  console.error("私钥与地址不匹配(实际 "+derived+")，未写入"); process.exit(3);
-}
-const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));
-if(d.wallets.some(w=>String(w.ADDRESS).toLowerCase()===addr.toLowerCase())){
-  console.error("该地址已在列表中"); process.exit(2);
-}
-d.wallets.push({PRIVATE_KEY:pk,ADDRESS:addr,REFERRER:ref});
-const tmp="wallets.json.tmp";
-fs.writeFileSync(tmp,JSON.stringify(d,null,2),{mode:0o600});
-try { fs.renameSync(tmp,"wallets.json"); } finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch(e){} } }
-'@
-    $out = Invoke-NodeJs 'wallet-add' $code ($pk + "`n" + $addr + "`n" + $ref)
+    # 私钥/地址/推荐人经 stdin 传给 core.js wadmin add(不放进环境变量/命令行参数)
+    $out = Invoke-Core @('wadmin','add') ($pk + "`n" + $addr + "`n" + $ref)
     if ($Script:LastNodeExit -ne 0) {
-        foreach ($l in $out) { Write-WarnMsg "$l" }
-        Start-Sleep -Seconds 1
+        $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+        if (-not $msg) { $msg = "未知错误(退出码 $($Script:LastNodeExit))" }
+        Write-WarnMsg "添加失败: $msg"
+        Start-Sleep -Seconds 2
         return
     }
-    $Script:WizAccountCount = -1    # 账号变了，缓存失效
-    Set-FileAcl 'wallets.json'      # 重写过的文件 ACL 会重置，重新收紧
-    Write-Ok "账号 $addr 已添加"
+    Set-FileAcl 'wallets.json'
+    Set-FileAcl 'secret.key'
+    Write-Ok "账号 $addr 已添加（已自动加密保存，无需密码）"
+    Start-Sleep -Seconds 1
+}
+
+function Delete-Account {
+    Show-WizHeader
+    Write-Host "    ---- 删除单个账号 ----"
+    Show-AccountsList
+    Write-Host ""
+    $idxRaw = "$(Read-Menu '    要删除的账号序号 (如 2；留空取消)')".Trim()
+    if (-not $idxRaw) { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    if ($idxRaw -notmatch '^[1-9][0-9]*$') { Write-WarnMsg "序号无效"; Start-Sleep -Seconds 1; return }
+    $idx = [int]$idxRaw
+    $n = Get-AccountCount
+    if ($idx -gt $n) { Write-WarnMsg "序号超出范围(共 $n 个账号)"; Start-Sleep -Seconds 1; return }
+    $a = Read-Menu "    确认删除第 $idx 个账号? 不可恢复 (y/N)"
+    if ($a -match '^[Yy]') {
+        $out = Invoke-Core @('wadmin','del',[string]($idx - 1))
+        if ($Script:LastNodeExit -eq 0) {
+            $addr = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+            Write-Ok "已删除账号: $(if ($addr) { $addr } else { "第 $idx 个" })"
+        } else {
+            $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+            Write-WarnMsg "删除失败: $(if ($msg) { $msg } else { '未知错误' })"
+        }
+    } else {
+        Write-Host "    已取消"
+    }
     Start-Sleep -Seconds 1
 }
 
 function Clear-Accounts {
+    Show-WizHeader
+    Write-Host "    ---- 清空全部账号 ----"
     $a = Read-Menu "    确认清空全部账号? 不可恢复 (y/N)"
     if ($a -match '^[Yy]') {
-        Set-Content -LiteralPath 'wallets.json' -Value '{"wallets": []}' -Encoding ASCII
-        $Script:WizAccountCount = -1    # 账号变了，缓存失效
-        Set-FileAcl 'wallets.json'
-        Write-Ok "已清空"
+        $out = Invoke-Core @('wadmin','clear')
+        if ($Script:LastNodeExit -eq 0) { Write-Ok "已清空" }
+        else {
+            $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+            Write-WarnMsg "清空失败: $(if ($msg) { $msg } else { '未知错误' })"
+        }
     } else {
         Write-Host "    已取消"
     }
@@ -1411,26 +1532,28 @@ function Clear-Accounts {
 function Set-AccountLimits {
     Show-WizHeader
     Write-Host "    ---- 单账号每日场次限制 ----"
-    Write-Host "      为每个账号单独设置每天最多入场多少场。"
-    Write-Host "      输入 0 = 该账号不限制；留空 = 跟随全局设置。"
-    Write-Host "      当前全局: $(Get-DailyText)"
-    $code = @'
-const fs=require("fs");
-try{const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));d.wallets.forEach((w,i)=>console.log(i+"|"+w.ADDRESS+"|"+(w.DAILY_ENTRY_LIMIT===undefined?"":w.DAILY_ENTRY_LIMIT)));}catch(e){}
-'@
-    $lines = Invoke-NodeJs 'acc-limits' $code
-    if (-not $lines -or $lines.Count -eq 0) { Write-Host "    (还没有账号)"; Start-Sleep -Seconds 1; return }
-    foreach ($l in $lines) {
-        $p = "$l".Split('|')
-        if ($p.Count -lt 2) { continue }
-        $idx = $p[0]; $addr = $p[1]; $cur = if ($p.Count -gt 2) { $p[2] } else { '' }
-        $hint = if ($cur) { $cur } else { '跟随全局' }
-        $v = Read-Menu "    [$([int]$idx + 1)] $addr  上限 [$hint]"
-        if ($v -match '^\d+$') {
-            $wc = 'try{const fs=require("fs");const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));d.wallets[' + $idx + '].DAILY_ENTRY_LIMIT=Number("' + $v + '");const t="wallets.json.tmp";fs.writeFileSync(t,JSON.stringify(d,null,2),{mode:0o600});try{fs.renameSync(t,"wallets.json")}finally{if(fs.existsSync(t))try{fs.unlinkSync(t)}catch(e){}}}catch(e){console.error(e.message);process.exit(1)}'
-            $null = Invoke-NodeJs 'acc-limit-set' $wc
-            if ($Script:LastNodeExit -ne 0) { Write-WarnMsg "写入失败" }
-        } elseif ($v) { Write-WarnMsg "需为整数，跳过" }
+    Write-Host "      为每个账号单独设置每天最多入场多少场(与 V9/FStar 各自全局限制分别生效)。"
+    Write-Host "      输入数字 = 开启限制(0 = 当天 0 场，不允许入场)；输入 off = 该账号不限；留空 = 保持不变。"
+    Write-Host "      当前全局 V9: $(Get-DailyText)"
+    $out = Invoke-Core @('wadmin','list')
+    $json = (@($out | ForEach-Object { "$_" }) -join "`n").Trim()
+    $arr = @()
+    try { $arr = @($json | ConvertFrom-Json) } catch { $arr = @() }
+    if ($arr.Count -eq 0) { Write-Host "    (还没有账号，先添加账号)"; Start-Sleep -Seconds 1; return }
+    for ($i = 0; $i -lt $arr.Count; $i++) {
+        $w = $arr[$i]
+        $cur = '跟随全局'
+        if ($w.dailyLimitEnabled -eq $true) { $cur = "开启 $($w.dailyLimit) 场" }
+        elseif ($w.dailyLimitEnabled -eq $false) { $cur = '不限' }
+        elseif ([double]$w.dailyLimit -gt 0) { $cur = "开启 $($w.dailyLimit) 场" }
+        $v = "$(Read-Menu "    [$($i + 1)] $($w.address)  每日场次上限 [$cur] (数字=开启; off=不限; 留空=保持)")".Trim()
+        if (-not $v) { continue }
+        $mode = ''
+        if ($v -in @('off','unlimited','none')) { $mode = 'off' }
+        elseif ($v -match '^\d{1,6}$') { $mode = $v }
+        else { Write-WarnMsg "无效输入(数字 / off)，跳过"; continue }
+        $wout = Invoke-Core @('wadmin','limit',[string]$i,$mode)
+        if ($Script:LastNodeExit -ne 0) { Write-WarnMsg "写入失败" }
     }
     Write-Ok "单账号场次限制已更新"
     Start-Sleep -Seconds 1
@@ -1440,27 +1563,25 @@ function Show-Accounts {
     while ($true) {
         Show-WizHeader
         Write-Host "    ---- 账号管理 ----"
-        if (Test-Path -LiteralPath 'wallets.json') {
-            $code = 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));if(!d.wallets.length)console.log("    (还没有账号)");d.wallets.forEach((w,i)=>console.log("    ["+(i+1)+"] "+w.ADDRESS+"   推荐人 "+w.REFERRER+"   场次 "+(w.DAILY_ENTRY_LIMIT===undefined?"跟随全局":w.DAILY_ENTRY_LIMIT)));}catch(e){console.log("    (还没有账号)")}'
-            $lines = Invoke-NodeJs 'acc-list' $code
-            foreach ($l in $lines) { Write-Host "$l" }
-        } else {
-            Write-Host "    (还没有账号)"
-        }
+        Show-AccountsList
         Write-Host "    ------------------------------------------------"
-        Write-Host "      [1] 添加账号    [2] 清空重录    [3] 场次限制    [0] 返回"
+        Write-Host "      [1] 添加账号        [2] 删除单个账号"
+        Write-Host "      [3] 清空全部重录    [4] 单账号每日场次限制"
+        Write-Host "      [0] 返回"
         $ch = Read-Menu "    请选择"
         switch ($ch) {
             '1' { Add-Account }
-            '2' { Clear-Accounts }
-            '3' { Set-AccountLimits }
-            default { return }
+            '2' { Delete-Account }
+            '3' { Clear-Accounts }
+            '4' { Set-AccountLimits }
+            '0' { return }
         }
     }
 }
 
 function Reset-Defaults {
-    $a = Read-Menu "    恢复全部设置为默认值? (y/N)"
+    Show-WizHeader
+    $a = Read-Menu "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N)"
     if ($a -match '^[Yy]') {
         $Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
         $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
@@ -1469,16 +1590,17 @@ function Reset-Defaults {
         $Script:WizFlex = '0'
         $Script:WizBuyOn = '0'; $Script:WizBuyMaxPrice = ''; $Script:WizBuyMaxTotal = ''
         $Script:WizSellOn = '0'; $Script:WizSellMode = 'fixed'; $Script:WizSellPrice = ''; $Script:WizSellAmount = ''
-        $Script:WizApproveMode = 'rounds'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''
-$Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
-$Script:WizDailyLimit = '0'
+        $Script:WizApproveMode = 'infinite'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''; $Script:WizFstarWebRounds = '10'
+        $Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
+        $Script:WizDailyLimitOn = '0'; $Script:WizDailyLimit = '0'
+        $Script:WizFstarDailyLimitOn = '0'; $Script:WizFstarDailyEntryLimit = '0'
         $Script:WizBrowserAuto = '1'; $Script:WizBrowserAutoInstall = '1'; $Script:WizBrowserHeadless = '1'
         $Script:WizBrowserPath = ''; $Script:WizBrowserProxy = ''; $Script:WizBrowserEnvVary = '1'; $Script:WizBrowserStaggerMs = '1200'
         $Script:WizExtensionMode = 'auto'; $Script:WizExtensionDir = ''
-        $Script:WizCaptchaMode = 'manual'; $Script:WizCaptchaMaxAttempts = '3'; $Script:WizCaptchaPauseMs = '300000'; $Script:WizCaptchaCommand = ''
-        $Script:WizFstarEnabled = '1'; $Script:WizFstarRooms = '0,1,2'; $Script:WizFstarDailyEntryLimit = '0'
-        $Script:WizFstarQueueAddr = '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1'
-        $Script:WizFstarApiBase = 'https://fatris.fans/api/fstar-permit'
+        $Script:WizCaptchaAuto = '1'; $Script:WizCaptchaMaxAttempts = '3'; $Script:WizCaptchaPauseMs = '300000'
+        $Script:WizFstarEnabled = '1'; $Script:WizFstarRooms = '0,1,2'
+        $Script:WizGameUrl = ''; $Script:WizSiteDiscovery = '1'
+        $Script:WizTokenAction = 'keep'; $Script:WizUpdateToken = ''
         Write-Ok "已恢复默认(尚未保存)"
     } else {
         Write-Host "    已取消"
@@ -1515,10 +1637,13 @@ function Save-Wiz {
     $env:WIZ_APPROVE_MODE = $Script:WizApproveMode
     $env:WIZ_APPROVE_ROUNDS = $Script:WizApproveRounds
     $env:WIZ_APPROVE_USD = $Script:WizApproveUsd
-    $env:WIZ_UPDATE_TOKEN = $Script:WizUpdateToken
+    $env:WIZ_FSTAR_WEB_ROUNDS = $Script:WizFstarWebRounds
     $env:WIZ_AUTO_UPDATE = $Script:WizAutoUpdate
     $env:WIZ_WEB_SYNC = $Script:WizWebSync
+    $env:WIZ_DAILY_LIMIT_ON = $Script:WizDailyLimitOn
     $env:WIZ_DAILY_LIMIT = $Script:WizDailyLimit
+    $env:WIZ_FSTAR_DAILY_LIMIT_ON = $Script:WizFstarDailyLimitOn
+    $env:WIZ_FSTAR_DAILY_ENTRY_LIMIT = $Script:WizFstarDailyEntryLimit
     $env:WIZ_WEB_FUNDS = $Script:WizWebFunds
     $env:WIZ_BROWSER_AUTO = $Script:WizBrowserAuto
     $env:WIZ_BROWSER_AUTO_INSTALL = $Script:WizBrowserAutoInstall
@@ -1529,21 +1654,21 @@ function Save-Wiz {
     $env:WIZ_BROWSER_STAGGER_MS = $Script:WizBrowserStaggerMs
     $env:WIZ_EXTENSION_MODE = $Script:WizExtensionMode
     $env:WIZ_EXTENSION_DIR = $Script:WizExtensionDir
-    $env:WIZ_CAPTCHA_MODE = $Script:WizCaptchaMode
+    $env:WIZ_CAPTCHA_AUTO = $Script:WizCaptchaAuto
     $env:WIZ_CAPTCHA_MAX_ATTEMPTS = $Script:WizCaptchaMaxAttempts
     $env:WIZ_CAPTCHA_PAUSE_MS = $Script:WizCaptchaPauseMs
-    $env:WIZ_CAPTCHA_COMMAND = $Script:WizCaptchaCommand
     $env:WIZ_FSTAR_ENABLED = $Script:WizFstarEnabled
     $env:WIZ_FSTAR_ROOMS = $Script:WizFstarRooms
-    $env:WIZ_FSTAR_DAILY_ENTRY_LIMIT = $Script:WizFstarDailyEntryLimit
-    $env:WIZ_FSTAR_QUEUE_ADDR = $Script:WizFstarQueueAddr
-    $env:WIZ_FSTAR_API_BASE = $Script:WizFstarApiBase
+    $env:WIZ_GAME_URL = $Script:WizGameUrl
+    $env:WIZ_SITE_DISCOVERY = $Script:WizSiteDiscovery
 
     $code = @'
 const fs=require("fs");
 let c={};
-try{c=JSON.parse(fs.readFileSync("config.json","utf8"))}catch(e){}
+try{c=JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,""))}catch(e){}
+if(!c||typeof c!=="object"||Array.isArray(c))c={};
 const e=process.env;
+const wizInt=(v,d,lo,hi)=>{const n=Math.floor(Number(v));if(!Number.isFinite(n))return d;if(n<lo)return lo;if(n>hi)return hi;return n;};
 c.ROOMS=String(e.WIZ_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
 c.SNIPE_MIN_COUNT=Number(e.WIZ_MIN);
 c.SNIPE_MAX_COUNT=Number(e.WIZ_MAX);
@@ -1561,12 +1686,10 @@ c.FLEX_DECISION=String(e.WIZ_FLEX)==="1";
 // 界面上只有一个"灵活资金决策"总开关，保存时同步两个子项，避免 config 里旧的 false 把总开关顶掉
 c.FLEX_GAS_POOLING=c.FLEX_DECISION;
 c.FLEX_FUND_AGGREGATION=c.FLEX_DECISION;
-c.UPDATE_TOKEN=String(e.WIZ_UPDATE_TOKEN||"").trim();
 // v1.7.1: 自动更新开关与 token 解绑 —— 公开仓库没有 token 也照样能检查更新
 c.AUTO_UPDATE=String(e.WIZ_AUTO_UPDATE)==="1";
-c.DAILY_ENTRY_LIMIT=Math.max(0,Math.floor(Number(e.WIZ_DAILY_LIMIT||0)));
-c.WEB_AUTO_SYNC=String(e.WIZ_WEB_SYNC)==="1";             // 网页合约自动同步，默认关
-c.WEB_SYNC_ALLOW_FUNDS_KEYS=String(e.WIZ_WEB_FUNDS)==="1"; // 资金字段写回，默认关
+c.WEB_AUTO_SYNC=String(e.WIZ_WEB_SYNC)==="1";
+c.WEB_SYNC_ALLOW_FUNDS_KEYS=String(e.WIZ_WEB_FUNDS)==="1";
 // FTS 自动买卖: 开关默认关；阈值只在用户填了才写入(不设默认值)
 c.TRADE_BUY_ENABLED=String(e.WIZ_BUY_ON)==="1";
 if(String(e.WIZ_BUY_MAX_PRICE||"").trim()!=="")c.TRADE_BUY_MAX_PRICE=Number(e.WIZ_BUY_MAX_PRICE);else delete c.TRADE_BUY_MAX_PRICE;
@@ -1575,42 +1698,55 @@ c.TRADE_SELL_ENABLED=String(e.WIZ_SELL_ON)==="1";
 c.TRADE_SELL_MODE=String(e.WIZ_SELL_MODE||"fixed");
 if(String(e.WIZ_SELL_PRICE||"").trim()!=="")c.TRADE_SELL_PRICE=Number(e.WIZ_SELL_PRICE);else delete c.TRADE_SELL_PRICE;
 if(String(e.WIZ_SELL_AMOUNT||"").trim()!=="")c.TRADE_SELL_AMOUNT=Number(e.WIZ_SELL_AMOUNT);else delete c.TRADE_SELL_AMOUNT;
-// 授权额度: 按U数写 APPROVE_USD(删 APPROVE_ROUNDS)；按场数反之
-if(String(e.WIZ_APPROVE_MODE)==="usd"){
-  // v1.7.1: 0 = 全部余额已废弃；向导与引擎都回落到"按场数 1"
+// 授权额度 v1.11.0: infinite(默认, 有无限给无限) / webpage(跟随官网) / rounds / usd(旧版有限额度)
+const am=["infinite","webpage","rounds","usd"].indexOf(String(e.WIZ_APPROVE_MODE||"").toLowerCase())>=0?String(e.WIZ_APPROVE_MODE).toLowerCase():"infinite";
+c.APPROVE_MODE=am;
+c.FSTAR_APPROVE_WEB_ROUNDS=wizInt(e.WIZ_FSTAR_WEB_ROUNDS,10,1,100);
+if(am==="rounds"){c.APPROVE_ROUNDS=wizInt(e.WIZ_APPROVE_ROUNDS,1,1,100);delete c.APPROVE_USD;}
+else if(am==="usd"){
   const u=Number(String(e.WIZ_APPROVE_USD||"1").trim()||1);
-  if(u>0){c.APPROVE_USD=u;delete c.APPROVE_ROUNDS;}else{c.APPROVE_ROUNDS=1;delete c.APPROVE_USD;}
-}
-else{c.APPROVE_ROUNDS=Math.max(1,Math.floor(Number(e.WIZ_APPROVE_ROUNDS||1)));delete c.APPROVE_USD;}
-// ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
-// 布尔写 true/false，数字写 number，字符串原样；只写这些新键，旧字段与未知字段保留
+  c.APPROVE_USD=(Number.isFinite(u)&&u>0&&u<1e21)?u:1;delete c.APPROVE_ROUNDS;
+}else{delete c.APPROVE_USD;delete c.APPROVE_ROUNDS;}
+// 每日场次 v1.11.0: ENABLED=false 才是不限；ENABLED=true 时数值 0 合法(就是 0 场)
+c.DAILY_ENTRY_LIMIT_ENABLED=String(e.WIZ_DAILY_LIMIT_ON)==="1";
+c.DAILY_ENTRY_LIMIT=wizInt(e.WIZ_DAILY_LIMIT,0,0,1000000);
+c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED=String(e.WIZ_FSTAR_DAILY_LIMIT_ON)==="1";
+c.FSTAR_DAILY_ENTRY_LIMIT=wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT,0,0,1000000);
+// 浏览器 / 扩展
 c.BROWSER_AUTO=String(e.WIZ_BROWSER_AUTO)==="1";
 c.BROWSER_AUTO_INSTALL=String(e.WIZ_BROWSER_AUTO_INSTALL)==="1";
 c.BROWSER_HEADLESS=String(e.WIZ_BROWSER_HEADLESS)==="1";
 c.BROWSER_PATH=String(e.WIZ_BROWSER_PATH||"").trim();
 c.BROWSER_PROXY=String(e.WIZ_BROWSER_PROXY||"").trim();
 c.BROWSER_ENV_VARY=String(e.WIZ_BROWSER_ENV_VARY)==="1";
-const wizInt=(v,d,lo,hi)=>{const n=Math.floor(Number(v));if(!Number.isFinite(n))return d;if(n<lo)return lo;if(n>hi)return hi;return n;};
 c.BROWSER_STAGGER_MS=wizInt(e.WIZ_BROWSER_STAGGER_MS,1200,0,30000);
 c.EXTENSION_MODE=["auto","on","off"].indexOf(String(e.WIZ_EXTENSION_MODE))>=0?String(e.WIZ_EXTENSION_MODE):"auto";
 c.EXTENSION_DIR=String(e.WIZ_EXTENSION_DIR||"").trim();
-c.CAPTCHA_MODE=["manual","local-command","external","disabled"].indexOf(String(e.WIZ_CAPTCHA_MODE))>=0?String(e.WIZ_CAPTCHA_MODE):"manual";
+// 验证码 v1.11.0: 只有一个开关 CAPTCHA_AUTO_SOLVE；清掉旧的手动/命令/外部字段
+c.CAPTCHA_AUTO_SOLVE=String(e.WIZ_CAPTCHA_AUTO)==="1";
 c.CAPTCHA_MAX_ATTEMPTS=wizInt(e.WIZ_CAPTCHA_MAX_ATTEMPTS,3,1,10);
 c.CAPTCHA_PAUSE_MS=wizInt(e.WIZ_CAPTCHA_PAUSE_MS,300000,1000,Number.MAX_SAFE_INTEGER);
-c.CAPTCHA_COMMAND=String(e.WIZ_CAPTCHA_COMMAND||"").trim();
+for(const k of ["CAPTCHA_MODE","CAPTCHA_COMMAND","CAPTCHA_EXTERNAL_URL","CAPTCHA_EXTERNAL_KEY_ENV","CAPTCHA_MANUAL_TIMEOUT_MS","CAPTCHA_API_KEY"])delete c[k];
+// 网站 v1.11.0: 只存 GAME_URL(主域名或域名下任意网页)；市场页跟随同源；子母币合约/许可 API 启动时自动探测
+const gameUrl=String(e.WIZ_GAME_URL||"").trim()||"https://fatris.fans/dapp/game";
+c.GAME_URL=gameUrl;
+let origin="https://fatris.fans";
+try{origin=new URL(gameUrl).origin;}catch(x){}
+c.MARKET_URL=origin==="https://fatris.fans"?"https://fatris.fans/dapp/market":origin+"/dapp/market";
+c.SITE_DISCOVERY=String(e.WIZ_SITE_DISCOVERY)==="1";
+// FStar 子币: 只保留开关/房间/每日上限；队列/API/门户由站点自动探测，清掉旧的手填字段
 c.FSTAR_ENABLED=String(e.WIZ_FSTAR_ENABLED)==="1";
-// FSTAR_ROOMS 与 ROOMS 一样存成数字数组；load 时 node 的 put 会转成逗号字符串
 c.FSTAR_ROOMS=String(e.WIZ_FSTAR_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>=0&&n<=5);
-c.FSTAR_DAILY_ENTRY_LIMIT=wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT,0,0,Number.MAX_SAFE_INTEGER);
-c.FSTAR_QUEUE_ADDR=String(e.WIZ_FSTAR_QUEUE_ADDR||"").trim();
-c.FSTAR_API_BASE=String(e.WIZ_FSTAR_API_BASE||"").trim();
+delete c.FSTAR_QUEUE_ADDR;delete c.FSTAR_API_BASE;delete c.FSTAR_GAME_URL;
+// Token 不写明文: 保存后经 wadmin set-update-token 用 secret.key 加密为 UPDATE_TOKEN_ENC
+delete c.UPDATE_TOKEN;
 const tmp="config.json.tmp";
 fs.writeFileSync(tmp,JSON.stringify(c,null,2)+"\n");
 try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch(e){} } }
 '@
     $null = Invoke-NodeJs 'cfg-write' $code
     $rc = $Script:LastNodeExit
-    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_UPDATE_TOKEN','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT','WIZ_BROWSER_AUTO','WIZ_BROWSER_AUTO_INSTALL','WIZ_BROWSER_HEADLESS','WIZ_BROWSER_PATH','WIZ_BROWSER_PROXY','WIZ_BROWSER_ENV_VARY','WIZ_BROWSER_STAGGER_MS','WIZ_EXTENSION_MODE','WIZ_EXTENSION_DIR','WIZ_CAPTCHA_MODE','WIZ_CAPTCHA_MAX_ATTEMPTS','WIZ_CAPTCHA_PAUSE_MS','WIZ_CAPTCHA_COMMAND','WIZ_FSTAR_ENABLED','WIZ_FSTAR_ROOMS','WIZ_FSTAR_DAILY_ENTRY_LIMIT','WIZ_FSTAR_QUEUE_ADDR','WIZ_FSTAR_API_BASE') {
+    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_FSTAR_WEB_ROUNDS','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT_ON','WIZ_DAILY_LIMIT','WIZ_FSTAR_DAILY_LIMIT_ON','WIZ_FSTAR_DAILY_ENTRY_LIMIT','WIZ_BROWSER_AUTO','WIZ_BROWSER_AUTO_INSTALL','WIZ_BROWSER_HEADLESS','WIZ_BROWSER_PATH','WIZ_BROWSER_PROXY','WIZ_BROWSER_ENV_VARY','WIZ_BROWSER_STAGGER_MS','WIZ_EXTENSION_MODE','WIZ_EXTENSION_DIR','WIZ_CAPTCHA_AUTO','WIZ_CAPTCHA_MAX_ATTEMPTS','WIZ_CAPTCHA_PAUSE_MS','WIZ_FSTAR_ENABLED','WIZ_FSTAR_ROOMS','WIZ_GAME_URL','WIZ_SITE_DISCOVERY') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     if ($rc -ne 0) { Write-WarnMsg "写入 config.json 失败"; Start-Sleep -Seconds 1; return $false }
@@ -1618,25 +1754,44 @@ try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { tr
     # 所以每次重写都必须重新收紧一次，否则之前设的 ACL 就白做了
     Set-FileAcl 'config.json'
 
-    # 老版本会在每个账号里存 SNIPE_MIN/MAX/DELAY，会覆盖全局设置 -> 提示统一
-    $chk = 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));console.log(d.wallets.filter(w=>w.SNIPE_MIN_COUNT!==undefined||w.SNIPE_MAX_COUNT!==undefined||w.SNIPE_DELAY_MS!==undefined).length)}catch(e){console.log(0)}'
-    $ov = Invoke-NodeJs 'cfg-ovr' $chk
-    if ("$ov" -match '^\d+$' -and [int]$ov -gt 0) {
+    # ---- Token 加密保存/清除 (经 wadmin；成功后清掉内存里的明文) ----
+    if ($Script:WizTokenAction -eq 'set') {
+        $tout = Invoke-Core @('wadmin','set-update-token') $Script:WizUpdateToken
+        if ($Script:LastNodeExit -eq 0) {
+            $Script:WizTokenConfigured = '1'; $Script:WizLegacyUpdateToken = $Script:WizUpdateToken
+            Write-Ok "GitHub Token 已自动加密保存(secret.key，配置里不留明文)"
+        } else {
+            Write-WarnMsg "Token 加密保存失败(检查 secret.key / 目录权限)，Token 未写入"
+        }
+        Set-FileAcl 'secret.key'
+    } elseif ($Script:WizTokenAction -eq 'clear') {
+        $tout = Invoke-Core @('wadmin','set-update-token') ''
+        if ($Script:LastNodeExit -eq 0) { $Script:WizTokenConfigured = '0'; $Script:WizLegacyUpdateToken = ''; Write-Ok "已清除 GitHub Token" }
+        else { Write-WarnMsg "清除 Token 失败" }
+    } elseif ($Script:WizTokenConfigured -eq '1' -and $Script:WizLegacyUpdateToken) {
+        # 旧版 config 里是明文 UPDATE_TOKEN(或旧加密值)：重新写一遍，迁移为 UPDATE_TOKEN_ENC
+        $tout = Invoke-Core @('wadmin','set-update-token') $Script:WizLegacyUpdateToken
+        if ($Script:LastNodeExit -eq 0) { Write-Ok "GitHub Token 已迁移为自动加密保存(不再明文)" }
+        else { Write-WarnMsg "GitHub Token 加密迁移失败(检查 secret.key / 目录权限)" }
+        Set-FileAcl 'secret.key'
+    }
+    $Script:WizTokenAction = 'keep'; $Script:WizUpdateToken = ''
+
+    # 老版本会在每个账号里存 SNIPE_MIN/MAX/DELAY，会覆盖全局设置 -> 提示统一(经 wadmin 处理加密文件)
+    $ovOut = Invoke-Core @('wadmin','legacy-snipe-count')
+    $ov = "$(@($ovOut | ForEach-Object { "$_" }) | Select-Object -Last 1)".Trim()
+    if ($ov -match '^\d+$' -and [int]$ov -gt 0) {
         Write-Host ""
         Write-WarnMsg "有 $ov 个账号带独立抢位设置，会覆盖上面的全局值"
         $a = Read-Menu "    改为统一使用全局设置? (Y/n)"
         if ($a -notmatch '^[Nn]') {
-            $strip = @'
-const fs=require("fs");
-const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));
-d.wallets.forEach(w=>{delete w.SNIPE_MIN_COUNT;delete w.SNIPE_MAX_COUNT;delete w.SNIPE_DELAY_MS;});
-const tmp="wallets.json.tmp";
-fs.writeFileSync(tmp,JSON.stringify(d,null,2),{mode:0o600});
-try { fs.renameSync(tmp,"wallets.json"); } finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch(e){} } }
-'@
-            $null = Invoke-NodeJs 'wallet-strip' $strip
-            Set-FileAcl 'wallets.json'   # 同上: rename 会把 ACL 重置成目录继承
-            Write-Ok "已统一为全局设置"
+            $null = Invoke-Core @('wadmin','legacy-snipe-clear')
+            if ($Script:LastNodeExit -eq 0) {
+                Set-FileAcl 'wallets.json'
+                Write-Ok "已统一为全局设置"
+            } else {
+                Write-WarnMsg "清除账号独立设置失败"
+            }
         } else {
             Write-Host "    保留账号独立设置(全局值对这些账号不生效)"
         }
@@ -1644,53 +1799,149 @@ try { fs.renameSync(tmp,"wallets.json"); } finally { if (fs.existsSync(tmp)) { t
     return $true
 }
 
-function Invoke-Wizard {
-    Load-Wiz
+function Show-MainMenu {
+    Write-Host "  -- 设置分类 ----------------------------------------"
+    Write-Host "    [1] 账号管理      查看 / 添加 / 删除账号、单账号场次限制"
+    Write-Host "    [2] 入场与房间    V9 房间 / 抢位区间 / 延迟 / 每日场次限制"
+    Write-Host "    [3] 子币 FStar    FStar 开关 / 房间 / 每日上限"
+    Write-Host "    [4] 资金与授权    授权额度 / 灵活资金 / 最低 BNB"
+    Write-Host "    [5] 市场与领取    FTS 自动买卖 / 领取间隔 / 中奖处理 / 组矿机"
+    Write-Host "    [6] 网站与自动化  网站地址与探测 / 网页同步 / 浏览器·扩展 / 验证码 / 自动更新·Token"
+    Write-Host "    [7] 手续费 / Gas"
+    Write-Host "    [8] 恢复默认值"
+    Write-Host "    [9] 保存并退出"
+    Write-Host "    [0] 不保存退出"
+    Write-Host "  ----------------------------------------------------"
+}
+
+function Show-MenuEntry {
     while ($true) {
         Show-WizHeader
-        Write-Host "      [1] 参与房间          [2] 抢位人数区间"
-        Write-Host "      [3] 抢单延迟          [4] 手续费 / Gas"
-        Write-Host "      [5] 领取返利间隔      [6] 最低 BNB 余额"
-        Write-Host "      [7] 账号管理          [8] 恢复默认值"
-        Write-Host "      [9] 中奖处理/组矿机   [10] 自动更新开关 / Token"
-        Write-Host "      [11] 灵活资金决策     [12] 保存并退出"
-        Write-Host "      [13] FTS自动买入      [14] FTS自动卖出"
-        Write-Host "      [15] 授权额度       [16] 网页合约同步"
-        Write-Host "      [17] 每日场次限制"
-        Write-Host "      [18] 浏览器自动化     [19] 验证码兜底"
-        Write-Host "      [20] 子币 / FStar（星辰计划）"
-        Write-Host "      [0] 不保存退出"
-        Write-Host "  ----------------------------------------------------"
+        Write-Host "    ---- 入场与房间 (V9 母币) ----"
+        Write-Host "      [1] 参与房间       : $(Get-RoomsText)"
+        Write-Host "      [2] 抢位人数区间   : $($Script:WizMin) ~ $($Script:WizMax) 人"
+        Write-Host "      [3] 抢单延迟       : $($Script:WizDelay) ms"
+        Write-Host "      [4] 每日场次限制   : $(Get-DailyText)"
+        Write-Host "      [0] 返回"
         $ch = Read-Menu "    请选择"
         switch ($ch) {
             '1' { Edit-Rooms }
             '2' { Edit-Range }
             '3' { Edit-Delay }
-            '4' { Edit-Gas }
-            '5' { Edit-Claim }
-            '6' { Edit-Bnb }
-            '7' { Show-Accounts }
+            '4' { Edit-Daily }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuFstar {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 子币 FStar（星辰计划） ----"
+        Write-Host "      与 V9 母币同一份脚本同时参与，共用浏览器/环境/验证码/抢位/领取/灵活资金。"
+        Write-Host "      子币网站、队列合约与许可 API 由 [6] 网站地址自动探测，不需要也不能手填。"
+        Write-Host "      [1] FStar 同时入场 : $(Get-OnOff $Script:WizFstarEnabled)"
+        Write-Host "      [2] FStar 房间     : $($Script:WizFstarRooms)（0/1/2: 门票 3/10/30 FTS）"
+        Write-Host "      [3] FStar 每日场次 : $(Get-FstarDailyText)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { $Script:WizFstarEnabled = Ask-Bool "启用 FStar 子币同时入场?" $Script:WizFstarEnabled }
+            '2' { Edit-FstarRooms }
+            '3' { Edit-FstarDaily }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuFunds {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 资金与授权 ----"
+        Write-Host "      [1] 授权额度     : $(Get-ApproveText)"
+        Write-Host "      [2] 灵活资金决策 : $(Get-FlexText)"
+        Write-Host "      [3] 最低 BNB     : $($Script:WizBnb)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Edit-Approve }
+            '2' { Edit-Flex }
+            '3' { Edit-Bnb }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuMarket {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 市场与领取 ----"
+        Write-Host "      [1] FTS 自动买入 : $(Get-BuyText)"
+        Write-Host "      [2] FTS 自动卖出 : $(Get-SellText)"
+        Write-Host "      [3] 领取间隔     : $($Script:WizClaim) 秒（退款/空投/中奖额度/FStar 领取）"
+        Write-Host "      [4] 中奖处理     : $(Get-ClaimWinText)"
+        Write-Host "      [5] 组矿机       : $(Get-MinerText)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Edit-Buy }
+            '2' { Edit-Sell }
+            '3' { Edit-Claim }
+            '4' { Edit-ClaimWin }
+            '5' { Edit-Miner }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuSite {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 网站与自动化 ----"
+        Write-Host "      [1] 网站地址与探测 : $(Get-SiteText)"
+        Write-Host "      [2] 网页合约同步   : $(Get-WebText)"
+        Write-Host "      [3] 浏览器 / 扩展  : $(Get-BrowserText) · 扩展 $(Get-ExtensionText)"
+        Write-Host "      [4] 验证码自动识别 : $(Get-CaptchaText)"
+        Write-Host "      [5] 自动更新/Token : $(Get-UpdateText)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Edit-Site }
+            '2' { Edit-WebSync }
+            '3' { Edit-Browser }
+            '4' { Edit-Captcha }
+            '5' { Edit-Update }
+            '0' { return }
+        }
+    }
+}
+
+function Invoke-Wizard {
+    Load-Wiz
+    while ($true) {
+        Show-WizHeader
+        Show-MainMenu
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Show-Accounts }
+            '2' { Show-MenuEntry }
+            '3' { Show-MenuFstar }
+            '4' { Show-MenuFunds }
+            '5' { Show-MenuMarket }
+            '6' { Show-MenuSite }
+            '7' { Edit-Gas }
             '8' { Reset-Defaults }
-            '9' { Edit-Miner }
-            '10' { Edit-Update }
-            '11' { Edit-Flex }
-            '13' { Edit-Buy }
-            '14' { Edit-Sell }
-            '15' { Edit-Approve }
-            '16' { Edit-WebSync }
-            '17' { Edit-Daily }
-            '18' { Edit-Browser }
-            '19' { Edit-Captcha }
-            '20' { Edit-Fstar }
-            '12' { if (Save-Wiz) { return $true } }
+            '9' { if (Save-Wiz) { return $true } }
             '0' { Write-Host ""; Write-Host "  已退出，未做任何修改"; return $false }
         }
     }
 }
 
+
+
 # ---- 进入引导页 ----
 if ($DoInit -or $DoWizard -or (-not (Test-Path -LiteralPath 'wallets.json'))) {
-    Write-Step "[3/5] 配置向导..."
+    Write-Step "[3/8] 配置向导..."
     if ([Console]::IsInputRedirected -and $env:FTS_ALLOW_PIPE_INIT -ne '1') {
         Write-Die "配置向导需要交互式终端。请在 PowerShell 窗口里直接执行: powershell -ExecutionPolicy Bypass -File autofts.ps1 --init"
     }
@@ -1698,8 +1949,10 @@ if ($DoInit -or $DoWizard -or (-not (Test-Path -LiteralPath 'wallets.json'))) {
         Write-Host ""
         Write-Ok "配置已保存到 config.json（账号在 wallets.json）"
         Write-Host "  当前设置: 房间=$(Get-RoomsText) 抢位=$($Script:WizMin)~$($Script:WizMax) 延迟=$($Script:WizDelay)ms 手续费=$(Get-GasText)"
-        # 自动加密: 设了 FTS_WALLET_PASSWORD 就加密，没设就跳过(不阻断)
+        # 自动加密: 明文 wallets.json 自动加密(v2, secret.key)；旧版密码加密需设一次 FTS_WALLET_PASSWORD 迁移
         & $Script:NodeExe core.js autoencrypt
+        Set-FileAcl 'secret.key'
+        Set-FileAcl 'wallets.json'
         Write-Host ""
         Write-Host "下一步建议(按顺序):"
         Write-Host "  powershell -ExecutionPolicy Bypass -File autofts.ps1 --selftest   # 只读体检，一分钱不花"
@@ -1709,34 +1962,22 @@ if ($DoInit -or $DoWizard -or (-not (Test-Path -LiteralPath 'wallets.json'))) {
     exit 0
 }
 
-$vcode = @'
-const fs=require("fs");
-let d;
-try{d=JSON.parse(fs.readFileSync("wallets.json","utf8"))}
-catch(e){console.error("wallets.json 不是合法的 JSON: "+e.message);process.exit(1)}
-// 加密钱包没有明文 wallets 字段: 交给 core.js 用 FTS_WALLET_PASSWORD 解密后再校验
-if(d&&d.encrypted===true){
-  if(!process.env.FTS_WALLET_PASSWORD){console.error("wallets.json 已加密，但未设置 FTS_WALLET_PASSWORD，引擎将无法解密");process.exit(1)}
-  console.log("钱包已加密，账号校验交由引擎解密后进行");process.exit(0)
-}
-if(!d||!Array.isArray(d.wallets)||d.wallets.length===0){console.error("wallets.json 中没有账号");process.exit(1)}
-console.log("已加载 "+d.wallets.length+" 个账号配置");
-'@
-$vout = Invoke-NodeJs 'wallet-check' $vcode
-foreach ($l in $vout) { Write-Host "$l" }
-if ($Script:LastNodeExit -ne 0) { Write-Die "wallets.json 无效/无账号，请执行 --init；加密钱包请设置 FTS_WALLET_PASSWORD" }
+$wcheck = & $Script:NodeExe core.js wadmin check 2>&1
+$wrc = $LASTEXITCODE
+foreach ($l in $wcheck) { Write-Host "$l" }
+if ($wrc -ne 0) { Write-Die "wallets.json 无效/无账号，请执行 --init（旧版密码加密的 wallets.json 可设一次 FTS_WALLET_PASSWORD 启动自动迁移，或在向导里清空重录）" }
 
 # ============================================================
 if ($Mode -eq 'selftest') {
-    Write-Step "[4/5] 启动准备..."
-    Write-Step "[5/5] 运行自检 (模式: selftest)..."
+    Write-Step "[4/8] 启动准备..."
+    Write-Step "[5/8] 运行自检 (模式: selftest)..."
     Write-Host "--------------------------------------------------------"
     & $Script:NodeExe core.js selftest
     exit $LASTEXITCODE
 }
 
-Write-Step "[4/5] 启动准备..."
-Write-Step "[5/5] 启动引擎 (模式: $Mode)..."
+Write-Step "[4/8] 启动准备..."
+Write-Step "[5/8] 启动引擎 (模式: $Mode)..."
 Write-Host "--------------------------------------------------------"
 
 # 清掉上一轮遗留的停止标志

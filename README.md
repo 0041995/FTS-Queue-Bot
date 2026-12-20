@@ -5,10 +5,34 @@
 > 帮你自动排队、自动领退款和 FTS 空投、自动处理中奖额度的本地小工具。
 > 不托管资金、不抽成、不联网上传私钥。
 >
-> **当前版本：v1.10.0**（修复 V9 `enterQueueWithPermit` 4 参数 ABI —— 此前真实 V9 live 入场在编码阶段就会失败；新增 V9 官方每日场次上限判断与“业务终态不重复申请许可”；模拟链升级到 V9/FStar 并新增许可链端到端场景；真实生产许可 POST、真实 Chrome for Testing 下载/启动与真实官网页面许可已实测；真实链上入场交易仍未执行。原有向导、命令与 `wallets.json` 用法保持不变，详见 [RELEASE_NOTES.md](RELEASE_NOTES.md)）
+> **当前版本：v1.11.0**（FStar 子币自动领取；每日场次 0 = 0 场、不限改由开关控制；账号管理可删除单个账号；私钥/钱包地址/GitHub Token 免密码自动加密；验证码只保留一个开关并自动安装/调用 OCR；FStar 与 V9 统一设置并自动探测双币合约与许可方式；灵活资金决策覆盖 FTS；设置向导重排为 7 大分类；旧系统/缺 npm 时自动装好 Node/npm 与依赖；修复同钱包多浏览器同时登录导致的许可认证失败、授权改为无限优先+失败回落官网金额、V9 与 FStar 并行入场；修复添加账号写入失败与推荐人检测异常。详见 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/0041995/FTS-Queue-Bot)](https://github.com/0041995/FTS-Queue-Bot/releases/latest)
+
+---
+
+## 🆕 v1.11.0 更新（2026-12-21，基于 v1.10.0）
+
+**原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1`；`config.json` 旧字段自动兼容（旧验证码模式、旧每日场次数值、旧 `UPDATE_TOKEN` 明文、旧版密码加密的 `wallets.json` 见下）。**不需要手动设置任何密码或验证码命令。**
+
+- **FStar 子币自动领取**：与 V9 母币同一套领取机制（定时扫描 / 节流冷却 / staticCall 预检 / 终态短路 / 广播后后台确认）：`state=2` 未中奖 `claimRefundAndAirdrop`、`state=2` 中奖 `claimWin(room, round, minFstarBought)`、`state=3` 超时 `claimRefundOnly`；结合 `getUserRoundStatus`（joined / isWinner / refundClaimed / winClaimed）与 `getRoundInfo` 的 `winnerClaimDeadline`，未参与、未结算、中奖窗口已过、已领过都不会重复发交易。
+- **claimWin 最小输出与官网一致**：V9 `minFtsOut = max(winClaimFloorFts(room), router().getAmountsOut(票价,[USDT,FTS]) × (1−CLAIM_WIN_SLIPPAGE_BPS))`；FStar `minFstarBought = buybackBps() → router().getAmountsOut(ftsIn,[FTS,FSTAR]) × (1−滑点)`（失败回落 `1`）。滑点默认 300 bps（3%），任何一步报价失败都不会阻断领取。
+- **每日场次 0 = 0 场**：`DAILY_ENTRY_LIMIT_ENABLED=true` 时 `DAILY_ENTRY_LIMIT=0` 就是当天 0 场（不允许入场）；**“不限”必须关闭开关**（`ENABLED=false`）。FStar 同语义（`FSTAR_DAILY_ENTRY_LIMIT_ENABLED` / `FSTAR_DAILY_ENTRY_LIMIT`）。旧配置里只有 `DAILY_ENTRY_LIMIT>0` 时仍按“开启该场数”兼容。限制检查已提前到资金/授权之前：达到上限（含 0 场）时**零交易**跳过，不再白发授权。每账号可在 `wallets.json` 里单独覆盖（向导：账号管理 → 单账号每日场次限制；`0` = 该账号 0 场，`off` = 不限）。
+- **账号管理可删除单个账号**：向导 `[1] 账号管理` 支持 查看 / 添加 / **删除单个账号** / 清空全部重录 / 单账号每日场次限制。所有账号增删改都经 `node core.js wadmin …` 读写（自动解密/加密 `wallets.json`），失败时直接显示 node 给出的具体原因（重复地址 exit 2 / 私钥地址不匹配 exit 3 / 格式错误 exit 4），不再只有笼统的“写入失败”；写入时统一保存 EIP-55 校验和地址。
+- **免密码自动加密**：脚本自动生成/使用本目录 `secret.key`（32 字节随机，0600），自动加密 `wallets.json`（v2：AES-256-GCM + scrypt，私钥与钱包地址都在密文里）以及 `config.json` 里的 GitHub 更新 Token（`UPDATE_TOKEN_ENC: "ftssec1:…"`，界面不回显、配置不留明文）。**全程没有输入密码的交互**，也不再需要 `FTS_WALLET_PASSWORD`。旧版 v1 密码加密文件：设一次旧密码环境变量 `FTS_WALLET_PASSWORD` 启动即自动迁移为免密码自动加密（之后不再需要）；忘记旧密码可在向导里“清空全部重录”（`wadmin clear` 不需要解密旧文件）。
+- **验证码只剩一个开关**：`CAPTCHA_AUTO_SOLVE`（默认开）。开启后遇到官方 `CAPTCHA_REQUIRED` 时由脚本自动准备并调用 OCR 求解器：优先 **ddddocr**（Python，自动找 python / 用系统包管理器装 python3-pip，国内 pip 镜像装到 `captcha-solver/pydeps`，含灰度/二值化/反色多轮投票），Python 不可用则兜底 **tesseract.js**（npm 国内镜像装到 `captcha-solver/`）；已安装的直接复用。没有也不支持任何用户配置的命令/外部 URL/人工答案文件。关闭则遇到验证码直接有界暂停该账号。答案只提交给官方接口，不写入日志，临时图片用完即删；连续失败达 `CAPTCHA_MAX_ATTEMPTS` 暂停 `CAPTCHA_PAUSE_MS`。
+- **FStar 与 V9 全面统一**：设置向导里 V9 与 FStar 共用同一套 授权/灵活资金/每日场次/验证码/浏览器/网站设置；FStar 站点、队列、代币、风控、许可 API 不再需要手填——只需设置站点主域名或域名下任意页面（`GAME_URL`），启动/`--probe` 时自动从页面/JS 探测 V9 母币合约、FStar 子币合约、市场合约、许可 API 路径与 `enterQueueWithPermit` 许可方式（做链上 `getCode` 校验与同源校验；探测失败保留内置/配置值）。向导会清除旧的 `FSTAR_QUEUE_ADDR` / `FSTAR_API_BASE` / `FSTAR_GAME_URL` 手填字段（高级用户仍可在 `config.json` 里覆盖）。FStar 与 V9 同时开场时**并行**申请许可与入场（同账号发交易仍由 nonce 互斥串行），不再先跑完 V9 再跑 FStar。
+- **灵活资金决策覆盖 FTS**：打 FStar 缺 FTS 门票时，可从富余账号转入差额（`FLEX_DECISION` + `FLEX_FUND_AGGREGATION`，保留额 `FLEX_DONOR_KEEP_FTS`，默认 0），与 USDT / BNB 的匀钱并列且各自独立节流。
+- **授权额度：无限优先，被拒回落官网页面金额**：默认 `APPROVE_MODE=infinite` —— 能授无限（`MaxUint256`）就一次授满；若代币/合约明确拒绝无限授权，自动回落到官网页面金额（V9 = 恰好 1 场票价；FStar = 官网默认档位 10 场票价，`FSTAR_APPROVE_WEB_ROUNDS`）；若当前授权非零且预检失败，会先 `approve(0)` 再重试（兼容需归零的代币）。旧版 `rounds` / `usd` 有限额度模式保留（受 `APPROVE_MAX_ROUNDS=3` / `APPROVE_MAX_USD=100` 上限约束）。
+- **同一钱包多浏览器同时登录不再导致脚本认证失败**：生产实测同一钱包新 `/challenge` 会使旧挑战失效（旧签名 `/session` → 401 `BAD_LOGIN_SIGNATURE` / `CHALLENGE_EXPIRED`）。登录现在对这类可重试错误换**全新挑战**有限重试（默认最多 4 次，指数退避+抖动，`permit_login_retry` 日志）；`SESSION_EXPIRED` 自动清会话、重新挑战登录并仅重试一次；同一账号同一通道的并发许可申请在本进程内串行化。
+- **设置向导重排**：顶层按 7 大分类：`[1] 账号管理`、`[2] 入场与房间`、`[3] 子币 FStar`、`[4] 资金与授权`、`[5] 市场与领取`、`[6] 网站与自动化`、`[7] 手续费/Gas`、`[8] 恢复默认值`、`[9] 保存并退出`；顶部摘要分组显示。GitHub Token 只显示“已加密保存（不显示）”，输入不回显。
+- **旧系统 / 缺 npm 自动装依赖**：主脚本与 `scripts/update.sh` / `scripts/update.ps1` 都会在 Node 无法运行、版本过低（<18）或 npm 缺失时自动修复：Termux 走 `pkg`；Linux 依次刷新 apt/dnf/yum/pacman/apk/zypper 并安装 nodejs/npm；仍不可用时从 npmmirror / 清华 / nodejs.org 下载官方 Node 二进制到 `runtime/node`（Windows：winget 或 Node zip 到 `runtime\node`）。之后照常安装 `ethers@6.15.0` / `ws@8.18.0`。
+- **修复两个线上问题**：
+  - **添加账号写入失败**：v1.10.0 向导的内联脚本直接读 `wallets.json`，遇到加密文件（旧版密码加密或自动加密）就会 “写入失败”。现在统一经 `node core.js wadmin add/del/clear/limit`（自动解密/加密、原子写入、校验和规范化），并回显具体错误。
+  - **推荐人检测异常**：旧脚本只读 V9 队列 `referrerOfV2`，在官网用签名绑定过但链上尚未写入的账号会被误判为“无推荐人”。现在与官网前端一致：`V9 referrerOfV2` → FStar `referralAdapter.referrerOf` → 官网绑定 API `GET /api/game-stats/bindings/user/<地址>`（`bound:true` 才采用），向导添加账号空推荐人时同样按此顺序自动检测。
+- **测试**：本地模拟链场景扩展为 S1–S37（新增 FStar 自动领取、claimWin 最小输出、灵活资金 FTS、并行入场、登录竞态/会话过期、推荐人三级识别、`wadmin` 账户管理/加密存储等）；新增 `test/update-mock.js`（mock GitHub API 下 update.js / update.sh / update.ps1 的 Token 解密与下载回退）；发行脚本模式测试 M1–M11（新增 bash 与 PowerShell 管道向导全流程）；`node test/run-all.js` 共 22 项。详见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。
+- **仍未验证（不要当成通过）**：真实图形验证码上的 ddddocr / tesseract.js 识别准确率（本交付过程没有拿到真实验证码样本，只用自定义 `solver.cjs` 验证了自动调用/重试/暂停链路）；真实链上 live 入场与领取交易（遵守“测试不发真实交易”）；真实 Termux 设备、Windows PowerShell 5.1 交互终端下的向导与升级；旧版密码加密 `wallets.json` 的真实旧文件（用同格式夹具验证）；真实官网页面上的 `SITE_DISCOVERY` 全链路（用本地仿站与单元测试验证）。详见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)。
 
 ---
 
@@ -48,7 +72,7 @@
 | USDT（BSC 56） | `0x55d398326f99059fF775485246999027B3197955` |
 | 线上 `/dapp/game` bundle | `/assets/index-D2JFErV4.js`，sha256 `ccf9d549df3741c2007b41277f8bbda482748429b53a8f515d1b4e538efbba23` |
 
-许可绑定 `player / room / round / expiry / nonce`，是官方签发的链上可验证凭证；过期、轮次推进或官方策略变化都会让它失效，脚本会按官方接口重新申请（有界，不会无限重放）。接口要求验证码时进入 [19] 的验证码兜底流程（默认人工）。**脚本不伪造、不绕过许可、风控或验证码。**
+许可绑定 `player / room / round / expiry / nonce`，是官方签发的链上可验证凭证；过期、轮次推进或官方策略变化都会让它失效，脚本会按官方接口重新申请（有界，不会无限重放）。接口要求验证码时进入验证码流程（v1.9.0 当时为 [19] 人工兜底；**v1.11.0 起改为单开关 `CAPTCHA_AUTO_SOLVE` 自动 OCR 识别**，见顶部 v1.11.0 章节与下文“验证码自动识别”章节）。**脚本不伪造、不绕过许可、风控或验证码。**
 
 ### 2026-12-19 只读快照（时点数据，会变化）
 
@@ -109,12 +133,14 @@
 
 ## v1.9.0 更新要点
 
+> 历史章节：以下为 v1.9.0（2026-12-19）发布时的内容；v1.10.0 / v1.11.0 的变化以顶部 v1.11.0 章与 v1.10.0 章为准（例如：验证码已是单开关自动识别、向导已重排为 7 大分类、FStar 已自动领取、授权默认无限优先、扩展附件名为 `autofts-extension-1.11.0.*`）。
+
 这一版是**V9 入场升级 + FStar 入场接入**：在不改变原仓库形态的前提下，把入场从 V8 的 `enterQueue` 升级为 V9 的 `enterQueueWithPermit` 许可入场，并接入已上线的 FStar / FTS STAR 子币入场；同时新增受管浏览器自动化、可选扩展、验证码兜底。**原向导 1–17 项、`wallets.json` 格式与加密方式、`--probe / --init / --selftest / --dry-run / --run / --update / --install / --help` 命令和旧模块都保留**；`--run` 仍会发送真实入场交易。
 
 - **V9 许可链入场**：`challenge → personal_sign（EIP-191）→ session → permit → enterQueueWithPermit`。默认队列 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`，许可验证器 entryVerifier `0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942`，风控合约 `0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb`，permit API 默认 `https://fatris.fans/api/entry-permit`。许可由官方接口签发、绑定 `player / room / round / expiry / nonce`；脚本不伪造、不绕过，也不把旧 V8 地址当作入场默认。
 - **受管浏览器自动化（新增）**：`BROWSER_AUTO=true` 时优先使用 `BROWSER_PATH` 或系统 Chrome / Edge / Chromium；找不到浏览器且 `BROWSER_AUTO_INSTALL=true` 时，Windows / Linux（x64）自动下载 Chrome for Testing 到脚本目录 `browser-cache/` 并解压，Termux 尝试 `pkg install -y chromium`。安装失败或 `BROWSER_AUTO=false` 时**告警并降级为 Node 最小请求头**继续核心流程；`BROWSER_AUTO=false` 即完全不使用浏览器。`BROWSER_HEADLESS=true` 默认无头；`BROWSER_PROXY` 只作用于受管浏览器，可选，代理失败默认降级直连并告警。
 - **按账号确定性的环境差异化**：`BROWSER_ENV_VARY=true` 时按账号稳定生成 UA、语言、时区、视口、DPR、触摸、硬件与 WebGL 画像（同一账号每次一致、字段之间自洽），`BROWSER_STAGGER_MS=1200` 控制多账号启动错峰。
-- **可选 MV3 扩展**：源码在 `extension/`，构建产物为 `dist/autofts-extension-1.10.0.zip` / `.crx` 与 `dist/extension/`（固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`）。`EXTENSION_MODE=auto` 自动尝试加载，没有扩展文件或加载失败时**明确降级为 CDP-only**；`on` 要求加载成功，加载失败会告警/记录、停用本进程受管浏览器并降级 Node 最小请求头（不假装成功）；`off` 禁用。`EXTENSION_DIR` 可指定解压目录；Termux 强制禁用。扩展不持私钥、不签名、不广播，只提供页面状态线索与白名单同源页面上下文请求，请求头由浏览器自然产生（只显式设置 `content-type` / `authorization`）。
+- **可选 MV3 扩展**：源码在 `extension/`，构建产物为 `dist/autofts-extension-1.11.0.zip` / `.crx` 与 `dist/extension/`（固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`）。`EXTENSION_MODE=auto` 自动尝试加载，没有扩展文件或加载失败时**明确降级为 CDP-only**；`on` 要求加载成功，加载失败会告警/记录、停用本进程受管浏览器并降级 Node 最小请求头（不假装成功）；`off` 禁用。`EXTENSION_DIR` 可指定解压目录；Termux 强制禁用。扩展不持私钥、不签名、不广播，只提供页面状态线索与白名单同源页面上下文请求，请求头由浏览器自然产生（只显式设置 `content-type` / `authorization`）。
 - **验证码兜底（不会卡死）**：`CAPTCHA_MODE=manual`（默认）在 TTY 下把图片写到临时文件并按提示输入；无 TTY 时把图片写盘并把答案文件路径打到告警（`logs/captcha-answer-<通道>-<地址前 6 位>.txt`，写 `r` 换图、`q` 取消），最多等待 180 秒，超时/取消则暂停该账号而不是卡死。`local-command` 调用 `CAPTCHA_COMMAND`（临时图片路径作为参数，stdout 最后一行作为答案）；`external` 需 `CAPTCHA_MODE=external` 且配置 `CAPTCHA_EXTERNAL_URL`（高级项，默认关闭）；`disabled` 立即暂停。`CAPTCHA_MAX_ATTEMPTS=3`、`CAPTCHA_PAUSE_MS=300000`、`CAPTCHA_BACKOFF_MS=1500` 控制尝试与退避；答案读取后即删，不写入日志或状态文件。
 - **FStar / FTS STAR 子币入场（已上线，同一脚本同时支持）**：官方独立门户 `https://fatris.fans/fstar/` 已上线（`portal-live.json` 为 `live:true`，`launchedAt=2026-12-16T23:11:11+08:00`）。FStar 入场走 `/api/fstar-permit` 的 `challenge → personal_sign → session → permit`，再调用 FStar lotteryQueue 的 `enterQueueWithPermit(room, permit, signature)`（**无 referrer 参数**，与 V9 不同）；门票用 FTS 支付，先 `approve` FTS 给 FStar 队列。`FSTAR_ENABLED=true` 默认开启，与 V9 共用同一个受管浏览器与 `BROWSER_*` / `CAPTCHA_*` 设置，FStar 使用自己的 `FSTAR_ROOMS`（默认 `0,1,2`）；`FSTAR_DAILY_ENTRY_LIMIT=0` 表示不额外限制本地次数，计数与 V9 的 `DAILY_ENTRY_LIMIT` 分开。FTS 不足、FStar 熔断、未开场、已满会自动跳过，不影响 V9 母币。`FSTAR_QUEUE_ADDR` / `FSTAR_API_BASE` 默认官方地址与接口；**FStar 只自动处理入场**，其矿机 / 分红 / claim / 推荐绑定等不在自动范围。
 - **向导只追加、不改旧流程**：原 1–17 项、流程、文案风格保持原样；菜单末尾追加 **[18] 浏览器自动化**、**[19] 验证码兜底**、**[20] 子币 / FStar（星辰计划）**。全部新增设置与默认值见“设置项说明”。
@@ -207,8 +233,8 @@ Fatris 是 BSC 上的排队抽奖游戏：房间分 **10U / 50U / 100U**，每�
 |---|---|
 | 盯时间表、抢席位 | 7×24 守着，出块就判断，人数落在区间才入场（v1.9.0 起按 V9 许可链入场） |
 | 手动完成 V9 入场许可 | 自动 `challenge → personal_sign → session → permit → enterQueueWithPermit`，许可绑定房间/轮次/玩家，过期或轮次变化会重新申请 |
-| 手动装浏览器、过验证码 | 自动选择/安装受管 Chromium 并按账号做环境差异化；验证码默认人工兜底，有最多尝试、退避与暂停，不会卡死 |
-| 一轮轮点"领取退款 / 空投" | 每 20 秒扫描一次，能领就领；余额/gas/网络失败的会重试到窗口结束 |
+| 手动装浏览器、过验证码 | 自动选择/安装受管 Chromium 并按账号做环境差异化；验证码默认自动识别（OCR 求解器自动安装/调用，单开关 `CAPTCHA_AUTO_SOLVE`），有最多尝试、退避与暂停，不会卡死 |
+| 一轮轮点"领取退款 / 空投" | 每 20 秒扫描一次，能领就领（V9 与 FStar 子币都自动领：返利+空投 / 中奖 / 超时退款）；余额/gas/网络失败的会重试到窗口结束 |
 | 中奖后 48 小时内去领额度 | 自动 `claimWin`，不会让奖励过期（可关） |
 | 矿机每天释放一点 FTS，要手动点领取 | 每 45 秒查一次，**只要可领就立刻领**，绝不等释放完 |
 | 额度够了去组 LP 激活矿机 | 自动查额度、授权、`formLP`（可选，老/新/两者） |
@@ -232,9 +258,9 @@ Fatris 是 BSC 上的排队抽奖游戏：房间分 **10U / 50U / 100U**，每�
 |---|---|
 | Windows | `autofts.ps1` |
 | Linux / macOS / Termux | `autofts.sh` |
-| 可选扩展（浏览器页面上下文辅助） | `autofts-extension-1.10.0.zip` / `autofts-extension-1.10.0.crx`（源码在仓库 `extension/`；不装扩展也能运行） |
+| 可选扩展（浏览器页面上下文辅助） | `autofts-extension-1.11.0.zip` / `autofts-extension-1.11.0.crx`（源码在仓库 `extension/`；不装扩展也能运行） |
 
-放进一个**空文件夹**。需要 **Node.js 18+**（Windows 可自行 `winget install OpenJS.NodeJS.LTS`；脚本**不会**替你安装运行时）。
+放进一个**空文件夹**。需要 **Node.js 18+ 与 npm**：v1.11.0 起主脚本与更新脚本会在缺失、无法运行或版本过低时**自动安装/修复**（Termux `pkg`；Linux 走系统包管理器并更新软件源，仍不行则从国内镜像下载官方 Node 到 `runtime/node`；Windows 走 winget 或 Node zip 到 `runtime\node`），无需手动装。手动安装仍可用 `winget install OpenJS.NodeJS.LTS` 或系统包管理器。
 
 首次运行会固定安装 `ethers@6.15.0` / `ws@8.18.0`（带 `--ignore-scripts --save-exact`，装完校验版本），默认依次尝试三个国内公开镜像（npmmirror → 华为云 → 腾讯云），都不可用可用 `FTS_NPM_REGISTRIES` 自定义。`--install` 可单独安装/修复依赖。
 
@@ -252,34 +278,34 @@ powershell -ExecutionPolicy Bypass -File .\autofts.ps1 --init
 bash autofts.sh --init
 ```
 
-按提示选房间、人数区间、添加账号（私钥只存在本地 `wallets.json`）。**改设置随时再跑 `--init`**（`--settings` 已合并进来）。
+按提示操作。v1.11.0 的向导顶层按类别分组（`[1] 账号管理` / `[2] 入场与房间` / `[3] 子币 FStar` / `[4] 资金与授权` / `[5] 市场与领取` / `[6] 网站与自动化` / `[7] 手续费/Gas`）。**改设置随时再跑 `--init`**（`--settings` 已合并进来）。
 
-`[7] 添加账号` 会在写入前即时校验「私钥是否对应该地址」，不匹配直接拒绝，不会把错的私钥明文落盘。
+`[1] 账号管理 → [1] 添加账号`：私钥输入不回显，写入前即时校验「私钥是否对应该地址」，不匹配直接拒绝（exit 3）；重复地址拒绝（exit 2）；地址统一按 EIP-55 校验和保存。推荐人留空会按 **V9 `referrerOfV2` → FStar `referralAdapter.referrerOf` → 官网绑定 API** 自动检测，查不到才用零地址。`[2] 删除单个账号` 可只删指定序号；`[4] 单账号每日场次限制` 可按账号设置 `0`（0 场）或 `off`（不限）。账号写入 `wallets.json` 时**自动加密**（本目录 `secret.key`，全程无密码）。
 
-v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追加 **[18] 浏览器自动化**、**[19] 验证码兜底**、**[20] 子币 / FStar（星辰计划）**；不改也能跑（全部新设置有默认值，完整默认值见下文“设置项说明”）。
+v1.9.0 的旧编号（1–17 项 + [18] 浏览器 / [19] 验证码 / [20] FStar）在 v1.11.0 已重排：浏览器/扩展、验证码、自动更新·Token 在 `[6] 网站与自动化`，FStar 在 `[3]`；不改也能跑（全部新设置有默认值，完整默认值见下文“设置项说明”）。
 
 ### 第 3 步｜先看再跑
 
 ```
---probe      先探测网页合约，再链上只读勘探：验证合约地址/函数（不需要私钥，不花钱）
---init       配置向导（房间/人数/延迟/手续费/账号 + [18]～[20] 新设置），配完退出；改设置也用它
+--probe      先探测网页合约(含站点自动探测)，再链上只读勘探：验证合约地址/函数（不需要私钥，不花钱）
+--init       配置向导（分组菜单：账号/入场/FStar/资金/市场/网站自动化/Gas），配完退出；改设置也用它
 --selftest   只读体检：节点、合约、余额、授权、交易预演
 --dry-run    全流程演练：交易不上链
---run        正式运行（V9 入场会申请许可、按需启动受管浏览器/验证码通道；交易真实上链）
---update     手动一键更新
+--run        正式运行（V9/FStar 入场会申请许可、按需启动受管浏览器/验证码自动识别；交易真实上链）
+--update     手动一键更新（自动装好 Node/npm，解密加密保存的 Token）
 --install    仅安装/修复依赖(自动切换国内镜像)，装完退出
 --help       查看帮助
 ```
 
 一共 8 个命令。停止运行直接 **Ctrl+C**。第一次请按 `--probe → --init → --selftest → --dry-run → --run` 走一遍。
 
-> 第一次使用 V9 入场建议先在交互终端（TTY）里 `--run`，这样验证码默认的人工通道可以直接输入答案；无 TTY 时脚本会暂停等待，不会卡死但需要你之后重新运行。`--dry-run` 不上链；真实入场前请确认链上 `todayRounds / dailyRoundLimit / currentRound / expectedRound / circuitTripped` 等时点状态。
+> 验证码默认自动识别（`CAPTCHA_AUTO_SOLVE=true`），不需要交互终端：首次遇到官方验证码时脚本会自动准备求解器（ddddocr 优先，tesseract.js 兜底，约需联网安装一次）。`--dry-run` 不上链；真实入场前请确认链上 `todayRounds / dailyRoundLimit / currentRound / expectedRound / circuitTripped` 等时点状态。
 
 ---
 
 ## 自动更新
 
-**默认关闭**（`AUTO_UPDATE: false`）。要用的话在 `--init` → `[10]` 里显式打开，或手改 `config.json`。打开后：
+**默认关闭**（`AUTO_UPDATE: false`）。要用的话在 `--init` → `[6] 网站与自动化 → [5] 自动更新/Token` 里显式打开，或手改 `config.json`。打开后：
 
 - **启动时立即检测一次**，之后每 20 分钟检查一次（`UPDATE_CHECK_MS` 可调）
 - 发现新版先记下来，只在**空闲窗口**下载、校验、原地替换，然后自动重启
@@ -287,17 +313,17 @@ v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追�
 - 连续等不到空闲窗口超过 2 小时也**只提示你手动 `--update`，不会强制打断抢单**
 - 失败重试间隔 `UPDATE_RETRY_MS`（默认 60 秒）；遇到 GitHub API 限流会退避 15 分钟，不会每 10 秒刷一次 API
 
-**公开仓库不需要 token**。只有私有仓库才需要 GitHub 只读 token（`--init` → `[10]`，或环境变量 `FTS_UPDATE_TOKEN`）：
+**公开仓库不需要 token**。只有私有仓库才需要 GitHub 只读 token。v1.11.0 起在 `--init` → `[6] 网站与自动化 → [5] 自动更新/Token` 里粘贴（输入不回显），保存时由脚本用本目录 `secret.key` 自动加密为 `config.json` 的 `UPDATE_TOKEN_ENC`（`ftssec1:…`，AES-256-GCM）。旧版明文 `UPDATE_TOKEN` 在下次向导保存时自动迁移为加密，更新器仍兼容读取旧明文与环境变量 `FTS_UPDATE_TOKEN`（优先级最高）。
 
 ```json
 {
   "AUTO_UPDATE": true,
   "UPDATE_REPO": "0041995/FTS-Queue-Bot",
-  "UPDATE_TOKEN": "ghp_你的只读token"
+  "UPDATE_TOKEN_ENC": "ftssec1:（自动加密保存，不含明文）"
 }
 ```
 
-⚠️ `UPDATE_TOKEN` 是**明文写进 `config.json`** 的，请自行收紧文件权限、不要提交到 Git 或发聊天工具。「下载来的脚本本身不带 token」只说明发行文件，不等于配置文件里没有。
+⚠️ `secret.key` 与 `wallets.json` 同等重要：能同时拿到 `config.json` 和 `secret.key` 的人才能解出 token；请勿把它们提交到 Git、同步网盘或发给他人。`scripts/update.sh` / `scripts/update.ps1` 也使用同一份 `secret.key` 解密 token。
 
 > 更新只替换 `autofts.sh` / `autofts.ps1` 本身，`wallets.json`、`config.json`、`logs/`、`browser-cache/`、`extension/` 都不会动；下载失败或校验不通过时**不会覆盖**，旧版继续可用。
 
@@ -309,12 +335,14 @@ v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追�
 
 ## 网页合约同步
 
-游戏前端把合约地址写在 `VITE_P2_*` 映射里。本工具可以从网页探测，但 v1.7.1 起**默认只用 `config.json` 里你自己核对过的固定地址**：
+游戏前端把合约地址写在 `VITE_P2_*` 等映射里。本工具可以从网页探测，但 v1.7.1 起**默认只用 `config.json` 里你自己核对过的固定地址**（v1.11.0 新增的站点自动探测只把链上校验通过的地址应用到本次运行的内存配置，不写回文件）：
 
 | 设置 | 默认 | 说明 |
 |---|---|---|
-| `WEB_AUTO_SYNC` | `false` | 是否在启动后台自动探测并写回。默认关 |
-| `WEB_SYNC_ALLOW_FUNDS_KEYS` | `false` | 是否允许改写资金相关字段（`QUEUE_ADDR` / `USDT_ADDR` / `MINER_QUEUE_ADDR` / `MARKET_ADDR`）。默认冻结 |
+| `SITE_DISCOVERY` | `true` | v1.11.0：启动/`--probe` 从 `GAME_URL` 同域探测 V9/FStar 合约、市场合约、许可 API 与许可方式；链上 `getCode` 校验通过才在内存生效，失败保留内置/配置值。设 `false` 完全关闭 |
+| `GAME_URL` | `https://fatris.fans/dapp/game` | 站点主域名或域名下任意页面（如 `https://fatris.fans`、`.../fstar/`）；`MARKET_URL`、`PERMIT_API_BASE`、`FSTAR_API_BASE`、`FSTAR_GAME_URL` 默认同源派生 |
+| `WEB_AUTO_SYNC` | `false` | 是否在启动后台自动探测并写回 `config.json`。默认关 |
+| `WEB_SYNC_ALLOW_FUNDS_KEYS` | `false` | 是否允许网页同步改写资金相关字段（`QUEUE_ADDR` / `USDT_ADDR` / `MINER_QUEUE_ADDR` / `MARKET_ADDR` / `FTS_TOKEN_ADDR` / `FSTAR_QUEUE_ADDR` / `FSTAR_FTS_ADDR`）。默认冻结 |
 
 `--probe` 开头的网页探测会打印每个地址、每个被拒绝字段及原因。安全规则：
 
@@ -347,7 +375,12 @@ v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追�
 | **老系统固定支付** | 100 USDT | 仅老系统模式用；额度再高也只扣这个数 |
 | **FTS 自动买入** | 关 | 监控市场挂单，单价≤你设的值时自动吃单；每日累计花费落盘，重启不清零 |
 | **FTS 自动卖出** | 关 | 读 DEX 池真实价，达条件挂单；有冷却、累计上限、已有挂单检查，不会无限重复挂 |
-| **授权额度** | 按场数 1 | 每轮检查授权、不足自动补。可选"按场数"（票价×场数）或"按 U 数"（固定金额）。**按场数模式最多 3 场、按 U 数模式最多 100 U；填 0 已废弃，按 1 场处理** |
+| **授权额度** | 无限额度优先（`APPROVE_MODE=infinite`） | 每轮检查授权、不足自动补。默认 `infinite`：授 `MaxUint256` 无限额度，一次授权长期可用；若代币/合约拒绝无限授权，自动回落官网页面金额（V9 恰好 1 场票价；FStar 官网默认档位 10 场票价）。也可选 `webpage`（跟随官网页面）、`rounds`（票价×场数，最多 3 场）、`usd`（固定金额，最多 100 U） |
+| **每日场次限制（V9）** | 关（不限） | 开启后输入每天最多入场场次；**开启后数值 0 就是 0 场（当天不允许入场），不是不限**；“不限”请关闭限制。达上限时在授权之前就跳过（零交易）。单账号可在 `[1] 账号管理 → [4]` 覆盖 |
+| **FStar 每日场次限制** | 关（不限） | 与 V9 分开计数（`fstar-entry-counter.json`）；同样“开启后 0 = 0 场” |
+| **灵活资金决策** | 关 | 开启后某账号 USDT / BNB / **FTS** 不足时，从富余账号匀 USDT、匀 BNB、转 FTS（真实链上转账）；`FLEX_DONOR_KEEP_USDT=20` / `KEEP_BNB=0.01` / `KEEP_FTS=0` |
+| **验证码自动识别** | 开（`CAPTCHA_AUTO_SOLVE=true`） | 唯一开关；开启后自动安装/调用 OCR 求解器（ddddocr 优先，tesseract.js 兜底），关闭则遇到验证码直接暂停该账号 |
+| **网站地址与探测** | `GAME_URL=https://fatris.fans/dapp/game`，`SITE_DISCOVERY=true` | 填主域名或域名下任意页面即可；启动/`--probe` 自动探测 V9/FStar 合约、市场合约与许可 API 及许可方式（链上校验+同源校验） |
 
 > 上表 `组矿机 / 老系统固定支付 / FTS 自动买卖 / 中奖处理 / 领取间隔` 等是 v1.8.x 延续的旧模块与旧设置；v1.9.0 只重点升级入场，**依赖 V8 专用地址或 ABI 的模块没有在 V9 上验证**，不要把它们当作 V9 已支持。`QUEUE_ADDR` 的默认值已是 V9 队列 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`；旧 `config.json` 若显式写了 V8 `QUEUE_ADDR`，脚本**不会自动覆盖**（详见 [docs/MIGRATION.md](docs/MIGRATION.md)）。
 
@@ -367,32 +400,31 @@ v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追�
 
 > 浏览器自动安装仅支持 Windows / Linux x64 的 Chrome for Testing；其它平台/架构请设置 `BROWSER_PATH` 使用系统浏览器，或让脚本降级。所有浏览器安装文件只落在脚本目录的 `browser-cache/`，不写系统目录；不想自动下载可在首次运行前设 `BROWSER_AUTO_INSTALL=false`。
 
-### v1.9.0 新增：验证码兜底（`--init` → `[19]`）
+### v1.11.0：验证码自动识别（`--init` → `[6] 网站与自动化 → [4] 验证码自动识别`）
 
 | 设置 | 默认 | 说明 |
 |---|---|---|
-| `CAPTCHA_MODE` | `"manual"` | `manual` 人工（默认）：TTY 下把临时图片写入 `logs/captcha/` 并提示输入（`r` 换图、`q` 取消）；无 TTY 时把图片写盘并把答案文件路径写入告警（`logs/captcha-answer-<地址前 8 位>.txt`），在有限时间内等待答案文件，超时/取消则暂停该账号。`local-command`：调用本地识别命令；`external`：外部求解，需同时配置 `CAPTCHA_EXTERNAL_URL`，默认关闭；`disabled`：立即暂停该账号 |
+| `CAPTCHA_AUTO_SOLVE` | `true` | **唯一开关**。开启：遇到官方 `CAPTCHA_REQUIRED` 时脚本自动准备并调用 OCR 求解器——`captcha-solver/solver.py`（ddddocr；自动找 python3、缺失时用系统包管理器装 python3-pip，国内 pip 镜像安装到 `captcha-solver/pydeps`）+ `captcha-solver/solver.cjs`（tesseract.js 兜底；npm 国内镜像）。关闭：不识别、不提交答案，遇到验证码直接有界暂停该账号 |
 | `CAPTCHA_MAX_ATTEMPTS` | `3` | 最大尝试次数（1–10）；达到后暂停该账号 `CAPTCHA_PAUSE_MS`，不无限重试 |
 | `CAPTCHA_PAUSE_MS` | `300000` | 暂停时长（毫秒，至少 1000；默认 5 分钟）；暂停窗口内该账号不提交答案，其他账号/母币不受影响 |
-| `CAPTCHA_COMMAND` | `""` | `local-command` 模式的本地命令：临时图片路径作为参数传入，`stdout` 最后一行作为答案；**不内置 OCR**，请自行提供可信识别命令 |
 | `CAPTCHA_BACKOFF_MS` | `1500` | 高级项（手改 `config.json`）：失败指数退避基数，封顶 15000ms |
-| `CAPTCHA_EXTERNAL_URL` | `""` | 高级项（手改 `config.json`）：`CAPTCHA_MODE=external` 时必填的 http(s) 外部求解地址；两项缺一不会启用 external |
 
-> 验证码答案不写入日志或状态文件；临时图片在用完后删除。脚本只通过官方接口提交答案并遵循其刷新语义，不绕过验证码，也不内置“破解服务”。
+> v1.11.0 已移除 `CAPTCHA_MODE` / `CAPTCHA_COMMAND` / `CAPTCHA_EXTERNAL_URL` / `CAPTCHA_EXTERNAL_KEY_ENV` / `CAPTCHA_MANUAL_TIMEOUT_MS`：**不再支持**用户自配命令、外部求解地址或人工答案文件，向导保存时会自动清除这些旧字段（旧 `CAPTCHA_MODE=disabled` 迁移为关闭，其余旧模式迁移为开启）。验证码答案不写入日志或状态文件；临时图片（`captcha-solver/tmp/`）用完即删。脚本只通过官方接口提交答案并遵循其刷新语义，不绕过验证码。高级用法：可在 `captcha-solver/solver.cjs` 放置自定义识别脚本（`node solver.cjs <图片>`，stdout 最后一行作为答案），引擎会优先复用。**真实图形验证码上的 OCR 准确率尚未实测**（见 docs/UNVERIFIED.md）。
 
-### v1.9.0 新增：子币 / FStar（星辰计划，`--init` → `[20]`）
+### 子币 / FStar（星辰计划，`--init` → `[3] 子币 FStar`）
 
-> FStar 官方门户 `https://fatris.fans/fstar/` 已上线，合约与接口已公布（2026-12-19 核对）；完整流程、地址与房间见上文“FStar / FTS STAR 子生态”。FStar 与 V9 在同一个单文件脚本、同一个受管浏览器中同时工作，FStar 使用自己的 `FSTAR_ROOMS`（不共用 V9 的 `ROOMS`），共用 `BROWSER_*`、`CAPTCHA_*` 与人数区间/延迟等设置。
+> FStar 官方门户 `https://fatris.fans/fstar/` 已上线。v1.11.0 起 FStar 与 V9 在设置、许可、验证码、灵活资金、每日场次、领取机制上完全统一，FStar 站点/合约/许可 API 由站点自动探测，不再手填。FStar 使用自己的 `FSTAR_ROOMS`（不共用 V9 的 `ROOMS`），共用 `BROWSER_*`、`CAPTCHA_*`、灵活资金与人数区间/延迟等设置；V9 与 FStar 同时开场时**并行**处理。
 
 | 设置 | 默认 | 说明 |
 |---|---|---|
 | `FSTAR_ENABLED` | `true` | 是否启用 FStar 入场；默认开。与 V9 同时运行；FTS 不足、FStar 熔断、未开场、已满会自动跳过，不影响 V9 母币 |
 | `FSTAR_ROOMS` | `[0, 1, 2]` | FStar 参与房间（与 V9 的 `ROOMS` 独立）：0 微光启星厅 3 FTS、1 星辉初耀厅 10 FTS、2 流星聚能厅 30 FTS；未开放/已满自动跳过 |
-| `FSTAR_DAILY_ENTRY_LIMIT` | `0` | FStar 本地每日入场总上限（所有账号合计）；`0` = 不额外限制。FStar 每日计数单独保存在 `fstar-entry-counter.json`，不占 V9 的 `DAILY_ENTRY_LIMIT`；链上 FStar 自己的每日额度与熔断仍严格生效 |
-| `FSTAR_QUEUE_ADDR` | `0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1` | 高级项：FStar lotteryQueue 合约地址（已核对官方 bundle） |
-| `FSTAR_API_BASE` | `https://fatris.fans/api/fstar-permit` | 高级项：FStar 许可 API 基地址（子路径 `/challenge`、`/session`、`/permit`、`/captcha/refresh`） |
+| `FSTAR_DAILY_ENTRY_LIMIT_ENABLED` | `false` | FStar 本地每日入场限制开关；`false` = 不限 |
+| `FSTAR_DAILY_ENTRY_LIMIT` | `0` | 开关为 `true` 时每天最多入场场次（所有账号合计）：**0 = 0 场，不允许入场**。FStar 每日计数单独保存在 `fstar-entry-counter.json`，不占 V9 的 `DAILY_ENTRY_LIMIT`；链上 FStar 自己的每日额度与熔断仍严格生效 |
+| `FSTAR_QUEUE_ADDR` / `FSTAR_TOKEN_ADDR` / `FSTAR_FTS_ADDR` / `FSTAR_RISK_CONTROL_ADDR` / `FSTAR_ENTRY_VERIFIER_ADDR` | 官方值（见 `config.example.json`） | 高级项：内置默认值与官网一致，启动时还会由站点自动探测覆盖（链上校验通过才采用）。通常无需设置；向导保存时会清除旧的手填字段 |
+| `FSTAR_API_BASE` / `FSTAR_GAME_URL` | 由 `GAME_URL` 同源派生（官方站点为 `https://fatris.fans/api/fstar-permit`、`/fstar/`） | 高级项：许可 API 基地址（子路径 `/challenge`、`/session`、`/permit`、`/captcha/refresh`）与门户页；可被站点自动探测更新 |
 
-> FStar 入场无 referrer 参数，签名与许可由同一个本地钱包完成；门票用 FTS（`0xe27023ef180541ce8dce4f507c7914b1f59fd96c`）支付，链上会先 `approve` FTS 给 FStar 队列。**FStar 仅自动处理入场**；FStar 的矿机、分红、claim、推荐绑定等不在本脚本自动范围，不承诺这些功能。真实 live FStar 入场与真实 FStar 许可 POST 未验证，见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)。
+> FStar 入场无 referrer 参数，签名与许可由同一个本地钱包完成；门票用 FTS（`0xe27023ef180541ce8dce4f507c7914b1f59fd96c`）支付，首次 `approve` 默认无限授权（`MaxUint256`），被拒时回落官网默认档位（10 场票价）。**v1.11.0 起 FStar 自动领取与 V9 同一套机制**：`claimRefundAndAirdrop`（未中奖返利+空投）、`claimWin(room, round, minFstarBought)`（中奖，`buybackBps` → 路由报价 × 97%）、`claimRefundOnly`（超时退款）；未参与/未结算/已领/窗口过期均跳过。FStar 推荐关系读取 `referralAdapter.referrerOf`（与 V9 `referrerOfV2` 同一份链上关系）。真实 live FStar 入场与领取交易仍未验证，见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)。
 
 ### 高级项（不在向导里，手改 `config.json`）
 
@@ -401,10 +433,11 @@ v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追�
 | `PERMIT_API_BASE` | `https://fatris.fans/api/entry-permit` | V9 入场许可 API 基地址（无尾斜杠；子路径 `/challenge`、`/session`、`/permit`、`/captcha/refresh`） |
 | `RISK_CONTROL_ADDR` | `0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb` | V9 风控合约；用于读取 `circuitTripped()` |
 | `ENTRY_VERIFIER_ADDR` | `0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942` | V9 入场许可验证器（只读核对/记录用） |
-| `CAPTCHA_BACKOFF_MS` | `1500` | 验证码失败退避基数（毫秒） |
-| `CAPTCHA_EXTERNAL_URL` | `""` | 外部求解端点；仅 `CAPTCHA_MODE=external` 且填写后才启用 |
-| `CAPTCHA_EXTERNAL_KEY_ENV` | `FTS_CAPTCHA_API_KEY` | 外部求解时从哪个环境变量读取 Bearer key（不写入 config） |
-| `CAPTCHA_MANUAL_TIMEOUT_MS` | `180000` | 人工验证码最长等待时间（毫秒）；超时暂停该账号 |
+| `CLAIM_WIN_SLIPPAGE_BPS` | `300` | claimWin 最小输出滑点（基点，0–5000）；用于 V9 `minFtsOut` 与 FStar `minFstarBought` 的路由报价折减 |
+| `FLEX_DONOR_KEEP_FTS` | `0` | 灵活资金决策从 donor 转 FTS 时给 donor 保留的最少 FTS |
+| `FSTAR_APPROVE_WEB_ROUNDS` | `10` | 授权模式为 `webpage`（或无限授权被拒回落）时 FStar 授权的场数（官网默认档位 10 场） |
+| `APPROVE_MAX_ROUNDS` / `APPROVE_MAX_USD` | `3` / `100` | 仅旧版 `rounds` / `usd` 授权模式的硬上限 |
+| `CAPTCHA_BACKOFF_MS` | `1500` | 验证码失败退避基数（毫秒），封顶 15000 |
 | `BROWSER_PAGE_TIMEOUT_MS` | `20000` | 受管浏览器打开游戏页并等待目标源提交的超时（毫秒） |
 | `BROWSER_LAUNCH_TIMEOUT_MS` | `45000` | 受管浏览器启动并连上 CDP 的超时（毫秒） |
 | `FSTAR_FTS_ADDR` | `0xe27023ef180541ce8dce4f507c7914b1f59fd96c` | FStar 门票用的 FTS（母币）合约；用于余额、授权与 `approve` |
@@ -453,22 +486,22 @@ v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追�
 ## 安全与隐私
 
 - **私钥不出本机**：只存在运行目录的 `wallets.json`，不上传、不回传。Windows 版自动收紧文件权限。V9 / FStar 许可流程只把**钱包地址、官方挑战消息的 `personal_sign` 签名与房间号**发给 `fatris.fans` 官方许可接口（与官网前端一致），不会上传私钥或 `wallets.json`。
-- **支持加密存储（可选）**：设置环境变量 `FTS_WALLET_PASSWORD` 后，`--init` 保存账号或运行 `--selftest`/`--dry-run`/`--run` 时会自动把 `wallets.json` 加密成 AES-256-GCM 密文（scrypt 派生密钥，随机 salt，篡改会被认证拒绝）。**不设密码就保持明文，不阻断运行**。⚠️ 环境变量可被同机 `/proc/<pid>/environ` 等途径读到，且写进 shell 命令会留在 history；请自行评估。JS 字符串不可变，明文无法可靠清零，真正的保护来自文件权限与加密。
-- **授权按轮、有硬上限**：默认每轮只授权一轮票价；按场数最多 3 场、按 U 数最多 100 U；**不做无限授权**，`approve` 也不会锁定你的资金。v1.7.1 起「填 0 = 全部余额」已废弃。注意：减小额度减小的是 **spender 可划走的上限**，不是「资金占用」；已授权但尚未消耗的额度会一直留在链上，直到被消耗或撤销。
+- **自动加密存储（v1.11.0，无需密码）**：脚本首次需要写 `wallets.json` 时自动生成 `secret.key`（32 字节随机，权限 0600），把 `wallets.json` 整体加密为 AES-256-GCM 密文（scrypt 派生密钥，私钥与钱包地址都在密文里），GitHub 更新 Token 加密为 `config.json` 的 `UPDATE_TOKEN_ENC`。加解密对你是透明的，**没有任何输入密码的交互**，也不需要 `FTS_WALLET_PASSWORD`。⚠️ `secret.key` 是解密钥匙：请像保护 `wallets.json` 一样保护它（不要提交 Git、不要发聊天工具）。旧版 v1 密码加密文件可设一次 `FTS_WALLET_PASSWORD` 自动迁移为自动加密；忘记旧密码可在向导里清空全部重录。JS 字符串不可变，明文无法可靠清零，真正的保护来自文件权限与加密。
+- **授权：无限优先，被拒回落**：默认 `APPROVE_MODE=infinite`，对 USDT（V9）与 FTS（FStar）默认授权 `MaxUint256`（“有无限授权就尽量一次授满”）；若代币/合约拒绝无限授权，自动回落官网页面金额（V9 恰好 1 场票价，FStar 10 场票价）。旧版 `rounds` / `usd` 模式保留，按场数最多 3 场、按 U 数最多 100 U，并已废弃“填 0 = 全部余额”。`approve` 不会锁定你的资金；注意无限授权意味着 spender 在授权范围内可划走该代币，直到你撤销授权。`--selftest` / `--probe` 只读。
 - **只读模式可验证**：`--probe` / `--selftest` 不需要私钥、不花一分钱；`--selftest` 不申请许可、不启动浏览器。`--dry-run` 会真实请求许可与验证码（真实 HTTP）但不广播交易。
 - **完全开源**：代码在 `src/`，产物由 `build/build.py` 生成，`dist/` 也随仓库入库，可自行构建比对。
-- **外联域名（可枚举）**：BSC RPC / WSS 节点、`fatris.fans`（网页合约探测、`/api/entry-permit` 与 `/api/fstar-permit` 许可接口、验证码刷新、`/fstar/` 与 `/dapp/game` 页面）、`googlechromelabs.github.io` 与 `storage.googleapis.com`（仅自动安装 Chrome for Testing 时获取版本元数据与下载浏览器）、Termux 的 `pkg` 软件源（仅 Termux 自动装 Chromium 时）、`api.github.com` 与 `github.com`（检查更新、下载附件）、`registry.npmmirror.com` / `mirrors.huaweicloud.com` / `mirrors.cloud.tencent.com`（安装依赖，三个国内镜像）、`bsc-rpc.publicnode.com` / `bsc-dataseed3.bnbchain.org` / `rpc-bsc.48.club`（向导里的推荐人自动识别）、文档里提到的 `nodejs.org`。若显式配置 `BROWSER_PROXY`，受管浏览器会走该代理；若显式配置 `CAPTCHA_MODE=external`，会访问 `CAPTCHA_EXTERNAL_URL`。**没有后台服务，也没有把私钥或 `wallets.json` 主动外传的代码**；但「只跟 BSC 节点和游戏合约通信」是不准确的旧说法。
-- **受管浏览器、扩展与验证码**：浏览器缓存/隔离 profile 只在本机脚本目录（`browser-cache/`、`browser-profiles/`）；可选扩展不持私钥、不签名、不广播，页面上下文请求头由浏览器自然产生。验证码答案不写入日志或状态；非 TTY 时用于投递答案的 `logs/captcha-answer-*.txt` 读取后立即删除，临时图片用完删除。浏览器/扩展失败只降级为 Node 最小请求头，不会绕过官方许可或验证码校验。
-- **转账能力（默认关）**：`FLEX_DECISION` 开启后会转 BNB / USDT 给自有账号，`startGapFixer()` 会发 0 值自转，FTS 买卖会 `fillOrder` / `createOrder`。所以「完全没有转账能力」是不准确的旧说法 —— 这些路径默认关闭，且只面向你自己的账号。
+- **外联域名（可枚举）**：BSC RPC / WSS 节点、`fatris.fans`（站点自动探测与网页合约探测、`/api/entry-permit` 与 `/api/fstar-permit` 许可接口、验证码刷新、`/api/game-stats/bindings/user/<地址>` 推荐关系查询、`/fstar/` 与 `/dapp/game` 页面）、`googlechromelabs.github.io` 与 `storage.googleapis.com`（仅自动安装 Chrome for Testing 时获取版本元数据与下载浏览器）、Termux 的 `pkg` 软件源与 Linux 系统包管理器软件源（仅在 Node/npm 缺失或过旧、或 Termux 自动装 Chromium 时）、`api.github.com` 与 `github.com`（检查更新、下载附件）、`registry.npmmirror.com` / `mirrors.huaweicloud.com` / `mirrors.cloud.tencent.com`（安装 npm 依赖，三个国内镜像）、`pypi.tuna.tsinghua.edu.cn` / `mirrors.aliyun.com` / `pypi.org`（仅自动安装验证码求解器 ddddocr 时）、`npmmirror.com` / `mirrors.tuna.tsinghua.edu.cn` / `nodejs.org`（仅自动下载 Node.js 运行时或 tesseract.js 训练数据时）。若显式配置 `BROWSER_PROXY`，受管浏览器会走该代理。**没有后台服务，也没有把私钥或 `wallets.json` 主动外传的代码**；但「只跟 BSC 节点和游戏合约通信」是不准确的旧说法。
+- **受管浏览器、扩展与验证码**：浏览器缓存/隔离 profile 只在本机脚本目录（`browser-cache/`、`browser-profiles/`）；可选扩展不持私钥、不签名、不广播，页面上下文请求头由浏览器自然产生。验证码自动识别求解器与临时图片只在 `captcha-solver/`（临时图片用完即删），**答案不写入日志或状态**，只通过官方接口提交。浏览器/扩展失败只降级为 Node 最小请求头，不会绕过官方许可或验证码校验。
+- **转账能力（默认关）**：`FLEX_DECISION` 开启后会转 BNB / USDT / **FTS** 给自有账号，`startGapFixer()` 会发 0 值自转，FTS 买卖会 `fillOrder` / `createOrder`。所以「完全没有转账能力」是不准确的旧说法 —— 这些路径默认关闭，且只面向你自己的账号。
 - **依赖供应链**：`ethers` / `ws` 固定精确版本、带 `--ignore-scripts`，装完校验版本。**只用国内公开镜像**（npmmirror → 华为云 → 腾讯云，依次自动切换），官方源已禁用；可用环境变量 `FTS_NPM_REGISTRIES` 自定义镜像列表。npm 自身会校验 registry 返回的包完整性，但没有随仓库附带 lockfile，这是已知边界。
 
 ⚠️ `wallets.json` **就是你的私钥**。别同步网盘、别发聊天工具、别提交 Git，务必用专门的小号钱包。
 
-> 加密用法：
+> v1.11.0 加密用法（无需任何密码）：
 > ```
-> export FTS_WALLET_PASSWORD=你的密码  # 运行前提供（注意 history 风险）
-> bash autofts.sh --run               # 检测到明文会自动加密
+> bash autofts.sh --run    # 首次运行自动生成 secret.key，并把 wallets.json 自动加密为 v2 密文
 > ```
+> 备份/迁移时请同时保留 `wallets.json` 与 `secret.key`（同在脚本目录）。只有 `wallets.json` 没有 `secret.key` 无法解密；此时可用向导清空重录账号。旧版 v1 密码加密文件只迁移一次：`FTS_WALLET_PASSWORD=旧密码 bash autofts.sh --run`。
 
 ---
 
@@ -484,37 +517,37 @@ v1.9.0 的 `--init` 保持原 1–17 项与流程不变，只在菜单末尾追�
 奖励作废，额度不补。脚本默认会自动领取；如果你手动关了，记得自己盯着。
 
 **Q：推荐人地址怎么填？**
-直接回车即可，脚本会读 **V9 队列**上的 `referrerOfV2` 自动识别你已绑定的推荐人（向导走 `bsc-rpc.publicnode.com` / `bsc-dataseed3.bnbchain.org` / `rpc-bsc.48.club`，运行时走节点池）；查不到就自动用零地址（无推荐人），不影响 V9 入场。FStar 入场没有 referrer 参数。**推荐人关系首次入场时绑定，链上不可更改**，请确认地址正确。
+直接回车即可。v1.11.0 与官网前端同序自动识别：① V9 队列 `referrerOfV2`；② FStar 推荐适配器 `referralAdapter.referrerOf`；③ 官网绑定 API `GET /api/game-stats/bindings/user/<地址>`（`bound:true` 才采用）。查不到才自动用零地址（无推荐人），不影响入场。FStar 入场没有 referrer 参数。**推荐人关系首次入场时绑定，链上不可更改**，请确认地址正确。运行时用节点池，向导/`wadmin detect-referrer` 用 `config.json` 的 `HTTP_POOL` 前几个节点。
 
-**Q：v1.9.0 升级后，旧的 V8 `config.json` 和 `wallets.json` 还能用吗？**
-`wallets.json` 可以直接沿用（格式与加密方式不变），旧 `config.json` 的账号以外的房间/人数/节点/授权等设置也继续有效，新字段缺席时用默认值。**唯一的必要迁移点**：如果旧 `config.json` 显式写了旧 V8 的 `QUEUE_ADDR`，脚本**不会自动覆盖**——请删掉该字段（回到 V9 默认）或改成 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`。旧 V8 地址不再是入场默认。详见 [docs/MIGRATION.md](docs/MIGRATION.md)。
+**Q：从旧版本升级到 v1.11.0，旧的 `config.json` 和 `wallets.json` 还能用吗？**
+能，且不需要手动迁移密码。`wallets.json` 可以直接沿用：明文会在首次运行时自动加密为 v2（`secret.key` 自动生成）；旧版 v1 密码加密文件设一次旧密码环境变量 `FTS_WALLET_PASSWORD` 启动即自动迁移为免密码自动加密（忘记旧密码可在向导里清空重录）。旧 `config.json` 的设置继续有效，新字段缺席时用默认值；旧 `CAPTCHA_MODE` / `CAPTCHA_COMMAND` / `CAPTCHA_EXTERNAL_*` 迁移为唯一开关 `CAPTCHA_AUTO_SOLVE`（`disabled` → 关，其余 → 开）并在向导保存时清除；旧 `DAILY_ENTRY_LIMIT>0` 仍视为开启该场数；旧明文 `UPDATE_TOKEN` 在向导保存时自动迁移为 `UPDATE_TOKEN_ENC`。**唯一需要注意**：如果旧 `config.json` 显式写了旧 V8 的 `QUEUE_ADDR`，脚本不会自动覆盖——请删掉该字段或改成 V9 默认 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`。详见 [docs/MIGRATION.md](docs/MIGRATION.md)。
 
-**Q：v1.9.0 会动我的钱包或自动转账吗？**
-不会新增自动转账或跨账号调拨。新增的 V9 / FStar 入场会在链上按需做 USDT（V9）/ FTS（FStar）授权并发送入场交易；旧 `FLEX_DECISION` 等转账能力仍默认关闭。`wallets.json` 仍是你本地私钥的唯一存放处，可选 AES-256-GCM 加密不变。
+**Q：v1.11.0 会动我的钱包或自动转账吗？**
+不会新增对外转账。入场/领取会在链上按需做 USDT（V9）与 FTS（FStar）授权并发送入场/领取交易；默认无限授权（`MaxUint256`，被拒回落官网页面金额），所以 spender 在授权范围内可划走对应代币，介意可在 `config.json` 把 `APPROVE_MODE` 改为 `webpage`。`FLEX_DECISION` 等跨账号转账仍默认关闭，开启后也只在你自己的账号之间转 BNB / USDT / FTS。`wallets.json` 仍是你本地私钥的唯一存放处，v1.11.0 起自动加密（`secret.key`）。
 
 **Q：需要自己装浏览器吗？**
 通常不用。默认 `BROWSER_AUTO=true`、`BROWSER_AUTO_INSTALL=true`：先找 `BROWSER_PATH` / 系统 Chrome·Edge·Chromium，找不到才在 Windows / Linux x64 下载 Chrome for Testing 到 `browser-cache/`（约 150–200 MB），Termux 尝试 `pkg install -y chromium`。下载/启动失败或 `BROWSER_AUTO=false` 会告警并改用 Node 最小请求头（不绕过官方校验）。想用现有浏览器就设 `BROWSER_PATH`；不想自动下载就设 `BROWSER_AUTO_INSTALL=false`。
 
 **Q：遇到验证码怎么办？**
-默认 `CAPTCHA_MODE=manual`。在交互终端里运行 `--run` 时，会提示临时图片路径并等你输入（`r` 换图、`q` 取消）；后台/重定向日志（无 TTY）时，把图片路径和答案文件路径（`logs/captcha-answer-<通道>-<地址前 6 位>.txt`）写进告警，你在限定时间内把答案写入该文件即可，写 `r` 换图、`q` 取消；最多等 180 秒，超时/取消则暂停该账号 `CAPTCHA_PAUSE_MS`。也可配置 `CAPTCHA_MODE=local-command` + `CAPTCHA_COMMAND` 接本地 OCR，或显式开启 `CAPTCHA_MODE=external` + `CAPTCHA_EXTERNAL_URL`。超过 `CAPTCHA_MAX_ATTEMPTS` 后暂停该账号，不会无限重试；答案不写入日志或状态。
+默认 `CAPTCHA_AUTO_SOLVE=true`：脚本会自动准备并调用 OCR 求解器（`captcha-solver/` 下：ddddocr 优先，tesseract.js 兜底，首次可能需要联网安装），识别答案后自动提交给官方验证码接口；最多尝试 `CAPTCHA_MAX_ATTEMPTS`（默认 3）次，仍失败则暂停该账号 `CAPTCHA_PAUSE_MS`（默认 5 分钟），暂停期内不再请求许可 API，到期自动恢复；答案不写入日志或状态，临时图片用完即删。关掉这个唯一开关（`CAPTCHA_AUTO_SOLVE=false`）后，遇到验证码不识别、不提交，直接有界暂停该账号。不再支持自配命令、外部求解或人工答案文件。
 
 **Q：旧的领奖 / 退票 / 组矿机 / FTS 买卖在 V9 上还能用吗？**
-这些旧模块的代码与设置仍然保留、默认值未改；但本次只把入场升级到 V9 并新增 FStar 入场，**依赖 V8 专用地址或 ABI 的旧模块没有在 V9 上验证**，不能承诺它们在 V9 上能正常工作。请先用只读模式确认，或等后续版本明确适配；不要用它们处理重要资金。详见上文“旧功能与 V8 模块的边界”。
+v1.11.0 已把 V9 母币领取（`claimRefundAndAirdrop` / `claimRefundOnly` / `claimWin` 含 `minFtsOut`）与 FStar 子币自动领取纳入同一套机制并用本地模拟链端到端验证（S2–S5、S17、S22、S31、S32）。组矿机（老系统 `formLP` 固定 100U）与 FTS 买卖逻辑保留原样；它们与 V9/FStar 真实链上交易的兼容性仍**未经真实主网交易验证**，请先用只读模式（`--selftest` / `--dry-run`）确认，不要用它们处理重要资金。
 
 **Q：FStar（星辰计划）是什么？脚本怎么参与？**
-FStar 是 2026-12-16 已上线的 Fatris 子币玩法，官方门户 `https://fatris.fans/fstar/`。v1.9.0 默认 `FSTAR_ENABLED=true`，与 V9 在同一个脚本、同一个受管浏览器里同时运行：按 `FSTAR_ROOMS`（默认 0 / 1 / 2）自动走 `/api/fstar-permit` 许可并调用 FStar lotteryQueue 的 `enterQueueWithPermit(room, permit, signature)`，门票用 FTS 支付（先 `approve` FTS 给 FStar 队列）。FStar 入场没有 referrer 参数；它共用 `BROWSER_*` / `CAPTCHA_*` / 人数区间与延迟，但房间与每日本地计数独立（`FSTAR_DAILY_ENTRY_LIMIT`，0 = 不额外限制）。FTS 不足、FStar 熔断、未开场、已满会自动跳过，不影响 V9 母币。**脚本只自动处理 FStar 入场**；FStar 的矿机、分红、claim、推荐绑定等不在自动范围。官方地址见上文表格（v1.10.0 于 2026-12-20 复核未变）；v1.10.0 已实测真实 FStar 许可 POST，但真实 FStar 入场交易仍未验证。
+FStar 是 2026-12-16 已上线的 Fatris 子币玩法，官方门户 `https://fatris.fans/fstar/`。`FSTAR_ENABLED=true`（默认）时与 V9 在同一个脚本、同一个受管浏览器里同时运行：按 `FSTAR_ROOMS`（默认 0 / 1 / 2）自动走 `/api/fstar-permit` 许可并调用 FStar lotteryQueue 的 `enterQueueWithPermit(room, permit, signature)`，门票用 FTS 支付（先 `approve` FTS 给 FStar 队列，默认无限授权）。v1.11.0 起 FStar 与 V9 统一：同样的授权策略、灵活资金（可从富余账号转 FTS）、验证码自动识别、每日场次语义（`FSTAR_DAILY_ENTRY_LIMIT_ENABLED` 关闭才是不限，开启时 0 = 0 场）、每日计数独立（`fstar-entry-counter.json`），并新增**子币自动领取**（返利/空投、中奖 `claimWin`、超时退款）。FStar 的站点/队列/API 由 `GAME_URL` 自动探测，不再手填；V9 与 FStar 同时开场时并行处理。FTS 不足、FStar 熔断、未开场、已满会自动跳过，不影响 V9 母币。真实 FStar 入场/领取交易仍未在主网验证。
 
 **Q：V9 和 FStar 同时开会不会互相拖累？**
-不会因为一个失败就把另一个停掉：两者分开缓存链上房间 / 轮次状态、分开队列与许可 API；FStar 本地每日计数单独保存（不占 V9 的 `DAILY_ENTRY_LIMIT`）。同一个受管浏览器进程里按「通道 + 账号」隔离页面上下文；验证码按通道 + 账号暂停；FStar 风控熔断只暂停 FStar 新入场，V9 风控也不影响 FStar。它们共用 `BROWSER_*` / `CAPTCHA_*` 与启动错峰。
+不会因为一个失败就把另一个停掉：两者分开缓存链上房间 / 轮次状态、分开队列与许可 API，并且**并行**申请许可与入场（同一账号写交易仍由 nonce 互斥串行，不会撞号）；FStar 本地每日计数单独保存（不占 V9 的 `DAILY_ENTRY_LIMIT`）。同一个受管浏览器进程里按「通道 + 账号」隔离页面上下文；验证码按通道 + 账号暂停；FStar 风控熔断只暂停 FStar 新入场，V9 风控也不影响 FStar。它们共用 `BROWSER_*` / `CAPTCHA_*`、灵活资金与启动错峰。
 
 **Q：最近官网 / 合约地址又变了怎么办？**
-v1.9.0 的默认地址来自 2026-12-19 抓取的官网 bundle 与链上只读核对（v1.10.0 于 2026-12-20 复核：bundle 已更新为 index-BPuZa_S7.js / index-DOLPdBPg.js，合约地址未变），之后可能变化。脚本支持用 `config.json` 里的 `QUEUE_ADDR` / `PERMIT_API_BASE` / `RISK_CONTROL_ADDR` 以及 `FSTAR_*` 地址覆盖默认值。遇到 `--probe` / `--selftest` 报合约或接口不匹配，先对照官网与 [FTS-V9-Contracts](https://github.com/0041995/FTS-V9-Contracts) 核对，不要盲改。
+v1.11.0 起推荐只需在向导 `[6] 网站与自动化 → [1] 网站地址与探测` 填站点主域名或域名下任意页面（默认 `https://fatris.fans/dapp/game`）。启动/`--probe` 时脚本会从该站点的页面与 JS 自动探测 V9 母币合约、FStar 子币合约、市场合约、许可 API 路径与 `enterQueueWithPermit` 许可方式，做链上 `getCode` 校验与同源校验后应用到本次运行（探测失败保留内置/配置值）；`WEB_AUTO_SYNC` 仍默认关闭，不会擅自改写 `config.json` 的资金字段。也可继续用 `config.json` 里的 `QUEUE_ADDR` / `PERMIT_API_BASE` / `FSTAR_*` 等覆盖默认值。遇到 `--probe` / `--selftest` 报合约或接口不匹配，先对照官网与 [FTS-V9-Contracts](https://github.com/0041995/FTS-V9-Contracts) 核对，不要盲改。
 
 **Q：真的能赚钱吗？**
 它保证"不漏领"，不保证"一定赚"。收益取决于你中奖的运气和 FTS 的价格。
 
 **Q：会不会把我钱包里的钱转走？**
-脚本里**没有把资金转到外部地址的能力**：入场、领取、授权、组机都只跟游戏合约交互。但「完全没有转账能力」不准确 —— 默认关闭的灵活资金决策会在你自己的账号之间转 BNB / USDT，nonce 自愈会发 0 值自转，FTS 买卖会对市场合约下单。真正的风险是私钥明文存本地，机器安全靠你自己；请用专用小号、只放小额资金。
+脚本里**没有把资金转到外部地址的能力**：入场、领取、授权、组机都只跟游戏合约交互。但「完全没有转账能力」不准确 —— 默认关闭的灵活资金决策会在你自己的账号之间转 BNB / USDT / FTS，nonce 自愈会发 0 值自转，FTS 买卖会对市场合约下单。另外默认无限授权（`MaxUint256`）意味着官方队列 spender 在授权范围内可划走对应代币，介意请改为 `APPROVE_MODE=webpage`。真正的风险是 `wallets.json` + `secret.key` 一起泄露，机器安全靠你自己；请用专用小号、只放小额资金。
 
 **Q：示例配置里 `ROOMS` 为什么只有 `[0]`？**
 示例配置有意只启用房间 0，避免复制配置后意外在 3 个房间同时入场（代码默认值是 `[0,1,2]`，向导「恢复默认」也是 `"0,1,2"`）。房间数直接决定状态读取与入场请求量，按实际参与的房间配置最省资源。
@@ -533,7 +566,7 @@ v1.9.0 的默认地址来自 2026-12-19 抓取的官网 bundle 与链上只读�
 
 本项目是第三方自动化工具，与 [Fatris](https://fatris.fans/dapp/game) 官方无关。链上游戏有资金风险，规则与收益由合约决定，使用本工具产生的一切后果由使用者自行承担。请遵守当地法规与平台规则，理性参与。
 
-v1.9.0 新增的 V9 / FStar 许可、验证码、风控熔断均由项目方控制，可能随时调整、限流或拒绝；自动化、多账号、多环境与验证码兜底可能违反游戏条款或当地法律，请自行确认。脚本不绕过许可、风控、每日额度或验证码；真实入场是否成功、是否盈利均不作保证。FStar 仅支持自动入场，其矿机、分红、领取、推荐等不在本工具自动范围。
+v1.9.0 新增的 V9 / FStar 许可、验证码、风控熔断均由项目方控制，可能随时调整、限流或拒绝；自动化、多账号、多环境与验证码自动识别可能违反游戏条款或当地法律，请自行确认。脚本不绕过许可、风控、每日额度或验证码；真实入场是否成功、是否盈利均不作保证。FStar 支持自动入场与领取（返利/空投、中奖奖励、超时退款），其矿机、分红、推荐绑定等不在本工具自动范围。
 
 ## 许可证
 
@@ -574,38 +607,40 @@ node test/rate-limits.js            # 并发/吞吐参数保护
 node test/node-pool.js              # 多节点分层/溢出
 node test/node-and-install.js       # 节点池清单/探测加严/依赖安装无交互
 node test/alignment-fatris.js       # 与 fatris.fans 官网合约/ABI 对齐回归
-node test/wallet-crypto.js          # 钱包加密（AES-GCM）
-node test/auto-encrypt.js           # FTS_WALLET_PASSWORD 自动加密
-node test/web-sync.js               # 网页合约探测
+node test/wallet-crypto.js          # 钱包加密（v1/v2 AES-GCM + secret.key 自动加密 + ftssec1 Token）
+node test/auto-encrypt.js           # 免密码自动加密 / 旧版 v1 迁移
+node test/web-sync.js               # 网页合约探测 / 站点自动探测（双币/市场/许可方式）
 node test/trade.js                  # FTS 自动买卖逻辑
-node test/daily-limit.js            # 每日场次限制
+node test/daily-limit.js            # 每日场次限制（0 = 0 场 / 开关关闭 = 不限 / 账号级）
 node test/safety-guards.js          # 授权上限 / 同步白名单 / 现货价 / ABI 兜底
 node test/update-vercmp.js          # 版本比较 / 校验和 / 限流分类
+node test/update-mock.js            # 更新器 + update.sh/ps1 端到端（mock GitHub API：Token 解密/下载回退/校验替换）
 node test/dep-install.js            # 依赖安装镜像切换
 node test/release-consistency.js    # 版本号与发行产物一致性
 node test/perf-guards.js            # v1.8.0 资源占用护栏（定时器/节流表/节点选择等价性）
 
-# 旧模拟链端到端测试（本地仿真 BSC 节点 + 仿真官网，不联网、不花钱；v1.9.0 适用性以最终仓库为准）
-node test/sim/scenarios.js          # 30 个运行场景：S1–S22（旧功能适配 V9）+ S23–S30（V9/FStar 许可链/验证码）
+# 模拟链端到端测试（本地仿真 BSC 节点 + 仿真官网 + mock 许可 API/mock GitHub，不联网、不花钱）
+node test/sim/scenarios.js          # 37 个运行场景：S1–S22（基础链路）+ S23–S30（V9/FStar 许可链/验证码）+ S31–S37（v1.11.0 新功能）
 node test/sim/scenarios.js --v9     # 只跑 V9/FStar 许可链端到端场景 S23–S30
-node test/v9-sim-e2e.js             # V9/FStar 许可链端到端门禁（run-all 第 21 项，本地 mock 链 + mock 许可 API）
-node test/sim/modes.js              # 发行脚本 9 个模式（M1–M9：--help/--init/--install/--probe/--selftest/--dry-run/--run/--update/崩溃自愈）
-npm test                            # 一键跑全部单元测试（等价 test/run-all.js）
+node test/v9-sim-e2e.js             # V9/FStar 许可链端到端门禁（run-all 项，本地 mock 链 + mock 许可 API）
+node test/sim/modes.js              # 发行脚本 11 个模式（M1–M11：含 bash 与 PowerShell 管道 --init 向导全流程）
+npm test                            # 一键跑全部单元测试（等价 test/run-all.js，共 22 项）
 
 # 真实链测试（只读、不需要私钥、不花钱；需要外网可达 BSC 节点）
 node test/real/bench.js             # 节点并发-延迟曲线 / 429 触发点 / 出块间隔 / revert 文本核对
 node test/real/stress-real.js       # 100 账号 × 真实主网 selftest/dry-run/run 压测
 ```
 
-> v1.10.0 的最终测试清单、通过数字、真实链只读记录与真实生产许可 POST / 受管浏览器实测记录见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。`fflate` 仅测试/扩展构建需要，运行时不需要。
+> v1.11.0 的最终测试清单、通过数字与未验证项见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md) 与 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)。`fflate` 仅测试/扩展构建需要，运行时不需要。
 
-关键配置：`QUEUE_ADDR`（V9 队列默认 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`；旧 config 显式旧值不会被自动覆盖）、`PERMIT_API_BASE`、`RISK_CONTROL_ADDR`、`MINER_MODE`（old/new/both）、`MINER_USD`、`CLAIM_WIN`、`FLEX_DECISION`（灵活资金决策，默认 false）、`GAME_URL` / `WEB_AUTO_SYNC`（默认 false）/ `WEB_SYNC_ALLOW_FUNDS_KEYS`（默认 false）、`TRADE_BUY_ENABLED` / `TRADE_SELL_ENABLED`（默认 false）、`AUTO_UPDATE`（默认 false），以及 v1.9.0 新增的 `BROWSER_*` / `EXTENSION_*` / `CAPTCHA_*` / `FSTAR_*`（默认值见上文设置表）。完整字段见 `config.example.json`。
+关键配置：`GAME_URL` / `SITE_DISCOVERY`（站点自动探测，默认开）、`QUEUE_ADDR`（V9 队列默认 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`；旧 config 显式旧值不会被自动覆盖）、`PERMIT_API_BASE`、`RISK_CONTROL_ADDR`、`APPROVE_MODE`（默认 `infinite`）、`MINER_MODE`（old/new/both）、`MINER_USD`、`CLAIM_WIN`、`CLAIM_WIN_SLIPPAGE_BPS`、`DAILY_ENTRY_LIMIT_ENABLED` / `DAILY_ENTRY_LIMIT`、`FSTAR_DAILY_ENTRY_LIMIT_ENABLED` / `FSTAR_DAILY_ENTRY_LIMIT`、`FLEX_DECISION`（灵活资金决策，默认 false，支持 USDT/BNB/FTS）、`WEB_AUTO_SYNC`（默认 false）/ `WEB_SYNC_ALLOW_FUNDS_KEYS`（默认 false）、`TRADE_BUY_ENABLED` / `TRADE_SELL_ENABLED`（默认 false）、`AUTO_UPDATE`（默认 false），以及 `BROWSER_*` / `EXTENSION_*` / `CAPTCHA_AUTO_SOLVE` / `CAPTCHA_MAX_ATTEMPTS` / `CAPTCHA_PAUSE_MS` / `FSTAR_*`（默认值见上文设置表）。完整字段见 `config.example.json`。
 
 **换合约不用改代码**：游戏网页会把合约地址写在 `VITE_P2_*` 映射里。脚本会做**有上限的抽样扫描**——从配置的页面出发，抓同域页面链接、递归 2 轮 JS chunk，解析字面量 `VITE_*` 映射；VITE 键缺失时还会用 ABI 函数特征做**提示性**识别（v1.7.1 起该结果不写回配置）。校验链上代码存在后，只有非资金字段且显式允许时才写回 `config.json`。
 
 - 启动时后台**轻量扫描**（最多 8 个 JS，且默认不自动同步）
 - `--probe` 开头的网页探测走**完整扫描**（最多 15 页 / 40 个 JS）
+- **v1.11.0 站点自动探测（`SITE_DISCOVERY=true`，默认开）**：启动/`--probe` 从 `GAME_URL`（主域名或任意页面）出发，同域探测 `/dapp/game`、`/dapp/market`、`/fstar/` 等页面与 JS，识别 V9 母币合约、FStar 子币合约、市场合约、许可证 API 路径与 `enterQueueWithPermit` 参数形式，并做链上 `getCode` 校验与同源校验后**只应用到本次运行的内存配置**（不改写 `config.json`）；探测失败保留内置/配置值。查到的地址会出现在启动日志“站点自动探测(…) 更新 N 项”。链上/网页都不可信或被污染时，可在 `config.json` 设 `SITE_DISCOVERY: false` 只用固定配置。
 
-> v1.9.0 说明：网页同步仍不是 V9/FStar 入场的必需路径——V9 与 FStar 的默认地址、`FSTAR_*` 接口已内置，且 FStar 官方门户 `/fstar/` 不在旧 `VITE_P2_*` 探测范围内。不要依赖网页同步去更新 V9/FStar 地址，也不要开 `WEB_SYNC_ALLOW_FUNDS_KEYS` 让网页改写资金字段。
+> 说明：v1.11.0 起 FStar 官方门户 `/fstar/` 也在站点自动探测范围内；`WEB_AUTO_SYNC` 仍默认关闭，不要开 `WEB_SYNC_ALLOW_FUNDS_KEYS` 让网页同步改写 `config.json` 的资金字段。
 
-**自动更新**：默认关闭；开启后引擎启动即检测一次新版本，之后每 20 分钟检查，发现后只在空闲窗口应用，超时也**不会**强制打断抢单。发布由维护者打 `v*` tag 触发，Release 正文取自 `RELEASE_NOTES.md`。
+**自动更新**：默认关闭；开启后引擎启动即检测一次新版本，之后每 20 分钟检查，发现后只在空闲窗口应用，超时也**不会**强制打断抢单。发布由维护者打 `v*` tag 触发，Release 正文取自 `RELEASE_NOTES.md`。`scripts/update.sh` / `scripts/update.ps1` 与主脚本同样支持自动安装 Node/npm、解密 `UPDATE_TOKEN_ENC` 与私有仓库 `asset.url` 下载回退。

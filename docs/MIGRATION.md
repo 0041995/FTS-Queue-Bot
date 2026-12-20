@@ -1,4 +1,39 @@
-# 迁移指南：v1.8.6 / v1.9.0 → v1.10.0
+# 迁移指南：v1.8.6 / v1.9.0 / v1.10.0 → v1.11.0
+
+## 0. 从 v1.10.0 升到 v1.11.0（2026-12-21，最短路径）
+
+- **原地升级，不需要改任何配置或钱包文件**：`config.json` / `wallets.json` / `entry-counter.json` / `fstar-entry-counter.json` 原样保留、自动兼容；命令全部保留；向导菜单重排为 7 大分类（见 [RELEASE_NOTES.md](../RELEASE_NOTES.md) 第 11 节）。
+- **升级方式（任选其一）**：
+  - `--update`：v1.10.0 内嵌的更新器已修复私有仓库下载，直接可用（旧明文 `UPDATE_TOKEN` / 环境变量 `FTS_UPDATE_TOKEN` 对旧更新器仍然有效）；
+  - 从 [Releases](https://github.com/0041995/FTS-Queue-Bot/releases/latest) 下载 v1.11.0 的 `autofts.sh` / `autofts.ps1` 覆盖旧脚本。**不要拷贝**旧运行目录的 `core.js` / `probe.js` / `update.js`（启动器每次从内嵌代码重写）。
+  - 若系统没有 Node 18+ 或 npm，v1.11.0 的脚本与 `update.sh` / `update.ps1` 会自己装好运行时和 `ethers@6.15.0` / `ws@8.18.0`（Termux `pkg`；Linux apt/dnf/yum/pacman/apk/zypper；官方 Node 二进制到 `runtime/node`；Windows winget / Node zip 到 `runtime\node`）。
+- **首次运行自动发生的变化**（全部自动，**没有任何密码提示**）：
+  1. 在运行目录生成 `secret.key`（32 字节随机、0600）。**请把它和 `wallets.json` 一起备份**：丢失 `secret.key` 后已加密的 `wallets.json` 无法解密，只能清空重录（`wadmin clear` 不需要旧密钥）。
+  2. 明文 `wallets.json` 自动加密为 v2（AES-256-GCM + scrypt，私钥与钱包地址都在密文里）；`wadmin add/del/limit` 自动解密再加密。
+  3. 旧版 v1 密码加密 `wallets.json`：设置一次旧密码环境变量 `FTS_WALLET_PASSWORD` 启动即自动迁移为免密码自动加密（之后不再需要该变量）；不设置时不会索要密码，只是读不到账号（退出码 21）并给出提示；忘记旧密码可 `wadmin clear` 后重录。
+  4. `config.json` 里的明文 `UPDATE_TOKEN`：运行时更新器仍兼容读取；过一遍向导（保存）时自动迁移为 `UPDATE_TOKEN_ENC: "ftssec1:…"` 并删除明文；界面只显示“已加密保存（不显示）”。
+- **配置兼容（旧字段自动映射 / 清理）**：
+  - **验证码**：`CAPTCHA_AUTO_SOLVE`（默认 `true`）取代 `CAPTCHA_MODE` 等。老配置没有 `CAPTCHA_AUTO_SOLVE` 时：`CAPTCHA_MODE=disabled` → 关，其余 → 开；向导保存时删除 `CAPTCHA_MODE / CAPTCHA_COMMAND / CAPTCHA_EXTERNAL_URL / CAPTCHA_EXTERNAL_KEY_ENV / CAPTCHA_MANUAL_TIMEOUT_MS / CAPTCHA_API_KEY`。不再需要人工答案文件或外部命令，求解器（ddddocr / tesseract.js）自动安装到 `captcha-solver/`。
+  - **每日场次**：新增开关 `DAILY_ENTRY_LIMIT_ENABLED` / `FSTAR_DAILY_ENTRY_LIMIT_ENABLED`。旧配置只有数值 `>0` 且没写 `ENABLED` 时继续按“开启该场数”；旧数值 `0` 或未设置 → 关闭（不限）。**新语义：开关开启时数值 `0` = 当天 0 场；不限必须关闭开关。** 若你要“0 场”请显式开启开关并填 0；想“不限”请关闭开关。单账号覆盖见 `wallets.json` 的 `DAILY_ENTRY_LIMIT_ENABLED / DAILY_ENTRY_LIMIT`（向导 `[1] 账号管理 → 单账号每日场次限制`）。
+  - **授权**：`APPROVE_MODE` 未写时运行时默认 `infinite`（能授无限就一次授满 `MaxUint256`，被代币/合约拒绝自动回落官网页面金额）。旧 `APPROVE_ROUNDS` / `APPROVE_USD` 有限模式仍在（受 `APPROVE_MAX_ROUNDS=3` / `APPROVE_MAX_USD=100` 约束），但仅在 `APPROVE_MODE=rounds/usd` 时生效；重跑向导时若旧配置只有这两个字段，向导会按旧字段预选 `rounds`/`usd`（保留原设置），可在 `[4] 资金与授权` 改成 `infinite` 或 `webpage`。新默认 `FSTAR_APPROVE_WEB_ROUNDS=10`。
+  - **FStar 站点/合约**：旧 `FSTAR_QUEUE_ADDR` / `FSTAR_API_BASE` / `FSTAR_GAME_URL` 若仍写在 `config.json` 里会被读取；向导保存时清除（改由 `GAME_URL` 站点自动探测与内置默认值）。只需把 `GAME_URL` 设成站点主域名或域名下任意页面；`SITE_DISCOVERY` 默认 `true`（启动/`--probe` 探测双币合约/市场/许可 API 与许可方式，链上 `getCode` 校验后只覆盖本次运行的内存配置，不写回文件）。高级用户仍可在 `config.json` / 环境变量显式覆盖。
+  - **旧账号级 `SNIPE_MIN_COUNT / SNIPE_MAX_COUNT / SNIPE_DELAY_MS`**：用 `node core.js wadmin legacy-snipe-clear` 清理（向导保存时会提示并可选统一为全局设置）。
+  - 新增默认值：`CLAIM_WIN_SLIPPAGE_BPS=300`、`FLEX_DONOR_KEEP_FTS=0`、`CAPTCHA_BACKOFF_MS=1500`、`SITE_DISCOVERY=true`。
+- **行为变化（升级后即生效）**：
+  - **FStar 自动领取**（返利 + 空投 / 中奖 claimWin / 超时退款），与 V9 同一套 `CLAIM_WIN` / `CLAIM_INTERVAL_MS` 机制；
+  - V9 与 FStar 同时开场时**并行**入场；
+  - 每日场次达到上限（含 0 场）在资金/授权之前跳过，**零交易**；
+  - 同一钱包在多个浏览器同时登录网页时，许可登录对 `BAD_LOGIN_SIGNATURE` / `CHALLENGE_EXPIRED` 换全新挑战重试（最多 4 次），`SESSION_EXPIRED` 自动重认证一次；
+  - 向导 `[1] 账号管理` 增加“删除单个账号”；添加账号发现重复地址会明确提示（不再笼统“写入失败”）；
+  - 推荐人检测改为三级：V9 `referrerOfV2` → FStar `referralAdapter.referrerOf` → 官网绑定 API `/api/game-stats/bindings/user/<地址>`。
+- **扩展附件**：名称变为 `autofts-extension-1.11.0.zip` / `.crx`；扩展 ID、公钥与 `manifest.key` 不变（固定 `ngpbbjlfpnheagpianioeohabfhgheld`）。
+- **仍未验证**：真实图形验证码 OCR 准确率、真实链上 live 入场/领取交易、真实 Termux、PowerShell 5.1 交互向导、真实旧 v1 钱包文件、真实官网 `SITE_DISCOVERY` 全链路。见 [UNVERIFIED.md](UNVERIFIED.md) 与 [TEST-REPORT.md](TEST-REPORT.md)。
+
+---
+
+以下第 0（旧）–7 节保留 v1.9.0 / v1.10.0 的历史迁移说明。
+
+# 迁移指南（历史）：v1.8.6 / v1.9.0 → v1.10.0
 
 ## 0. 从 v1.9.0 升到 v1.10.0（2026-12-20，最短路径）
 

@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-    FTS 多账号自动打金脚本 - Windows 版 v1.10.0
+    FTS 多账号自动打金脚本 - Windows 版 v1.11.0
     同一个文件同时兼容 PowerShell 5.1 (Desktop) 与 PowerShell 7 (Core)
 
     用法:
@@ -99,6 +99,7 @@ function Set-FileAcl {
 }
 Set-FileAcl 'wallets.json'
 Set-FileAcl 'config.json'
+Set-FileAcl 'secret.key'
 
 # 清掉上次遗留的临时 .js（正常只有十来个，别让它无限增长）
 Get-ChildItem -Path $Script:TmpJsDir -Filter '*.js' -ErrorAction SilentlyContinue |
@@ -144,7 +145,8 @@ function Show-Usage {
 
 说明:
   · 依赖安装: 只用国内公开镜像( npmmirror / 华为云 / 腾讯云 )，依次自动切换；官方源禁用
-  · 加密可选: 设了环境变量 FTS_WALLET_PASSWORD 就自动加密，不设则保持明文(不影响运行)
+  · 自动安装: 未安装 Node.js 18+ 或 npm 时，脚本会自动用 winget / 国内镜像下载官方 Node 包安装，无需手动装
+  · 自动加密: wallets.json(私钥+钱包地址)与 GitHub 更新 Token 由脚本用本目录 secret.key 自动加密，不需要任何密码
   · 停止运行: 直接 Ctrl+C
 
 建议首次使用顺序:
@@ -160,8 +162,8 @@ function Show-Usage {
   MINING_CLAIM_MS    矿机产出领取扫描间隔，默认 45000（只要可领就立刻领）
   MINER_ENABLED      是否自动组矿机；MINER_MODE=old/new/both
   外联域名          BSC RPC/WSS、fatris.fans、api.github.com、国内npm镜像(npmmirror/华为云/腾讯云)
-  UPDATE_TOKEN       可选：仅私有仓库需要的 GitHub 只读 token；公开仓库无需 token
-  AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [10] 显式开启）
+  UPDATE_TOKEN_ENC   向导里设置的 GitHub 只读 token(自动加密保存；公开仓库无需 token)
+  AUTO_UPDATE        是否启用自动更新（默认关，需在 --init 的 [6]→[5] 显式开启）
   UPDATE_CHECK_MS    自动更新检查间隔，默认 1200000（20 分钟，仅在空闲窗口替换）
 '@
     exit 0
@@ -252,7 +254,7 @@ $DoWizard  = $false
 $ProbeArgs = @()
 
 $Script:OrigArgs = @($args)
-$env:FTS_APP_VERSION = '1.10.0'
+$env:FTS_APP_VERSION = '1.11.0'
 for ($i = 0; $i -lt $args.Count; $i++) {
     $a = [string]$args[$i]
     if ($a -eq '--probe') {
@@ -274,21 +276,129 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 }
 
 # ============================================================
-Write-Step "[1/5] 检查运行环境..."
+Write-Step "[1/8] 检查运行环境..."
 Write-Host "PowerShell $Script:PSVer ($($PSVersionTable.PSEdition))"
 
-# --- Node.js ---
-$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
-if (-not $nodeCmd) {
-    # v1.7.1: 不再自动下载安装运行时 —— 自动装 Node 会静默扩大攻击面，且 PATH 刷新不可靠。
-    Write-Die "未找到 Node.js 18+。请自行安装: https://nodejs.org/ 或 winget install OpenJS.NodeJS.LTS"
+# --- Node.js (v1.11.0: 系统过旧/未安装 Node 或 npm 时自动安装，无需手动操作) ---
+function Test-NodeOk {
+    param([string]$Exe)
+    if (-not $Exe -or -not (Test-Path -LiteralPath $Exe)) { return $false }
+    try {
+        $v = & $Exe -v 2>$null
+        if ("$v" -match '^v(\d+)' -and [int]$Matches[1] -ge 18) { return $true }
+    } catch { }
+    return $false
 }
-$Script:NodeExe = $nodeCmd.Source
+function Find-NodeExe {
+    $c = Get-Command node -ErrorAction SilentlyContinue
+    if ($c -and (Test-NodeOk $c.Source)) { return $c.Source }
+    $cands = @()
+    if ($env:ProgramFiles) { $cands += (Join-Path $env:ProgramFiles 'nodejs\node.exe') }
+    if (${env:ProgramFiles(x86)}) { $cands += (Join-Path ${env:ProgramFiles(x86)} 'nodejs\node.exe') }
+    if ($env:LOCALAPPDATA) { $cands += (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe') }
+    $cands += (Join-Path $Script:WorkDir 'runtime\node\node.exe')
+    foreach ($p in $cands) { if (Test-NodeOk $p) { return $p } }
+    return $null
+}
+function Add-UserPath {
+    param([string]$Dir)
+    try {
+        $cur = [Environment]::GetEnvironmentVariable('Path', 'User')
+        if (-not $cur) { $cur = '' }
+        $parts = @($cur -split ';' | Where-Object { $_ -and ($_.TrimEnd('\') -ne $Dir.TrimEnd('\')) })
+        $parts += $Dir
+        $newPath = ($parts -join ';')
+        if ($cur.TrimEnd(';') -ne $newPath) { [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') }
+    } catch { }
+    if ($env:Path -notlike "*$Dir*") { $env:Path = "$Dir;$env:Path" }
+}
+function Download-File {
+    param([string]$Url, [string]$Dest)
+    try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+    try {
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add('User-Agent', 'FTS-Queue-Bot')
+        $wc.DownloadFile($Url, $Dest)
+        if ((Test-Path -LiteralPath $Dest) -and ((Get-Item -LiteralPath $Dest).Length -gt 1024)) { return $true }
+    } catch { }
+    return $false
+}
+function Ensure-Node {
+    $exe = Find-NodeExe
+    if ($exe) { return $exe }
+    Write-WarnMsg "未找到 Node.js 18+，尝试自动安装(winget / 国内镜像下载官方 Node 包)..."
+    # 1) winget (Win10 1809+ 自带 App Installer；Windows 11 一般有)
+    $wg = Get-Command winget -ErrorAction SilentlyContinue
+    if ($wg) {
+        try {
+            Write-Host "  尝试 winget install OpenJS.NodeJS.LTS ..."
+            & $wg.Source install --id OpenJS.NodeJS.LTS -e --silent --accept-package-agreements --accept-source-agreements 2>&1 | Out-Null
+        } catch { }
+        $exe = Find-NodeExe
+        if ($exe) { return $exe }
+    }
+    # 2) 官方 Node zip 从国内镜像/官网下载到 runtime\node
+    $arch = 'x64'
+    try { if ($env:PROCESSOR_ARCHITECTURE -match 'ARM64') { $arch = 'arm64' } } catch { }
+    if ($arch -eq 'arm64') { $versions = @('v22.14.0', 'v20.19.0') }
+    else { $versions = @('v22.14.0', 'v20.19.0', 'v18.20.4') }
+    $mirrors = @(
+        'https://npmmirror.com/mirrors/node',
+        'https://mirrors.tuna.tsinghua.edu.cn/nodejs-release',
+        'https://nodejs.org/dist'
+    )
+    if ($env:FTS_NODE_MIRRORS) { $mirrors = @($env:FTS_NODE_MIRRORS -split '\s+' | Where-Object { $_ }) }
+    $runtimeRoot = Join-Path $Script:WorkDir 'runtime'
+    $nodeDir = Join-Path $runtimeRoot 'node'
+    try { if (-not (Test-Path -LiteralPath $runtimeRoot)) { New-Item -ItemType Directory -Path $runtimeRoot -Force | Out-Null } } catch { }
+    foreach ($ver in $versions) {
+        $zipName = "node-$ver-win-$arch.zip"
+        foreach ($m in $mirrors) {
+            $url = "$($m.TrimEnd('/'))/$ver/$zipName"
+            $zip = Join-Path $runtimeRoot $zipName
+            Write-Host "  下载 Node $ver ($arch): $m"
+            if (-not (Download-File $url $zip)) { continue }
+            $tmpDir = Join-Path $runtimeRoot 'extract-tmp'
+            try { if (Test-Path -LiteralPath $tmpDir) { Remove-Item -LiteralPath $tmpDir -Recurse -Force } } catch { }
+            try { Expand-Archive -LiteralPath $zip -DestinationPath $tmpDir -Force } catch { Write-WarnMsg "解压失败: $($_.Exception.Message)"; continue }
+            $inner = @(Get-ChildItem -LiteralPath $tmpDir -Directory | Select-Object -First 1)
+            if ($inner.Count -eq 0) { continue }
+            try { if (Test-Path -LiteralPath $nodeDir) { Remove-Item -LiteralPath $nodeDir -Recurse -Force } } catch { }
+            try { Move-Item -LiteralPath $inner[0].FullName -Destination $nodeDir } catch { }
+            try { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
+            try { Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue } catch { }
+            $cand = Join-Path $nodeDir 'node.exe'
+            if (Test-NodeOk $cand) {
+                Add-UserPath $nodeDir
+                return $cand
+            }
+        }
+    }
+    return $null
+}
+$Script:NodeExe = Ensure-Node
+if (-not $Script:NodeExe) {
+    Write-Die "未找到 Node.js 18+，自动安装失败。请检查网络后重试，或手动安装: https://nodejs.org/ 或 winget install OpenJS.NodeJS.LTS"
+}
+$nodeDir = Split-Path -Parent $Script:NodeExe
+if ($env:Path -notlike "*$nodeDir*") { $env:Path = "$nodeDir;$env:Path" }
 $nodeVer = (& $Script:NodeExe -v 2>$null)
 $nodeMajor = 0
-if ($nodeVer -match '^v(\d+)') { $nodeMajor = [int]$Matches[1] }
+if ("$nodeVer" -match '^v(\d+)') { $nodeMajor = [int]$Matches[1] }
 if ($nodeMajor -lt 18) { Write-Die "Node 版本过低 ($nodeVer)，需要 >= 18" }
 Write-Ok "Node $nodeVer"
+# npm: node 自带 npm.cmd(同目录)；缺失时 Install-Deps 会用同目录 node_modules\npm\bin\npm-cli.js 兜底
+$Script:NpmExe = $null
+$npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+if ($npmCmd) { $Script:NpmExe = $npmCmd.Source }
+if (-not $Script:NpmExe) {
+    $candNpm = Join-Path $nodeDir 'npm.cmd'
+    if (Test-Path -LiteralPath $candNpm) { $Script:NpmExe = $candNpm }
+}
+if (-not $Script:NpmExe -and -not (Test-Path -LiteralPath (Join-Path $nodeDir 'node_modules\npm\bin\npm-cli.js'))) {
+    Write-WarnMsg "未找到 npm (Node 安装可能不完整)，装依赖时会再尝试修复"
+}
 
 # ------------------------------------------------------------
 # 关键兼容点: PowerShell 5.1 把参数传给原生程序时，会把字符串里的双引号吃掉，
@@ -340,9 +450,15 @@ function Ensure-PackageJson {
 function Install-Deps {
     if (Test-DepsOk) { Write-Ok "依赖已就绪 (ethers $($Script:EthersVersion) / ws $($Script:WsVersion))"; return }
     Ensure-PackageJson
-    $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
-    if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
-    if (-not $npmCmd) { Write-Die "未找到 npm，请重装 Node.js" }
+    # npm 来源: PATH 里的 npm.cmd → node 同目录 npm.cmd → node 同目录 npm-cli.js(直接 node 调用)
+    $npmExe = $Script:NpmExe
+    if (-not $npmExe) {
+        $npmCmd = Get-Command npm.cmd -ErrorAction SilentlyContinue
+        if (-not $npmCmd) { $npmCmd = Get-Command npm -ErrorAction SilentlyContinue }
+        if ($npmCmd) { $npmExe = $npmCmd.Source }
+    }
+    $npmCli = Join-Path (Split-Path -Parent $Script:NodeExe) 'node_modules\npm\bin\npm-cli.js'
+    if (-not $npmExe -and -not (Test-Path -LiteralPath $npmCli)) { Write-Die "未找到 npm(且 Node 目录缺少 npm-cli.js)，请重装 Node.js 后重试" }
     # CI=1 + npm_config_yes=true + --yes 三保险: 杜绝任何交互式 y/n 提示卡住自动化
     $oldCI = $env:CI; $oldYes = $env:npm_config_yes
     $env:CI = '1'; $env:npm_config_yes = 'true'
@@ -350,7 +466,11 @@ function Install-Deps {
       foreach ($reg in $Script:NpmRegistries) {
         Write-Host "  尝试镜像: $reg"
         for ($t = 1; $t -le 2; $t++) {
-            & $npmCmd.Source install --yes --registry="$reg" --no-audit --no-fund --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 2>&1 | Out-Null
+            if ($npmExe) {
+                & $npmExe install --yes --registry="$reg" --no-audit --no-fund --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 2>&1 | Out-Null
+            } else {
+                & $Script:NodeExe $npmCli install --yes --registry="$reg" --no-audit --no-fund --ignore-scripts --fetch-retries=1 --fetch-timeout=30000 2>&1 | Out-Null
+            }
             if (Test-DepsOk) { Write-Ok "依赖安装成功 (镜像 $reg)"; return }
             if ($t -eq 1) { Write-WarnMsg "镜像 $reg 第 $t 次未成功，再试一次..." }
         }
@@ -376,7 +496,7 @@ Install-Deps
 $ethVer = Invoke-NodeJs 'ver-ethers' 'console.log(require("ethers").version);'
 Write-Ok "ethers $ethVer 已就绪"
 
-Write-Step "[2/5] 写入核心引擎..."
+Write-Step "[2/8] 写入核心引擎..."
 $CoreJs = @'
 'use strict';
 (function () {
@@ -830,8 +950,18 @@ function extensionForMime(mimeType) {
 
 // src/v9/permit/client.mjs
 var DEFAULT_MAX_AUTH_RETRIES = 1;
+var DEFAULT_MAX_LOGIN_RETRIES = 4;
+var RETRYABLE_LOGIN_CODES = /* @__PURE__ */ new Set([
+  "BAD_LOGIN_SIGNATURE",
+  "CHALLENGE_EXPIRED",
+  "INVALID_SIGNATURE",
+  "SESSION_EXPIRED",
+  "CHALLENGE_RESPONSE_INVALID",
+  "PERMIT_NETWORK_ERROR",
+  "PAGE_FETCH_FAILED"
+]);
 var EntryPermitClient = class {
-  constructor({ baseUrl, profilePaths = { challenge: "/challenge", session: "/session", permit: "/permit", captchaRefresh: "/captcha/refresh" }, walletAddress, wallet, transport, logger = null, maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES, clock = () => Date.now(), captchaManager = null, captchaRefreshBody = null } = {}) {
+  constructor({ baseUrl, profilePaths = { challenge: "/challenge", session: "/session", permit: "/permit", captchaRefresh: "/captcha/refresh" }, walletAddress, wallet, transport, logger = null, maxAuthRetries = DEFAULT_MAX_AUTH_RETRIES, maxLoginRetries = DEFAULT_MAX_LOGIN_RETRIES, loginBackoffBaseMs = 150, loginBackoffMaxMs = 1500, clock = () => Date.now(), captchaManager = null, captchaRefreshBody = null, sleepFn = null } = {}) {
     if (!baseUrl) throw new FatrisError("PERMIT_BASE_URL_REQUIRED", "缺少许可服务 baseUrl");
     if (!walletAddress) throw new FatrisError("WALLET_REQUIRED", "缺少钱包地址");
     if (!wallet || typeof wallet.signMessage !== "function") throw new FatrisError("WALLET_REQUIRED", "缺少可签名钱包适配器");
@@ -843,11 +973,23 @@ var EntryPermitClient = class {
     this.transport = transport;
     this.logger = logger;
     this.maxAuthRetries = maxAuthRetries;
+    this.maxLoginRetries = Math.max(1, Math.floor(Number(maxLoginRetries) || DEFAULT_MAX_LOGIN_RETRIES));
+    this.loginBackoffBaseMs = Math.max(0, Number(loginBackoffBaseMs) || 0);
+    this.loginBackoffMaxMs = Math.max(this.loginBackoffBaseMs, Number(loginBackoffMaxMs) || 1500);
+    this.sleepFn = typeof sleepFn === "function" ? sleepFn : (ms) => new Promise((r) => setTimeout(r, ms));
     this.clock = clock;
     this.captchaManager = captchaManager;
     this.captchaRefreshBody = typeof captchaRefreshBody === "function" ? captchaRefreshBody : null;
     this.session = null;
-    this.metrics = { challenges: 0, sessions: 0, permitRequests: 0, sessionRefreshes: 0, captchas: 0 };
+    this.metrics = { challenges: 0, sessions: 0, permitRequests: 0, sessionRefreshes: 0, captchas: 0, loginRetries: 0 };
+  }
+  _isRetryableLoginError(err2) {
+    if (!err2) return false;
+    if (RETRYABLE_LOGIN_CODES.has(String(err2.code || ""))) return true;
+    if (err2.status === 401 || err2.status === 409 || err2.status === 425 || err2.status === 429) return true;
+    if (err2.retryable === true) return true;
+    const msg = String(err2.message || "");
+    return /BAD_LOGIN_SIGNATURE|CHALLENGE_EXPIRED|challenge.*(expired|invalid|superseded|replaced)|login/i.test(msg);
   }
   _clearSession(expected = null) {
     if (!this.session) return;
@@ -873,28 +1015,51 @@ var EntryPermitClient = class {
     this.logger?.info?.("permit_challenge", "已获取登录挑战", { messageLength: data.message.length });
     return data.message;
   }
+  // v1.11.0: 登录(挑战→签名→会话)带有限重试 —— 兼容"同一钱包在其它浏览器/网页同时登录"场景:
+  // 并发登录会用新 /challenge 覆盖旧挑战(生产实测返回 401 BAD_LOGIN_SIGNATURE / CHALLENGE_EXPIRED)，
+  // 这不是授权失败；丢弃旧挑战、换全新挑战重试(最多 maxLoginRetries 次，退避+抖动)。
   async createSession() {
-    const message = await this.createChallenge();
-    let signature;
-    try {
-      signature = await this.wallet.signMessage(message);
-    } catch (err2) {
-      if (err2?.code) throw err2;
-      throw new FatrisError("SIGN_FAILED", "登录消息签名失败", { cause: err2 });
+    let lastErr = null;
+    for (let attempt = 1; attempt <= this.maxLoginRetries; attempt++) {
+      try {
+        this.metrics.challenges++;
+        const data = await this._post(this.paths.challenge, { wallet: this.walletAddress });
+        if (typeof data.message !== "string" || data.message.length === 0 || data.message.length > 2e4) {
+          throw new FatrisError("CHALLENGE_RESPONSE_INVALID", "挑战响应缺少有效的 message");
+        }
+        this.logger?.info?.("permit_challenge", "已获取登录挑战", { messageLength: data.message.length, attempt });
+        let signature;
+        try {
+          signature = await this.wallet.signMessage(data.message);
+        } catch (err2) {
+          if (err2?.code) throw err2;
+          throw new FatrisError("SIGN_FAILED", "登录消息签名失败", { cause: err2 });
+        }
+        if (typeof signature !== "string" || !/^0x[0-9a-fA-F]+$/.test(signature)) {
+          throw new FatrisError("SIGNATURE_INVALID", "钱包返回的签名格式无效");
+        }
+        const sess = await this._post(this.paths.session, { wallet: this.walletAddress, signature });
+        if (typeof sess.token !== "string" || sess.token.length < 8) {
+          throw new FatrisError("SESSION_RESPONSE_INVALID", "会话响应缺少有效的 token");
+        }
+        this.metrics.sessions++;
+        const rawExpiresAt = Number(sess.expiresAt);
+        const expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 && rawExpiresAt < 1e12 ? rawExpiresAt * 1e3 : rawExpiresAt;
+        this.session = { token: sess.token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
+        this.logger?.info?.("permit_session", "已换取 Bearer 会话", { expiresAt: this.session.expiresAt, attempt });
+        return { token: this.session.token, expiresAt: this.session.expiresAt };
+      } catch (err2) {
+        lastErr = err2;
+        if (!this._isRetryableLoginError(err2) || attempt >= this.maxLoginRetries) throw err2;
+        this.metrics.loginRetries++;
+        const delay = Math.min(this.loginBackoffMaxMs, this.loginBackoffBaseMs * attempt) + Math.floor(Math.random() * this.loginBackoffBaseMs);
+        const isNetErr = err2?.code === "PERMIT_NETWORK_ERROR" || err2?.code === "PAGE_FETCH_FAILED";
+        this.logger?.warn?.("permit_login_retry", isNetErr ? "登录请求网络异常，换新挑战重试" : "登录挑战被其它浏览器/页面的并发登录覆盖或过期，换新挑战重试", { attempt, maxRetries: this.maxLoginRetries, code: err2?.code || null, delayMs: delay });
+        this.session = null;
+        await this.sleepFn(delay);
+      }
     }
-    if (typeof signature !== "string" || !/^0x[0-9a-fA-F]+$/.test(signature)) {
-      throw new FatrisError("SIGNATURE_INVALID", "钱包返回的签名格式无效");
-    }
-    const data = await this._post(this.paths.session, { wallet: this.walletAddress, signature });
-    if (typeof data.token !== "string" || data.token.length < 8) {
-      throw new FatrisError("SESSION_RESPONSE_INVALID", "会话响应缺少有效的 token");
-    }
-    this.metrics.sessions++;
-    const rawExpiresAt = Number(data.expiresAt);
-    const expiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 && rawExpiresAt < 1e12 ? rawExpiresAt * 1e3 : rawExpiresAt;
-    this.session = { token: data.token, expiresAt: Number.isFinite(expiresAt) ? expiresAt : null };
-    this.logger?.info?.("permit_session", "已换取 Bearer 会话", { expiresAt: this.session.expiresAt });
-    return { token: this.session.token, expiresAt: this.session.expiresAt };
+    throw lastErr;
   }
   async ensureSession() {
     if (this.session && this.session.expiresAt && this.session.expiresAt - 6e4 > this.clock()) return { ...this.session };
@@ -1144,157 +1309,426 @@ var CaptchaManager = class {
 };
 
 // src/v9/captcha/strategies.mjs
+var import_promises = __toESM(require("node:readline/promises"), 1);
+init_errors();
+
+// src/v9/captcha/auto-solver.mjs
 var import_node_fs3 = __toESM(require("node:fs"), 1);
 var import_node_path2 = __toESM(require("node:path"), 1);
 var import_node_crypto2 = __toESM(require("node:crypto"), 1);
-var import_promises = __toESM(require("node:readline/promises"), 1);
 var import_node_child_process = require("node:child_process");
 init_errors();
-function writeCaptchaTemp(challenge, tmpDir, prefix = "captcha") {
-  ensureDir(tmpDir);
-  const file = import_node_path2.default.join(tmpDir, `${prefix}-${import_node_crypto2.default.randomBytes(8).toString("hex")}.${extensionForMime(challenge.mimeType)}`);
-  import_node_fs3.default.writeFileSync(file, challenge.imageBytes, { mode: 384 });
-  return file;
-}
-function removeCaptchaTemp(file) {
+var SOLVER_DIR_NAME = "captcha-solver";
+var PYPI_MIRRORS = ["https://pypi.tuna.tsinghua.edu.cn/simple", "https://mirrors.aliyun.com/pypi/simple/", "https://pypi.org/simple"];
+var NPM_MIRRORS = ["https://registry.npmmirror.com", "https://mirrors.huaweicloud.com/repository/npm/", "https://mirrors.cloud.tencent.com/npm/"];
+var SOLVER_PY = String.raw`#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# FTS captcha auto solver (ddddocr) - 由脚本自动生成/安装；只读取图片并输出一行答案
+import sys, io
+
+def to_png_bytes(im):
+    buf = io.BytesIO()
+    im.save(buf, format='PNG')
+    return buf.getvalue()
+
+def main():
+    if len(sys.argv) < 2:
+        sys.stderr.write('usage: solver.py <image>\n')
+        return 2
+    if sys.argv[1] == '--selftest':
+        import ddddocr  # noqa: F401
+        sys.stdout.write('OK\n')
+        return 0
+    try:
+        data = open(sys.argv[1], 'rb').read()
+    except Exception as e:
+        sys.stderr.write('read image failed: %s\n' % e)
+        return 2
+    try:
+        import ddddocr
+    except Exception as e:
+        sys.stderr.write('ddddocr not available: %s\n' % e)
+        return 3
+    ocr = ddddocr.DdddOcr(show_ad=False)
+    cands = []
+    def classify(buf):
+        try:
+            s = (ocr.classification(buf) or '').strip()
+            s = ''.join(ch for ch in s if ch.isalnum())
+            if s:
+                cands.append(s)
+        except Exception:
+            pass
+    classify(data)
+    # 用 Pillow 做几种轻量预处理再识别，多数投票提升复杂图片的准确率(缺少 Pillow 或失败时自动跳过)
+    try:
+        from PIL import Image, ImageOps
+        im = Image.open(io.BytesIO(data))
+        g = ImageOps.grayscale(im)
+        w, h = g.size
+        if max(w, h) < 400:
+            g = g.resize((w * 2, h * 2))
+        classify(to_png_bytes(g))
+        th = g.point(lambda p: 255 if p > 140 else 0)
+        classify(to_png_bytes(th))
+        inv = ImageOps.invert(g)
+        classify(to_png_bytes(inv))
+    except Exception:
+        pass
+    if not cands:
+        sys.stderr.write('empty answer\n')
+        return 4
+    best = max(cands, key=lambda x: (cands.count(x), -cands.index(x)))
+    sys.stdout.write(best + '\n')
+    return 0
+
+if __name__ == '__main__':
+    sys.exit(main())
+`;
+var SOLVER_CJS = String.raw`#!/usr/bin/env node
+// FTS captcha auto solver (tesseract.js 兜底引擎) - 由脚本自动生成/安装；只读取图片并输出一行答案
+'use strict';
+const fs = require('fs');
+const path = require('path');
+function findLangDir() {
+  // 优先使用 @tesseract.js-data/eng 本地训练数据(离线可用)；找不到则交给 tesseract.js 默认行为
   try {
-    import_node_fs3.default.rmSync(file, { force: true });
-  } catch {
-  }
-}
-function createManualStrategy({ broker = null, tty = Boolean(process.stdin.isTTY && process.stdout.isTTY), tmpDir, promptImpl = null, write = (s) => process.stdout.write(s), timeoutMs = 18e4 } = {}) {
-  return {
-    name: "manual",
-    async solve({ challenge }) {
-      if (broker) {
-        const res = await broker.request({
-          captchaId: challenge.captchaId,
-          prompt: challenge.prompt,
-          imageDataUrl: challenge.imageDataUrl,
-          timeoutMs
-        });
-        return res;
-      }
-      if (!tty) throw new FatrisError("MANUAL_UNAVAILABLE", "验证码需要人工输入，但当前不是交互终端；请使用本地管理面板或配置其他兜底策略");
-      const file = writeCaptchaTemp(challenge, tmpDir, "manual");
-      try {
-        write(`
-[验证码] ${challenge.prompt}
-[验证码] 图片已保存到：${file}
-[验证码] 不会记录你的输入；输入 r 换图，q 取消。
-`);
-        const ask = promptImpl || defaultPrompt;
-        const raw = (await ask("验证码答案: ")).trim();
-        if (raw.toLowerCase() === "r" || raw.toLowerCase() === "refresh") return { action: "refresh" };
-        if (raw.toLowerCase() === "q" || raw.toLowerCase() === "cancel" || raw === "") return { action: "cancel" };
-        return { captchaId: challenge.captchaId, captchaAnswer: raw };
-      } finally {
-        removeCaptchaTemp(file);
+    const pkg = require.resolve('@tesseract.js-data/eng/package.json', { paths: [__dirname] });
+    const base = path.dirname(pkg);
+    const stack = [base];
+    while (stack.length) {
+      const dir = stack.pop();
+      let ents = [];
+      try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch (e) { continue; }
+      for (const ent of ents) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) stack.push(full);
+        else if (/^eng\.traineddata(\.gz)?$/.test(ent.name)) return { langPath: dir, file: ent.name };
       }
     }
-  };
+  } catch (e) { }
+  return null;
 }
-async function defaultPrompt(question) {
-  const rl = import_promises.default.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  try {
-    return await rl.question(question);
-  } finally {
-    rl.close();
+async function main() {
+  if (process.argv[2] === '--selftest') {
+    require('tesseract.js');
+    process.stdout.write('OK\n');
+    return 0;
   }
-}
-function createLocalCommandStrategy({ command, args = [], timeoutMs = 45e3, tmpDir, logger = null }) {
-  return {
-    name: "local-command",
-    async solve({ challenge }) {
-      if (!command) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "未配置本地识别命令");
-      const file = writeCaptchaTemp(challenge, tmpDir, "ocr");
-      try {
-        const finalArgs = args.length ? args.map((a) => String(a).replaceAll("{image}", file)) : [file];
-        if (args.length && !args.some((a) => String(a).includes("{image}"))) finalArgs.push(file);
-        const output = await runCommand(command, finalArgs, timeoutMs);
-        const answer = output.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).at(-1) || "";
-        if (!answer) throw new FatrisError("CAPTCHA_SOLVER_EMPTY", "本地识别命令没有输出答案");
-        if (answer.length > 200) throw new FatrisError("CAPTCHA_ANSWER_INVALID", "本地识别输出过长");
-        logger?.info?.("captcha_local_command", "本地识别命令完成", { exitOk: true, answerLength: answer.length });
-        return { captchaId: challenge.captchaId, captchaAnswer: answer };
-      } finally {
-        removeCaptchaTemp(file);
+  const image = process.argv[2];
+  if (!image) { process.stderr.write('usage: solver.cjs <image>\n'); return 2; }
+  const { createWorker, createScheduler, createWorker: cw } = require('tesseract.js');
+  const buf = fs.readFileSync(image);
+  const found = findLangDir();
+  const baseOpts = { cachePath: path.join(__dirname, '.tess-cache'), gzip: true };
+  if (found) baseOpts.langPath = found.langPath;
+  const variants = [];
+  try {
+    const { PNG } = (() => { try { return require('pngjs'); } catch (e) { return {}; } })();
+    variants.push(buf);   // 原图
+    if (PNG) {
+      const png = PNG.sync ? PNG.sync.read(buf) : null;
+      if (png) {
+        // 放大 2x + 灰度 + 二值化 两个变体，多数投票提升准确率
+        const W = png.width * 2, H = png.height * 2;
+        const gray = new PNG({ width: W, height: H });
+        for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+          const sx = Math.floor(x / 2), sy = Math.floor(y / 2);
+          const i = (sy * png.width + sx) * 4;
+          const g = Math.round(0.299 * png.data[i] + 0.587 * png.data[i + 1] + 0.114 * png.data[i + 2]);
+          const j = (y * W + x) * 4;
+          gray.data[j] = gray.data[j + 1] = gray.data[j + 2] = g; gray.data[j + 3] = 255;
+        }
+        variants.push(PNG.sync.write(gray));
+        const bin = new PNG({ width: W, height: H });
+        for (let k = 0; k < W * H; k++) {
+          const g = gray.data[k * 4];
+          const v = g > 140 ? 255 : 0;
+          bin.data[k * 4] = bin.data[k * 4 + 1] = bin.data[k * 4 + 2] = v; bin.data[k * 4 + 3] = 255;
+        }
+        variants.push(PNG.sync.write(bin));
       }
     }
-  };
+  } catch (e) { /* 只用原图 */ }
+  const cands = [];
+  for (const v of variants) {
+    try {
+      const worker = await createWorker('eng', 1, Object.assign({}, baseOpts));
+      await worker.setParameters({
+        tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789',
+        tessedit_pageseg_mode: '7',
+      });
+      const { data } = await worker.recognize(v);
+      await worker.terminate();
+      const s = String((data && data.text) || '').replace(/[^A-Za-z0-9]/g, '');
+      if (s) cands.push(s);
+    } catch (e) { /* 尝试下一个变体 */ }
+  }
+  if (!cands.length) { process.stderr.write('empty answer\n'); return 4; }
+  let best = cands[0], bestN = 0;
+  for (const c of cands) { const n = cands.filter(x => x === c).length; if (n > bestN) { bestN = n; best = c; } }
+  process.stdout.write(best + '\n');
+  return 0;
 }
-function runCommand(command, args, timeoutMs) {
+main().then(code => process.exit(code || 0)).catch(err => { process.stderr.write(String((err && err.message) || err) + '\n'); process.exit(1); });
+`;
+function defaultRun(cmd, args, opts = {}) {
+  const r = (0, import_node_child_process.spawnSync)(cmd, args, {
+    encoding: "utf8",
+    timeout: opts.timeoutMs || 12e4,
+    windowsHide: true,
+    env: Object.assign({}, process.env, opts.env || {}),
+    cwd: opts.cwd || void 0
+  });
+  return { status: r.status, stdout: String(r.stdout || ""), stderr: String(r.stderr || ""), error: r.error ? String(r.error.message || r.error) : null };
+}
+function findPython(run, env) {
+  const cands = process.platform === "win32" ? [["py", ["-3"]], ["python", []], ["python3", []]] : [["python3", []], ["python", []]];
+  for (const [cmd, prefix] of cands) {
+    try {
+      const r = run(cmd, [...prefix, "-c", "import sys;print(sys.version_info[0])"], { timeoutMs: 15e3, env });
+      if (r && r.status === 0 && String(r.stdout || "").trim().split(/\s+/).pop() === "3") return { cmd, prefix };
+    } catch (e) {
+    }
+  }
+  return null;
+}
+function tryInstallPython(logger) {
+  if (process.platform === "win32") return false;
+  const attempts = [];
+  const run = (cmd, args) => {
+    try {
+      return (0, import_node_child_process.spawnSync)(cmd, args, { encoding: "utf8", timeout: 3e5, windowsHide: true });
+    } catch (e) {
+      return { status: -1 };
+    }
+  };
+  const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+  const sudo = isRoot ? [] : ["sudo", "-n"];
+  const has = (c) => {
+    const r = (0, import_node_child_process.spawnSync)(process.platform === "win32" ? "where" : "which", [c], { encoding: "utf8" });
+    return r.status === 0;
+  };
+  const termux = Boolean(process.env.PREFIX && String(process.env.PREFIX).includes("com.termux"));
+  if (termux && has("pkg")) {
+    attempts.push(["pkg", ["update", "-y"]], ["pkg", ["install", "-y", "python"]]);
+  } else if (has("apt-get")) {
+    attempts.push([...sudo, "apt-get", ["update"]], [...sudo, "apt-get", ["install", "-y", "python3", "python3-pip"]]);
+  } else if (has("dnf")) {
+    attempts.push([...sudo, "dnf", ["install", "-y", "python3", "python3-pip"]]);
+  } else if (has("yum")) {
+    attempts.push([...sudo, "yum", ["install", "-y", "python3", "python3-pip"]]);
+  } else if (has("pacman")) {
+    attempts.push([...sudo, "pacman", ["-Sy", "--noconfirm", "python", "python-pip"]]);
+  } else if (has("apk")) {
+    attempts.push([...sudo, "apk", ["add", "python3", "py3-pip"]]);
+  }
+  for (const [cmd, args] of attempts) {
+    try {
+      logger?.info?.("captcha_python_install", `未找到 Python，尝试自动安装: ${cmd} ${args.join(" ")}`);
+      const r = run(cmd, args);
+      if (r && r.status === 0 && findPython(defaultRun)) return true;
+    } catch (e) {
+    }
+  }
+  return Boolean(findPython(defaultRun));
+}
+function writeSolverFiles(solverDir) {
+  ensureDir(solverDir);
+  import_node_fs3.default.writeFileSync(import_node_path2.default.join(solverDir, "solver.py"), SOLVER_PY, { mode: 420 });
+  import_node_fs3.default.writeFileSync(import_node_path2.default.join(solverDir, "solver.cjs"), SOLVER_CJS, { mode: 420 });
+}
+function ensureCaptchaSolver({
+  solverDir,
+  logger = null,
+  run = defaultRun,
+  env = process.env,
+  platform = process.platform,
+  npmMirrors = NPM_MIRRORS,
+  pypiMirrors = PYPI_MIRRORS,
+  allowInstall = true
+} = {}) {
+  if (!solverDir) throw new FatrisError("CAPTCHA_SOLVER_DIR_MISSING", "缺少验证码求解器目录");
+  const dir = import_node_path2.default.resolve(solverDir);
+  const pyDeps = import_node_path2.default.join(dir, "pydeps");
+  const pyFile = import_node_path2.default.join(dir, "solver.py");
+  const cjsFile = import_node_path2.default.join(dir, "solver.cjs");
+  const marker = import_node_path2.default.join(dir, "installed.json");
+  let meta = {};
+  try {
+    meta = JSON.parse(import_node_fs3.default.readFileSync(marker, "utf8")) || {};
+  } catch (e) {
+    meta = {};
+  }
+  const envWithDeps = { PYTHONPATH: pyDeps + (env.PYTHONPATH ? import_node_path2.default.delimiter + env.PYTHONPATH : ""), PYTHONIOENCODING: "utf-8" };
+  if (import_node_fs3.default.existsSync(cjsFile)) {
+    if (meta.kind === "tesseract" || import_node_fs3.default.existsSync(import_node_path2.default.join(dir, "node_modules", "tesseract.js")) || meta.kind === "custom") {
+      return { kind: meta.kind === "tesseract" ? "tesseract" : "custom", command: process.execPath, args: [cjsFile], env: {}, solverDir: dir };
+    }
+  }
+  const py = findPython(run, env);
+  if (py && import_node_fs3.default.existsSync(pyFile)) {
+    const chk = run(py.cmd, [...py.prefix, pyFile, "--selftest"], { timeoutMs: 3e4, env: envWithDeps });
+    if (chk && chk.status === 0) {
+      return { kind: "ddddocr", command: py.cmd, args: [...py.prefix, pyFile], env: envWithDeps, solverDir: dir };
+    }
+  }
+  if (import_node_fs3.default.existsSync(cjsFile)) {
+    return { kind: "custom", command: process.execPath, args: [cjsFile], env: {}, solverDir: dir };
+  }
+  if (!allowInstall) {
+    throw new FatrisError("CAPTCHA_SOLVER_UNAVAILABLE", "验证码自动识别求解器尚未安装，且当前禁止自动安装(allowInstall=false)");
+  }
+  ensureDir(dir);
+  writeSolverFiles(dir);
+  let pyNow = py;
+  if (!pyNow) {
+    try {
+      if (tryInstallPython(logger)) pyNow = findPython(run, env);
+    } catch (e) {
+      pyNow = null;
+    }
+  }
+  if (pyNow) {
+    for (const mirror of pypiMirrors) {
+      logger?.info?.("captcha_solver_install", `正在自动安装验证码识别引擎 ddddocr（pip 镜像 ${mirror}），首次约需 1~3 分钟…`);
+      const pipArgs = [...pyNow.prefix, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "--quiet", "--target", pyDeps, "ddddocr", "-i", mirror];
+      let r = null;
+      try {
+        r = run(pyNow.cmd, pipArgs, { timeoutMs: 6e5, env });
+      } catch (e) {
+        r = null;
+      }
+      if (!r || r.status !== 0) {
+        try {
+          run(pyNow.cmd, [...pyNow.prefix, "-m", "ensurepip", "--upgrade"], { timeoutMs: 12e4, env });
+          r = run(pyNow.cmd, pipArgs, { timeoutMs: 6e5, env });
+        } catch (e) {
+        }
+      }
+      const chk = run(pyNow.cmd, [...pyNow.prefix, pyFile, "--selftest"], { timeoutMs: 6e4, env: envWithDeps });
+      if (chk && chk.status === 0) {
+        try {
+          import_node_fs3.default.writeFileSync(marker, JSON.stringify({ kind: "ddddocr", installedAt: (/* @__PURE__ */ new Date()).toISOString() }, null, 2));
+        } catch (e) {
+        }
+        logger?.info?.("captcha_solver_ready", "验证码识别引擎 ddddocr 已安装并就绪");
+        return { kind: "ddddocr", command: pyNow.cmd, args: [...pyNow.prefix, pyFile], env: envWithDeps, solverDir: dir };
+      }
+      logger?.warn?.("captcha_solver_install_failed", `ddddocr 安装失败(pip 镜像 ${mirror})，尝试下一个镜像/兜底引擎`);
+    }
+  } else {
+    logger?.warn?.("captcha_solver_python_missing", "未找到可用的 Python 3，改用 Node 兜底识别引擎 tesseract.js");
+  }
+  if (platform !== "win32" || true) {
+    const npmCmd = platform === "win32" ? "npm.cmd" : "npm";
+    for (const reg of npmMirrors) {
+      logger?.info?.("captcha_solver_install", `正在自动安装验证码兜底识别引擎 tesseract.js（npm 镜像 ${reg}）…`);
+      try {
+        const r = run(npmCmd, ["install", "--prefix", dir, "--registry", reg, "--no-audit", "--no-fund", "--ignore-scripts", "--loglevel=error", "tesseract.js"], { timeoutMs: 6e5, cwd: dir });
+        if (r && r.status === 0) {
+          const chk = run(process.execPath, [cjsFile, "--selftest"], { timeoutMs: 6e4, cwd: dir });
+          if (chk && chk.status === 0) {
+            try {
+              import_node_fs3.default.writeFileSync(marker, JSON.stringify({ kind: "tesseract", installedAt: (/* @__PURE__ */ new Date()).toISOString() }, null, 2));
+            } catch (e) {
+            }
+            logger?.info?.("captcha_solver_ready", "验证码识别兜底引擎 tesseract.js 已安装并就绪");
+            return { kind: "tesseract", command: process.execPath, args: [cjsFile], env: {}, solverDir: dir };
+          }
+        }
+      } catch (e) {
+      }
+    }
+  }
+  throw new FatrisError("CAPTCHA_SOLVER_UNAVAILABLE", "验证码自动识别引擎安装失败(ddddocr 与 tesseract.js 均不可用)；已暂停该账号，稍后重试或检查网络");
+}
+function runSolverProcess(solver, imageFile, timeoutMs = 6e4) {
   return new Promise((resolve, reject) => {
     let child;
     try {
-      child = (0, import_node_child_process.spawn)(command, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+      child = (0, import_node_child_process.spawn)(solver.command, [...solver.args || [], imageFile], {
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+        env: Object.assign({}, process.env, solver.env || {}),
+        cwd: solver.solverDir || void 0
+      });
     } catch (err2) {
-      reject(new FatrisError("CAPTCHA_SOLVER_FAILED", `无法启动本地识别命令：${err2.message}`, { cause: err2 }));
+      reject(new FatrisError("CAPTCHA_SOLVER_FAILED", `无法启动验证码求解器：${err2.message}`, { cause: err2 }));
       return;
     }
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (fn, value) => {
+    let stdout = "", stderr = "", settled = false;
+    const finish = (fn, v) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      fn(value);
+      fn(v);
     };
     const timer = setTimeout(() => {
       try {
         child.kill();
-      } catch {
+      } catch (e) {
       }
-      finish(reject, new FatrisError("CAPTCHA_SOLVER_TIMEOUT", `本地识别命令超时（${timeoutMs}ms）`));
+      finish(reject, new FatrisError("CAPTCHA_SOLVER_TIMEOUT", `验证码求解器超时（${timeoutMs}ms）`));
     }, timeoutMs);
     timer.unref?.();
     child.stdout.on("data", (d) => {
       stdout += d.toString("utf8");
-      if (stdout.length > 8192) stdout = stdout.slice(0, 8192);
+      if (stdout.length > 4096) stdout = stdout.slice(0, 4096);
     });
     child.stderr.on("data", (d) => {
       stderr += d.toString("utf8");
       if (stderr.length > 2048) stderr = stderr.slice(0, 2048);
     });
-    child.on("error", (err2) => finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `本地识别命令失败：${err2.message}`, { cause: err2 })));
+    child.on("error", (err2) => finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `验证码求解器启动失败：${err2.message}`, { cause: err2 })));
     child.on("close", (code) => {
       if (code === 0) finish(resolve, stdout);
-      else finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `本地识别命令退出码 ${code}`, { details: { exitCode: code } }));
+      else finish(reject, new FatrisError("CAPTCHA_SOLVER_FAILED", `验证码求解器退出码 ${code}${stderr ? "：" + stderr.trim().slice(0, 160) : ""}`, { details: { exitCode: code } }));
     });
   });
 }
-function createExternalStrategy({ endpoint, apiKeyEnv, allowExternalSolving = false, timeoutMs = 3e4, fetchImpl = fetch, env = process.env }) {
+function writeTempImage(challenge, solverDir) {
+  const tmpDir = import_node_path2.default.join(solverDir, "tmp");
+  ensureDir(tmpDir);
+  const file = import_node_path2.default.join(tmpDir, `captcha-${import_node_crypto2.default.randomBytes(8).toString("hex")}.${extensionForMime(challenge.mimeType || "image/png")}`);
+  import_node_fs3.default.writeFileSync(file, challenge.imageBytes, { mode: 384 });
+  return file;
+}
+function normalizeSolverAnswer(raw) {
+  const lines = String(raw || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  const answer = (lines[lines.length - 1] || "").replace(/\s+/g, "");
+  if (!answer) throw new FatrisError("CAPTCHA_SOLVER_EMPTY", "验证码识别器没有输出答案");
+  if (answer.length > 100) throw new FatrisError("CAPTCHA_ANSWER_INVALID", "验证码识别输出过长");
+  return answer;
+}
+function createAutoStrategy({ solverDir, logger = null, timeoutMs = 6e4, ensureFn = ensureCaptchaSolver, solveImpl = runSolverProcess, ...ensureOpts } = {}) {
   return {
-    name: "external",
+    name: "auto",
     async solve({ challenge }) {
-      if (!allowExternalSolving) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "外部验证码求解未显式启用");
-      if (!endpoint) throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "未配置外部验证码求解地址");
-      const apiKey = apiKeyEnv ? env[apiKeyEnv] : "";
-      let res;
+      let solver = null;
       try {
-        res = await fetchImpl(endpoint, {
-          method: "POST",
-          headers: { "content-type": "application/json", ...apiKey ? { authorization: `Bearer ${apiKey}` } : {} },
-          body: JSON.stringify({ imageDataUrl: challenge.imageDataUrl, captchaId: challenge.captchaId, prompt: challenge.prompt }),
-          signal: AbortSignal.timeout(timeoutMs)
-        });
+        solver = ensureFn({ solverDir, logger, ...ensureOpts });
       } catch (err2) {
-        throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", `外部求解请求失败：${err2.message}`, { cause: err2 });
+        if (err2 && err2.code) throw err2;
+        throw new FatrisError("CAPTCHA_SOLVER_UNAVAILABLE", `验证码求解器准备失败：${err2 && err2.message || err2}`, { cause: err2 });
       }
-      let body;
+      const file = writeTempImage(challenge, solverDir || solver.solverDir);
       try {
-        body = await res.json();
-      } catch {
-        throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", "外部求解返回不是 JSON");
+        const out = await solveImpl(solver, file, timeoutMs);
+        const answer = normalizeSolverAnswer(out);
+        logger?.info?.("captcha_auto_solved", "验证码自动识别完成", { engine: solver.kind, answerLength: answer.length });
+        return { captchaId: challenge.captchaId, captchaAnswer: answer };
+      } finally {
+        try {
+          import_node_fs3.default.rmSync(file, { force: true });
+        } catch (e) {
+        }
       }
-      if (!res.ok) throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", `外部求解返回 HTTP ${res.status}`);
-      const answer = body?.answer ?? body?.captchaAnswer;
-      if (typeof answer !== "string" || !answer.trim()) throw new FatrisError("CAPTCHA_EXTERNAL_FAILED", "外部求解没有返回 answer");
-      return { captchaId: challenge.captchaId, captchaAnswer: answer.trim() };
     }
   };
 }
+
+// src/v9/captcha/strategies.mjs
 function createDisabledStrategy() {
   return { name: "disabled", async solve() {
     throw new FatrisError("CAPTCHA_STRATEGY_DISABLED", "验证码兜底已禁用");
@@ -3241,7 +3675,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.10.0"),
+    version: String(raw.version || "1.11.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -3259,20 +3693,15 @@ function normalizeConfig(raw = {}) {
       extensionDir: String(raw.extensionDir || "")
     },
     captcha: {
-      mode: captchaMode,
+      // v1.11.0: 只有一个开关(自动识别)；求解器由脚本自动安装/调用
+      autoSolve: truthy(raw.captchaAutoSolve, true),
       maxAttempts: clampInt(raw.captchaMaxAttempts, 3, 1, 10),
       backoffBaseMs: clampInt(raw.captchaBackoffMs, 1500, 100, 6e4),
       maxBackoffMs: 15e3,
       pauseMs: clampInt(raw.captchaPauseMs, 3e5, 1e3, 864e5),
-      manualTimeoutMs: clampInt(raw.captchaManualTimeoutMs, 18e4, 5e3, 36e5),
       refreshBeforeRetry: true,
-      localCommand: String(raw.captchaCommand || ""),
-      localArgs: [],
-      localTimeoutMs: clampInt(raw.captchaLocalTimeoutMs, 45e3, 1e3, 6e5),
-      externalEndpoint: raw.captchaExternalUrl ? String(raw.captchaExternalUrl) : null,
-      externalApiKeyEnv: String(raw.captchaExternalKeyEnv || "FTS_CAPTCHA_API_KEY"),
-      allowExternalSolving: captchaMode === "external" && Boolean(raw.captchaExternalUrl),
-      externalTimeoutMs: clampInt(raw.captchaExternalTimeoutMs, 3e4, 1e3, 6e5)
+      solverDir: String(raw.captchaSolverDir || import_node_path6.default.join(root, SOLVER_DIR_NAME)),
+      solverTimeoutMs: clampInt(raw.captchaSolverTimeoutMs, 6e4, 5e3, 6e5)
     },
     browserTimeouts: {
       pageMs: clampInt(raw.browserPageTimeoutMs, 2e4, 1e3, 12e4),
@@ -3524,77 +3953,10 @@ async function ensureAccountPage(acct) {
     }
   }
 }
-function buildManualFileStrategy(acct) {
-  const timeoutMs = ctx.captcha.manualTimeoutMs;
-  const tty = Boolean(process.stdin.isTTY && process.stdout.isTTY) && process.env.FTS_CAPTCHA_FORCE_FILE !== "1";
-  const tmpDir = import_node_path6.default.join(ctx.root, "logs", "captcha");
-  if (tty) {
-    return createManualStrategy({ broker: null, tty: true, tmpDir, timeoutMs });
-  }
-  const suffix = `${acct.profile}-${acct.address.slice(2, 8)}`;
-  const inbox = import_node_path6.default.join(ctx.root, "logs", `captcha-answer-${suffix}.txt`);
-  const cancelFile = import_node_path6.default.join(ctx.root, "logs", `captcha-cancel-${suffix}.txt`);
-  return {
-    name: "manual-file",
-    async solve({ challenge }) {
-      const file = writeCaptchaTemp(challenge, tmpDir, "manual");
-      try {
-        try {
-          import_node_fs7.default.rmSync(inbox, { force: true });
-          import_node_fs7.default.rmSync(cancelFile, { force: true });
-        } catch {
-        }
-        ctx.logger.warn(
-          "captcha_manual_required",
-          `需要人工验证码（${challenge.prompt}）；图片已保存: ${file}；请将答案写入 ${inbox}（写 r 换图，写 q 暂停）。最多等待 ${Math.round(timeoutMs / 1e3)} 秒。答案文件会在读取后删除，不会写入日志。`
-        );
-        const deadline = Date.now() + timeoutMs;
-        while (Date.now() < deadline) {
-          if (import_node_fs7.default.existsSync(cancelFile)) {
-            try {
-              import_node_fs7.default.rmSync(cancelFile, { force: true });
-            } catch {
-            }
-            return { action: "cancel" };
-          }
-          let raw = null;
-          try {
-            raw = import_node_fs7.default.readFileSync(inbox, "utf8");
-          } catch {
-          }
-          if (raw !== null) {
-            try {
-              import_node_fs7.default.rmSync(inbox, { force: true });
-            } catch {
-            }
-            const text = String(raw).trim().slice(0, 200);
-            if (text.toLowerCase() === "r" || text.toLowerCase() === "refresh") return { action: "refresh" };
-            if (text.toLowerCase() === "q" || text.toLowerCase() === "cancel") return { action: "cancel" };
-            if (text) return { captchaId: challenge.captchaId, captchaAnswer: text };
-          }
-          await sleep(400);
-        }
-        throw new FatrisError("USER_CANCELLED", `等待人工验证码超时（${Math.round(timeoutMs / 1e3)} 秒），该账号本实例已暂停`);
-      } finally {
-        removeCaptchaTemp(file);
-        try {
-          import_node_fs7.default.rmSync(inbox, { force: true });
-          import_node_fs7.default.rmSync(cancelFile, { force: true });
-        } catch {
-        }
-      }
-    }
-  };
-}
 function captchaFor(acct) {
   if (acct.captchaManager) return acct.captchaManager;
-  const tmpDir = import_node_path6.default.join(ctx.root, "logs", "captcha");
   const config = { captcha: ctx.captcha };
-  let strategy;
-  if (ctx.captcha.mode === "manual") strategy = buildManualFileStrategy(acct);
-  else if (ctx.captcha.mode === "local-command") strategy = createLocalCommandStrategy({ command: ctx.captcha.localCommand, args: [], timeoutMs: ctx.captcha.localTimeoutMs, tmpDir, logger: ctx.logger });
-  else if (ctx.captcha.mode === "external") strategy = createExternalStrategy({ endpoint: ctx.captcha.externalEndpoint, apiKeyEnv: ctx.captcha.externalApiKeyEnv, allowExternalSolving: ctx.captcha.allowExternalSolving, timeoutMs: ctx.captcha.externalTimeoutMs });
-  else strategy = createDisabledStrategy();
+  const strategy = ctx.captcha.autoSolve ? createAutoStrategy({ solverDir: ctx.captcha.solverDir, logger: ctx.logger, timeoutMs: ctx.captcha.solverTimeoutMs }) : createDisabledStrategy();
   const manager = new CaptchaManager({
     config,
     logger: ctx.logger,
@@ -3688,17 +4050,24 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
     acct.client.captchaManager = captchaFor(acct);
   }
   let raw;
-  try {
-    raw = await acct.client.getPermit(roomNumber, { captchaManager: captchaFor(acct) });
-  } catch (err2) {
-    if (err2?.code === "CAPTCHA_PAUSED" || err2?.code === "USER_CANCELLED" || err2?.code === "CAPTCHA_STRATEGY_DISABLED" || err2?.code === "MANUAL_UNAVAILABLE") {
-      const snap = acct.captchaManager?.snapshot?.() || {};
-      acct.pausedUntil = Number(err2.pausedUntil || snap.pausedUntil) || Date.now() + ctx.captcha.pauseMs;
-      acct.pauseReason = err2.reason || snap.pauseReason || err2.code || "paused";
-      ctx.logger.warn("captcha_paused_account", `[${star.label}] 账号 ${addr.slice(0, 10)}… 验证码暂停约 ${Math.ceil((acct.pausedUntil - Date.now()) / 1e3)} 秒（原因 ${acct.pauseReason}）；不影响其他账号和其他星。`);
+  const runPermit = async () => {
+    try {
+      return await acct.client.getPermit(roomNumber, { captchaManager: captchaFor(acct) });
+    } catch (err2) {
+      if (err2?.code === "CAPTCHA_PAUSED" || err2?.code === "USER_CANCELLED" || err2?.code === "CAPTCHA_STRATEGY_DISABLED" || err2?.code === "MANUAL_UNAVAILABLE" || err2?.code === "CAPTCHA_SOLVER_UNAVAILABLE") {
+        const snap = acct.captchaManager?.snapshot?.() || {};
+        acct.pausedUntil = Number(err2.pausedUntil || snap.pausedUntil) || Date.now() + ctx.captcha.pauseMs;
+        acct.pauseReason = err2.reason || snap.pauseReason || err2.code || "paused";
+        ctx.logger.warn("captcha_paused_account", `[${star.label}] 账号 ${addr.slice(0, 10)}… 验证码暂停约 ${Math.ceil((acct.pausedUntil - Date.now()) / 1e3)} 秒（原因 ${acct.pauseReason}）；不影响其他账号和其他星。`);
+      }
+      throw err2;
     }
-    throw err2;
-  }
+  };
+  const prevLock = acct.lock || Promise.resolve();
+  const chained = prevLock.then(runPermit, runPermit);
+  acct.lock = chained.catch(() => {
+  });
+  raw = await chained;
   const valid = validatePermit(raw, { wallet: addr, room: roomNumber, expectedRound: exp, nowSec: Math.floor(Date.now() / 1e3) });
   return { profile: profileId, permit: valid.permit, signature: valid.signature };
 }
@@ -3807,8 +4176,8 @@ const MODE = process.argv[2] || 'run';
 const DRY_RUN = MODE === 'dry-run';
 const SELFTEST = MODE === 'selftest';
 // v1.7.1: 引擎日志版本与发行包版本统一，不再出现两套互不相同的版本号。
-// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.10.0。
-const APP_VERSION = process.env.FTS_APP_VERSION || '1.10.0';
+// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.11.0。
+const APP_VERSION = process.env.FTS_APP_VERSION || '1.11.0';
 const VERSION = APP_VERSION;
 // 提示文案里的启动命令: Windows 上应显示 .ps1 的写法
 const LAUNCH = process.env.FTS_LAUNCHER === 'ps1'
@@ -3877,14 +4246,26 @@ function cfgBool(v, dflt, name) {
 
 const ZERO_ADDR = '0x0000000000000000000000000000000000000000';
 
+// v1.11.0: 站点入口统一从 GAME_URL（主域名或域名下任意网页）推导；
+// 子币门户、市场页、许可 API 默认都跟随同一域名，不再需要用户逐个设置。
+function siteOriginOf(raw, fallback = 'https://fatris.fans') {
+  try { return new URL(String(raw)).origin; } catch (e) { return fallback; }
+}
+const SITE_ORIGIN = siteOriginOf(process.env.FTS_GAME_URL || userCfg.GAME_URL || 'https://fatris.fans/dapp/game');
+const SITE_IS_DEFAULT_ORIGIN = SITE_ORIGIN === 'https://fatris.fans';
+const DEFAULT_SITE_URL = (pathname, official) => SITE_IS_DEFAULT_ORIGIN ? official : SITE_ORIGIN + pathname;
+
 const CFG = {
   // v1.9.0: 官网主队列已切到 V9；旧 V8 地址 0xe2E7... 仍可只读，但不再是入场默认。
   // 如果旧 config.json 显式存了旧 QUEUE_ADDR，不会自动覆盖（迁移时请删除该字段或改成 V9 地址）。
+  // v1.11.0: SITE_DISCOVERY=true 时会从 GAME_URL 所在站点的 bundle 自动探测最新地址（见 discoverSiteConfig）。
   QUEUE_ADDR: process.env.FTS_QUEUE_ADDR || cfgStr(userCfg.QUEUE_ADDR, '0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E', 'QUEUE_ADDR'),
   RISK_CONTROL_ADDR: process.env.FTS_RISK_CONTROL_ADDR || cfgStr(userCfg.RISK_CONTROL_ADDR, '0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb', 'RISK_CONTROL_ADDR'),
   ENTRY_VERIFIER_ADDR: process.env.FTS_ENTRY_VERIFIER_ADDR || cfgStr(userCfg.ENTRY_VERIFIER_ADDR, '0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942', 'ENTRY_VERIFIER_ADDR'),
-  PERMIT_API_BASE: (process.env.FTS_PERMIT_API_BASE || cfgStr(userCfg.PERMIT_API_BASE, 'https://fatris.fans/api/entry-permit', 'PERMIT_API_BASE')).replace(/\/+$/, ''),
+  PERMIT_API_BASE: (process.env.FTS_PERMIT_API_BASE || cfgStr(userCfg.PERMIT_API_BASE, DEFAULT_SITE_URL('/api/entry-permit', 'https://fatris.fans/api/entry-permit'), 'PERMIT_API_BASE')).replace(/\/+$/, ''),
   USDT_ADDR: process.env.FTS_USDT_ADDR || cfgStr(userCfg.USDT_ADDR, '0x55d398326f99059fF775485246999027B3197955', 'USDT_ADDR'),
+  // FTS 母币（V9 中奖兑换报价 / FStar 门票用）；与 FSTAR_FTS_ADDR 指向同一个官方代币
+  FTS_TOKEN_ADDR: process.env.FTS_TOKEN_ADDR || cfgStr(userCfg.FTS_TOKEN_ADDR, '0xe27023ef180541ce8dce4f507c7914b1f59fd96c', 'FTS_TOKEN_ADDR'),
   // 老系统队列: 老额度 >= 阈值后在这里 formLP 组矿机，固定 100U(与额度多少无关)
   MINER_QUEUE_ADDR: process.env.FTS_MINER_QUEUE || cfgStr(userCfg.MINER_QUEUE_ADDR, '0x94DbcCFC460FA428755F0392ff282B83696B277d', 'MINER_QUEUE_ADDR'),
   // 矿机金库(新版 v8 / 老版)，用于领取矿机每日释放的 FTS
@@ -3980,17 +4361,27 @@ const CFG = {
   // 交易类型: auto=运行时探测链是否支持 EIP-1559 / 0=强制 Legacy / 2=强制 1559
   TX_TYPE: String(process.env.FTS_TX_TYPE || userCfg.TX_TYPE || 'auto').toLowerCase(),
   PRIORITY_MAX_GWEI: cfgNum(process.env.FTS_PRIORITY_GWEI ?? userCfg.PRIORITY_MAX_GWEI, 1.5, 'PRIORITY_MAX_GWEI'),
-  // v1.7.1 授权上限: 绝不再把"填 0"解释成"授权钱包全部 USDT 余额"。
-  // 按场数最多 APPROVE_MAX_ROUNDS 场，按 U 数最多 APPROVE_MAX_USD U，两者取更严的一个。
-  // USDT approve 不锁资金，减小额度只是减小 spender 可划走的上限，不是"资金占用"。
+  // v1.11.0 授权模式（默认 infinite）:
+  //   infinite = 有无限授权就给无限(MaxUint256)，一次授权长期可用；若代币/合约拒绝无限，自动回落 webpage 行为
+  //   webpage  = 跟随官网页面: V9 授权恰好 1 场票价；FStar 授权官网默认档位(10 场票价)
+  //   rounds / usd = 旧版有限额度（兼容保留，受 APPROVE_MAX_ROUNDS / APPROVE_MAX_USD 上限约束）
+  APPROVE_MODE: String(process.env.FTS_APPROVE_MODE || userCfg.APPROVE_MODE || 'infinite').toLowerCase(),
   APPROVE_USD: process.env.FTS_APPROVE_USD !== undefined || userCfg.APPROVE_USD !== undefined
     ? cfgNum(process.env.FTS_APPROVE_USD ?? userCfg.APPROVE_USD, 0, 'APPROVE_USD')
     : null,                                   // null = 自动按票价 × APPROVE_ROUNDS
   APPROVE_ROUNDS: cfgNum(process.env.FTS_APPROVE_ROUNDS ?? userCfg.APPROVE_ROUNDS, 1, 'APPROVE_ROUNDS'),
   APPROVE_MAX_ROUNDS: cfgNum(process.env.FTS_APPROVE_MAX_ROUNDS ?? userCfg.APPROVE_MAX_ROUNDS, 3, 'APPROVE_MAX_ROUNDS'),
   APPROVE_MAX_USD: cfgNum(process.env.FTS_APPROVE_MAX_USD ?? userCfg.APPROVE_MAX_USD, 100, 'APPROVE_MAX_USD'),
-  // 每日场次限制: 每天最多入场多少次。0=关闭(默认)。账号可在 wallets.json 里用
-  // DAILY_ENTRY_LIMIT 单独设(覆盖全局)。计数按本地日期，持久化到 entry-counter.json，重启不清零。
+  // FStar 官网默认授权档位是 10 场（选项: 1 场 / 10 场推荐 / 40 场 / 长期免授）；回落 webpage 时按官网默认 10 场
+  FSTAR_APPROVE_WEB_ROUNDS: cfgNum(process.env.FTS_FSTAR_APPROVE_WEB_ROUNDS ?? userCfg.FSTAR_APPROVE_WEB_ROUNDS, 10, 'FSTAR_APPROVE_WEB_ROUNDS'),
+  // 每日场次限制(v1.11.0 语义): 数值 0 就是 0 场(不允许入场)；"不限"必须用开关关闭限制(ENABLED=false)。
+  // 兼容旧配置: ENABLED 未显式设置时，旧版 DAILY_ENTRY_LIMIT>0 → 启用；旧版 0/缺省 → 关闭(不限)。
+  DAILY_ENTRY_LIMIT_ENABLED: (() => {
+    const raw = process.env.FTS_DAILY_ENTRY_LIMIT_ENABLED ?? userCfg.DAILY_ENTRY_LIMIT_ENABLED;
+    if (raw !== undefined && raw !== null && raw !== '') return cfgBool(raw, false, 'DAILY_ENTRY_LIMIT_ENABLED');
+    const legacy = Number(process.env.FTS_DAILY_ENTRY_LIMIT ?? userCfg.DAILY_ENTRY_LIMIT ?? 0);
+    return legacy > 0;
+  })(),
   DAILY_ENTRY_LIMIT: cfgNum(process.env.FTS_DAILY_ENTRY_LIMIT ?? userCfg.DAILY_ENTRY_LIMIT, 0, 'DAILY_ENTRY_LIMIT'),
   // 中奖后是否自动领取矿机额度(claimWin)。中奖与否由 Chainlink VRF 随机决定，脚本无法干预。
   CLAIM_WIN: (() => {
@@ -4056,9 +4447,13 @@ const CFG = {
     if (raw === undefined || raw === null || raw === '') return true;
     return !(raw === false || raw === 0 || raw === '0' || raw === 'false' || raw === 'off');
   })(),
-  // 游戏网址: 用于从网页自动探测最新合约地址(网页换合约时无需改代码)
-  GAME_URL: cfgStr(process.env.FTS_GAME_URL ?? userCfg.GAME_URL, 'https://fatris.fans/dapp/game', 'GAME_URL'),
-  MARKET_URL: cfgStr(process.env.FTS_MARKET_URL ?? userCfg.MARKET_URL, 'https://fatris.fans/dapp/market', 'MARKET_URL'),
+  // 游戏网址: 主域名或域名下任意网页都可以（如 https://fatris.fans/ 或 .../dapp/game 或 .../fstar/）。
+  // 市场页、子币门户、子母币合约与入场许可 API 都从它自动探测（v1.11.0: SITE_DISCOVERY）。
+  GAME_URL: cfgStr(process.env.FTS_GAME_URL ?? userCfg.GAME_URL, DEFAULT_SITE_URL('/dapp/game', 'https://fatris.fans/dapp/game'), 'GAME_URL'),
+  MARKET_URL: cfgStr(process.env.FTS_MARKET_URL ?? userCfg.MARKET_URL, DEFAULT_SITE_URL('/dapp/market', 'https://fatris.fans/dapp/market'), 'MARKET_URL'),
+  // v1.11.0: 默认开启站点自动探测：启动/--probe 时从 GAME_URL 推导同域的子母币合约、市场合约与许可 API。
+  // 探测失败或链上校验不过时回落到内置/配置值，不会阻断运行。设 false 则只用固定配置。
+  SITE_DISCOVERY: cfgBool(process.env.FTS_SITE_DISCOVERY ?? userCfg.SITE_DISCOVERY, true, 'SITE_DISCOVERY'),
   // v1.7.1: 网页合约自动同步默认关闭。上游页面被污染时曾可把任意地址写回 config.json
   // 并被当成 USDT approve 的 spender，因此改为"默认只用 config.json 里的固定地址"。
   WEB_AUTO_SYNC: (() => {
@@ -4129,9 +4524,10 @@ const CFG = {
     }
     return !(raw === false || raw === 0 || raw === 'false' || raw === 'off');
   })(),
-  // donor 账号转入后自身至少保留的 USDT / BNB，避免把富余账号抽干
+  // donor 账号转入后自身至少保留的 USDT / BNB / FTS，避免把富余账号抽干
   FLEX_DONOR_KEEP_USDT: cfgNum(process.env.FTS_FLEX_KEEP_USDT ?? userCfg.FLEX_DONOR_KEEP_USDT, 20, 'FLEX_DONOR_KEEP_USDT'),
   FLEX_DONOR_KEEP_BNB: cfgNum(process.env.FTS_FLEX_KEEP_BNB ?? userCfg.FLEX_DONOR_KEEP_BNB, 0.01, 'FLEX_DONOR_KEEP_BNB'),
+  FLEX_DONOR_KEEP_FTS: cfgNum(process.env.FTS_FLEX_KEEP_FTS ?? userCfg.FLEX_DONOR_KEEP_FTS, 0, 'FLEX_DONOR_KEEP_FTS'),
 
   // ---- v1.9.0: 受管浏览器自动化（全部由同一份系统脚本管理，不再需要另装 Playwright/CLI） ----
   BROWSER_AUTO: cfgBool(process.env.FTS_BROWSER_AUTO ?? userCfg.BROWSER_AUTO, true, 'BROWSER_AUTO'),
@@ -4145,29 +4541,42 @@ const CFG = {
   BROWSER_LAUNCH_TIMEOUT_MS: cfgNum(process.env.FTS_BROWSER_LAUNCH_TIMEOUT_MS ?? userCfg.BROWSER_LAUNCH_TIMEOUT_MS, 45000, 'BROWSER_LAUNCH_TIMEOUT_MS'),
   EXTENSION_MODE: String(process.env.FTS_EXTENSION_MODE ?? userCfg.EXTENSION_MODE ?? 'auto').toLowerCase(),
   EXTENSION_DIR: cfgStr(process.env.FTS_EXTENSION_DIR ?? userCfg.EXTENSION_DIR, '', 'EXTENSION_DIR'),
-  // ---- 验证码有界兜底（默认人工；答案只在内存/临时文件中，不写日志） ----
-  CAPTCHA_MODE: String(process.env.FTS_CAPTCHA_MODE ?? userCfg.CAPTCHA_MODE ?? 'manual').toLowerCase(),
+  // ---- 验证码自动识别（v1.11.0: 设置里只有一个开关 CAPTCHA_AUTO_SOLVE；求解器由脚本自动安装与调用） ----
+  // 开启: 遇到官方 CAPTCHA_REQUIRED 时自动安装/调用 OCR 求解器(ddddocr 优先, tesseract.js 兜底)，有界重试(见 CAPTCHA_MAX_ATTEMPTS/PAUSE_MS/BACKOFF_MS)。
+  // 关闭: 不识别，遇到验证码直接暂停该账号(有界，不绕过官方校验)。
+  CAPTCHA_AUTO_SOLVE: (() => {
+    const raw = process.env.FTS_CAPTCHA_AUTO_SOLVE ?? userCfg.CAPTCHA_AUTO_SOLVE;
+    if (raw !== undefined && raw !== null && raw !== '') return cfgBool(raw, true, 'CAPTCHA_AUTO_SOLVE');
+    // 兼容旧配置: CAPTCHA_MODE=disabled 视为关闭；其余旧模式(manual/local-command/external)统一迁移为自动识别
+    return String(userCfg.CAPTCHA_MODE || '').toLowerCase() !== 'disabled';
+  })(),
   CAPTCHA_MAX_ATTEMPTS: cfgNum(process.env.FTS_CAPTCHA_MAX_ATTEMPTS ?? userCfg.CAPTCHA_MAX_ATTEMPTS, 3, 'CAPTCHA_MAX_ATTEMPTS'),
   CAPTCHA_PAUSE_MS: cfgNum(process.env.FTS_CAPTCHA_PAUSE_MS ?? userCfg.CAPTCHA_PAUSE_MS, 300000, 'CAPTCHA_PAUSE_MS'),
   CAPTCHA_BACKOFF_MS: cfgNum(process.env.FTS_CAPTCHA_BACKOFF_MS ?? userCfg.CAPTCHA_BACKOFF_MS, 1500, 'CAPTCHA_BACKOFF_MS'),
-  CAPTCHA_COMMAND: cfgStr(process.env.FTS_CAPTCHA_COMMAND ?? userCfg.CAPTCHA_COMMAND, '', 'CAPTCHA_COMMAND'),
-  CAPTCHA_EXTERNAL_URL: cfgStr(process.env.FTS_CAPTCHA_EXTERNAL_URL ?? userCfg.CAPTCHA_EXTERNAL_URL, '', 'CAPTCHA_EXTERNAL_URL'),
-  CAPTCHA_EXTERNAL_KEY_ENV: cfgStr(process.env.FTS_CAPTCHA_EXTERNAL_KEY_ENV ?? userCfg.CAPTCHA_EXTERNAL_KEY_ENV, 'FTS_CAPTCHA_API_KEY', 'CAPTCHA_EXTERNAL_KEY_ENV'),
-  CAPTCHA_MANUAL_TIMEOUT_MS: cfgNum(process.env.FTS_CAPTCHA_MANUAL_TIMEOUT_MS ?? userCfg.CAPTCHA_MANUAL_TIMEOUT_MS, 180000, 'CAPTCHA_MANUAL_TIMEOUT_MS'),
 
   // ---- v1.9.0: 子币 FStar（FTS STAR 星辰计划，2026-12-16 已上线） ----
-  // 与 V9 共用浏览器/环境/错峰/验证码/抢位区间和延迟；房间、许可 API 与队列地址独立。
+  // 与 V9 共用浏览器/环境/错峰/验证码/抢位区间/领取/灵活资金；子币门户、合约与许可 API 从 GAME_URL 自动探测(v1.11.0)。
   FSTAR_ENABLED: cfgBool(process.env.FTS_FSTAR_ENABLED ?? userCfg.FSTAR_ENABLED, true, 'FSTAR_ENABLED'),
   FSTAR_ROOMS: (process.env.FTS_FSTAR_ROOMS
     ? process.env.FTS_FSTAR_ROOMS.split(',').map(s => Number(s.trim()))
     : cfgArr(userCfg.FSTAR_ROOMS, [0, 1, 2], 'FSTAR_ROOMS').map(Number)).filter((n, i, a) => Number.isInteger(n) && n >= 0 && n <= 5 && a.indexOf(n) === i),
   FSTAR_QUEUE_ADDR: process.env.FTS_FSTAR_QUEUE_ADDR || cfgStr(userCfg.FSTAR_QUEUE_ADDR, '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1', 'FSTAR_QUEUE_ADDR'),
   FSTAR_FTS_ADDR: process.env.FTS_FSTAR_FTS_ADDR || cfgStr(userCfg.FSTAR_FTS_ADDR, '0xe27023ef180541ce8dce4f507c7914b1f59fd96c', 'FSTAR_FTS_ADDR'),
+  FSTAR_TOKEN_ADDR: process.env.FTS_FSTAR_TOKEN_ADDR || cfgStr(userCfg.FSTAR_TOKEN_ADDR, '0x18Be8c701892391CBEefaf5eC42f9a0a2126Fc71', 'FSTAR_TOKEN_ADDR'),
   FSTAR_RISK_CONTROL_ADDR: process.env.FTS_FSTAR_RISK_CONTROL_ADDR || cfgStr(userCfg.FSTAR_RISK_CONTROL_ADDR, '0x464Fd584B5adfCf8D6B65bAA23A4e54DFd98c090', 'FSTAR_RISK_CONTROL_ADDR'),
   FSTAR_ENTRY_VERIFIER_ADDR: process.env.FTS_FSTAR_ENTRY_VERIFIER_ADDR || cfgStr(userCfg.FSTAR_ENTRY_VERIFIER_ADDR, '0x3a73A2e9c9aBa9579F49e3B1D600Ed4a2bffbE40', 'FSTAR_ENTRY_VERIFIER_ADDR'),
-  FSTAR_API_BASE: (process.env.FTS_FSTAR_API_BASE || cfgStr(userCfg.FSTAR_API_BASE, 'https://fatris.fans/api/fstar-permit', 'FSTAR_API_BASE')).replace(/\/+$/, ''),
-  FSTAR_GAME_URL: process.env.FTS_FSTAR_GAME_URL || cfgStr(userCfg.FSTAR_GAME_URL, 'https://fatris.fans/fstar/', 'FSTAR_GAME_URL'),
-  FSTAR_DAILY_ENTRY_LIMIT: cfgNum(process.env.FTS_FSTAR_DAILY_ENTRY_LIMIT ?? userCfg.FSTAR_DAILY_ENTRY_LIMIT, 0, 'FSTAR_DAILY_ENTRY_LIMIT')
+  FSTAR_API_BASE: (process.env.FTS_FSTAR_API_BASE || cfgStr(userCfg.FSTAR_API_BASE, DEFAULT_SITE_URL('/api/fstar-permit', 'https://fatris.fans/api/fstar-permit'), 'FSTAR_API_BASE')).replace(/\/+$/, ''),
+  FSTAR_GAME_URL: process.env.FTS_FSTAR_GAME_URL || cfgStr(userCfg.FSTAR_GAME_URL, DEFAULT_SITE_URL('/fstar/', 'https://fatris.fans/fstar/'), 'FSTAR_GAME_URL'),
+  // 每日场次限制(与 V9 同一套新语义): ENABLED=false 才是"不限"；ENABLED=true 时数值 0 就是 0 场
+  FSTAR_DAILY_ENTRY_LIMIT_ENABLED: (() => {
+    const raw = process.env.FTS_FSTAR_DAILY_ENTRY_LIMIT_ENABLED ?? userCfg.FSTAR_DAILY_ENTRY_LIMIT_ENABLED;
+    if (raw !== undefined && raw !== null && raw !== '') return cfgBool(raw, false, 'FSTAR_DAILY_ENTRY_LIMIT_ENABLED');
+    const legacy = Number(process.env.FTS_FSTAR_DAILY_ENTRY_LIMIT ?? userCfg.FSTAR_DAILY_ENTRY_LIMIT ?? 0);
+    return legacy > 0;
+  })(),
+  FSTAR_DAILY_ENTRY_LIMIT: cfgNum(process.env.FTS_FSTAR_DAILY_ENTRY_LIMIT ?? userCfg.FSTAR_DAILY_ENTRY_LIMIT, 0, 'FSTAR_DAILY_ENTRY_LIMIT'),
+  // 中奖 claimWin 的最小输出滑点(与官网默认一致 300 bps = 3%)
+  CLAIM_WIN_SLIPPAGE_BPS: cfgNum(process.env.FTS_CLAIM_WIN_SLIPPAGE_BPS ?? userCfg.CLAIM_WIN_SLIPPAGE_BPS, 300, 'CLAIM_WIN_SLIPPAGE_BPS')
 };
 
 // ---------------- 配置自检 ----------------
@@ -4203,6 +4612,15 @@ function validateCfg() {
     CFG.CLAIM_INTERVAL_MS = 5000;
   }
   if (!['auto', '0', '2'].includes(CFG.TX_TYPE)) { p.push(`TX_TYPE 只能是 auto/0/2，当前 "${CFG.TX_TYPE}"，已改为 auto`); CFG.TX_TYPE = 'auto'; }
+  // v1.11.0 授权模式: infinite(默认) / webpage / rounds / usd
+  // 缺字段时静默补默认值(与 APPROVE_MAX_ROUNDS 同一约定)，只有显式配错才提示
+  if (CFG.APPROVE_MODE === undefined) CFG.APPROVE_MODE = 'infinite';
+  else if (!['infinite', 'webpage', 'rounds', 'usd'].includes(CFG.APPROVE_MODE)) {
+    p.push(`APPROVE_MODE 只能是 infinite/webpage/rounds/usd，当前 "${CFG.APPROVE_MODE}"，已改为 infinite`);
+    CFG.APPROVE_MODE = 'infinite';
+  }
+  if (!Number.isFinite(CFG.FSTAR_APPROVE_WEB_ROUNDS) || CFG.FSTAR_APPROVE_WEB_ROUNDS < 1) CFG.FSTAR_APPROVE_WEB_ROUNDS = 10;
+  CFG.FSTAR_APPROVE_WEB_ROUNDS = Math.min(100, Math.floor(CFG.FSTAR_APPROVE_WEB_ROUNDS));
   if (CFG.APPROVE_ROUNDS < 1) { p.push('APPROVE_ROUNDS 必须 >=1，已改为 1'); CFG.APPROVE_ROUNDS = 1; }
   // v1.7.1 授权上限: 缺字段时静默补默认值(CFG 构造已有兜底)，只有显式配错才提示。
   // 老配置升级、以及只注入部分字段的单测桩都不会被无意义告警刷屏。
@@ -4289,11 +4707,8 @@ function validateCfg() {
     p.push(`EXTENSION_MODE 只能是 auto/on/off，当前 "${CFG.EXTENSION_MODE}"，已改为 auto`);
     CFG.EXTENSION_MODE = 'auto';
   }
-  if (CFG.CAPTCHA_MODE === undefined) CFG.CAPTCHA_MODE = 'manual';
-  else if (!['manual', 'local-command', 'external', 'disabled'].includes(CFG.CAPTCHA_MODE)) {
-    p.push(`CAPTCHA_MODE 只能是 manual/local-command/external/disabled，当前 "${CFG.CAPTCHA_MODE}"，已改为 manual`);
-    CFG.CAPTCHA_MODE = 'manual';
-  }
+  // v1.11.0: 验证码只有一个开关(自动识别)；求解器由脚本自动安装/调用
+  if (CFG.CAPTCHA_AUTO_SOLVE === undefined) CFG.CAPTCHA_AUTO_SOLVE = true;
   if (CFG.CAPTCHA_MAX_ATTEMPTS === undefined) CFG.CAPTCHA_MAX_ATTEMPTS = 3;
   else if (!Number.isInteger(CFG.CAPTCHA_MAX_ATTEMPTS) || CFG.CAPTCHA_MAX_ATTEMPTS < 1 || CFG.CAPTCHA_MAX_ATTEMPTS > 10) {
     const fixed = Number.isFinite(CFG.CAPTCHA_MAX_ATTEMPTS) ? Math.min(10, Math.max(1, Math.floor(CFG.CAPTCHA_MAX_ATTEMPTS))) : 3;
@@ -4324,6 +4739,20 @@ function validateCfg() {
     const fixed = Number.isFinite(CFG.FSTAR_DAILY_ENTRY_LIMIT) ? Math.max(0, Math.floor(CFG.FSTAR_DAILY_ENTRY_LIMIT)) : 0;
     p.push(`FSTAR_DAILY_ENTRY_LIMIT(${CFG.FSTAR_DAILY_ENTRY_LIMIT}) 应为非负整数，已改为 ${fixed}`);
     CFG.FSTAR_DAILY_ENTRY_LIMIT = fixed;
+  }
+  // v1.11.0 每日场次: ENABLED=false 才是不限；ENABLED=true 时数值 0 合法(就是 0 场)
+  if (CFG.DAILY_ENTRY_LIMIT_ENABLED === undefined) CFG.DAILY_ENTRY_LIMIT_ENABLED = false;
+  if (CFG.DAILY_ENTRY_LIMIT === undefined) CFG.DAILY_ENTRY_LIMIT = 0;
+  else if (!Number.isInteger(CFG.DAILY_ENTRY_LIMIT) || CFG.DAILY_ENTRY_LIMIT < 0) {
+    const fixed = Number.isFinite(CFG.DAILY_ENTRY_LIMIT) ? Math.max(0, Math.floor(CFG.DAILY_ENTRY_LIMIT)) : 0;
+    p.push(`DAILY_ENTRY_LIMIT(${CFG.DAILY_ENTRY_LIMIT}) 应为非负整数，已改为 ${fixed}`);
+    CFG.DAILY_ENTRY_LIMIT = fixed;
+  }
+  if (CFG.FSTAR_DAILY_ENTRY_LIMIT_ENABLED === undefined) CFG.FSTAR_DAILY_ENTRY_LIMIT_ENABLED = false;
+  if (CFG.CLAIM_WIN_SLIPPAGE_BPS === undefined) CFG.CLAIM_WIN_SLIPPAGE_BPS = 300;
+  else if (!Number.isFinite(CFG.CLAIM_WIN_SLIPPAGE_BPS) || CFG.CLAIM_WIN_SLIPPAGE_BPS < 0 || CFG.CLAIM_WIN_SLIPPAGE_BPS > 5000) {
+    p.push(`CLAIM_WIN_SLIPPAGE_BPS(${CFG.CLAIM_WIN_SLIPPAGE_BPS}) 超出 0~5000，已改为 300`);
+    CFG.CLAIM_WIN_SLIPPAGE_BPS = 300;
   }
   return p.concat(cfgProblems);
 }
@@ -4510,6 +4939,9 @@ const QUEUE_ABI = [
   'function claimRefundAndAirdrop(uint8 room, uint256 roundIndex)',
   'function claimRefundOnly(uint8 room, uint256 roundIndex)',
   'function claimWin(uint8 room, uint256 roundId, uint256 minFtsOut)',
+  // v1.11.0: claimWin 最小输出(官网同款): winClaimFloorFts(room) 协议下限 / router().getAmountsOut(USDT→FTS) 报价
+  'function winClaimFloorFts(uint8 room) view returns (uint256)',
+  'function router() view returns (address)',
   'function formLP(uint8 room)',
   'function pendingQuotaUsd(address) view returns (uint256)',
   'function quotaMigrated(address) view returns (bool)',
@@ -4537,13 +4969,28 @@ const FSTAR_QUEUE_ABI = [
   'function claimRefundOnly(uint8 room, uint256 roundId)',
   'function claimRefundAndAirdrop(uint8 room, uint256 roundId)',
   'function claimWin(uint8 room, uint256 roundId, uint256 minFstarBought)',
-  'function roundCount(uint8 room) view returns (uint256)'
+  'function roundCount(uint8 room) view returns (uint256)',
+  // v1.11.0: 中奖 claimWin 最小输出(官网同款: buybackBps → router.getAmountsOut(FTS→FSTAR) 减滑点)
+  'function buybackBps() view returns (uint256)',
+  'function router() view returns (address)'
+];
+// DEX 路由(官网 claimWin 报价用): PancakeSwap V2 Router getAmountsOut
+const ROUTER_ABI = [
+  'function getAmountsOut(uint256 amountIn, address[] path) view returns (uint256[] amounts)'
+];
+// v1.11.0: FStar 官网推荐关系适配器(与 V9 队列 referrerOfV2 读同一份链上绑定关系)
+const FSTAR_REFERRAL_ADAPTER_ADDR = '0x61773098E9aF2e1a979bF30eCf83dB2915BC48c6';
+const REFERRAL_ADAPTER_ABI = [
+  'function referrerOf(address user) view returns (address)',
+  'function directCountOf(address user) view returns (uint256)'
 ];
 const FSTAR_RISK_ABI = ['function circuitTripped() view returns (bool)'];
 const FSTAR_ERC20_ABI = [
   'function balanceOf(address) view returns (uint256)',
   'function allowance(address owner, address spender) view returns (uint256)',
   'function approve(address spender, uint256 amount) returns (bool)',
+  // v1.11.0: 灵活资金决策 FTS 凑单(tryFlexTopUp 从富余账号转 FTS 给缺门票的账号)需要 transfer
+  'function transfer(address to, uint256 amount) returns (bool)',
   'function decimals() view returns (uint8)'
 ];
 // 矿机金库: 新版(v8)按档位释放，pendingOf 为当前可领总额
@@ -4941,14 +5388,63 @@ function bind(inst, provider, node) {
   inst.legacyMining = new ethers.Contract(CFG.LEGACY_MINING_ADDR, MINING_LEGACY_ABI, inst.wallet);
 }
 
-// 推荐人解析: 配置里没填/填 0 时，读链上 referrerOfV2(已绑定的推荐关系)自动补全
+// ---------------- 推荐人解析(v1.11.0 对齐官网 uC()) ----------------
+// 官网解析顺序: ① V9 队列 referrerOfV2；② 官方绑定 API /api/game-stats/bindings/user/<地址>；
+// ③ 调用方给的兜底推荐人。FStar 门户用 referralAdapter.referrerOf 读同一份链上关系，这里作为链上第二来源。
+// 之前脚本只读 ①: 在官网用签名绑定过(V2 绑定)、但链上还没写入的账号会被误判成"无推荐人"。
+function _nonZeroAddr(r) {
+  const s = String(r || '');
+  return (/^0x[a-fA-F0-9]{40}$/.test(s) && s.toLowerCase() !== ZERO_ADDR) ? s : '';
+}
+async function fetchBindingReferrer(addr) {
+  try {
+    const url = SITE_ORIGIN + '/api/game-stats/bindings/user/' + encodeURIComponent(addr);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) { } }, 12000);
+    try {
+      const res = await fetch(url, { signal: ctrl.signal, headers: { accept: 'application/json' } });
+      if (!res.ok) return '';
+      const d = await res.json();
+      if (d && d.bound && typeof d.referrer === 'string' && /^0x[a-fA-F0-9]{40}$/.test(d.referrer) && d.referrer.toLowerCase() !== addr.toLowerCase()) return d.referrer;
+    } finally { clearTimeout(timer); }
+  } catch (e) { }
+  return '';
+}
+async function detectReferrerViaRpc(addr, rpcCall) {
+  try { const r = _nonZeroAddr(await rpcCall(p => queueOf(p).referrerOfV2(addr))); if (r) return r; } catch (e) { }
+  try { const r = _nonZeroAddr(await rpcCall(p => referralAdapterOf(p).referrerOf(addr))); if (r) return r; } catch (e) { }
+  return '';
+}
+// 链上(V9 referrerOfV2 → FStar referralAdapter) → 官网绑定 API；找不到返回 ''。
+async function detectReferrerFor(addr, opts = {}) {
+  if (!/^0x[a-fA-F0-9]{40}$/.test(String(addr || ''))) return '';
+  let r = '';
+  if (typeof opts.rpcCall === 'function') {
+    r = await detectReferrerViaRpc(addr, opts.rpcCall);
+  } else {
+    // 向导/管理命令模式: 临时建轻量 provider 依次尝试前几个节点(与运行期节点池同一份 HTTP_POOL)
+    const urls = (CFG.HTTP_POOL || []).slice(0, 4);
+    for (const u of urls) {
+      let p = null;
+      try {
+        p = opts.ProviderClass ? new opts.ProviderClass(u, CFG.CHAIN_ID, { staticNetwork: true }) : new ethers.JsonRpcProvider(u, CFG.CHAIN_ID, { staticNetwork: true });
+        r = await withTimeout(detectReferrerViaRpc(addr, fn => fn(p)), 9000, 'referrer');
+      } catch (e) { r = ''; }
+      try { if (p && typeof p.destroy === 'function') p.destroy(); } catch (e) { }
+      if (r) break;
+    }
+  }
+  if (r) return r;
+  return await fetchBindingReferrer(addr);
+}
+// 推荐人解析: 配置里没填/填 0 时，自动识别已绑定的推荐人(链上 → 官网绑定 API)
 async function resolveReferrer(inst) {
   if (inst.referrer && inst.referrer.toLowerCase() !== ZERO_ADDR) return inst.referrer;
   try {
-    const r = await mgr.rpc(p => queueOf(p).referrerOfV2(inst.address), null, inst.node);
+    const r = await detectReferrerFor(inst.address, { rpcCall: fn => mgr.rpc(fn, '推荐人', inst.node) });
     if (r && r.toLowerCase() !== ZERO_ADDR) {
       inst.referrer = r;
-      info(inst.address, `推荐人自动识别成功: ${r}（来自链上绑定关系）`);
+      info(inst.address, `推荐人自动识别成功: ${r}（来自链上/官网绑定关系）`);
       return r;
     }
   } catch (e) {
@@ -5240,14 +5736,18 @@ function flexRelease(addr, wei) { const k = addr.toLowerCase(); const v = (flexR
 async function pickFlexDonor(inst, asset, shortWei) {
   const keep = asset === 'bnb'
     ? ethers.parseEther(String(CFG.FLEX_DONOR_KEEP_BNB))
-    : ethers.parseUnits(String(CFG.FLEX_DONOR_KEEP_USDT), 18);
+    : asset === 'fts'
+      ? ethers.parseUnits(String(CFG.FLEX_DONOR_KEEP_FTS || 0), 18)
+      : ethers.parseUnits(String(CFG.FLEX_DONOR_KEEP_USDT), 18);
   let best = null, bestSlack = 0n;
   for (const d of (typeof instances !== 'undefined' ? instances : [])) {
     if (!d || String(d.address).toLowerCase() === String(inst.address).toLowerCase()) continue;
     try {
       const bal = asset === 'bnb'
         ? await mgr.rpc(p => p.getBalance(d.address), null, d.node)
-        : await mgr.rpc(p => usdtOf(p).balanceOf(d.address), null, d.node);
+        : asset === 'fts'
+          ? await mgr.rpc(p => ftsTokenOf(p).balanceOf(d.address), null, d.node)
+          : await mgr.rpc(p => usdtOf(p).balanceOf(d.address), null, d.node);
       const reserved = flexReserved.get(String(d.address).toLowerCase()) || 0n;
       // 可用 = 余额 - 保留额 - 已预留 - 本次缺口(保证 donor 自己还留得下 keep)
       const slack = bal - keep - reserved;
@@ -5284,19 +5784,22 @@ function flexThrottled(inst, asset) {
   if (flexLastTry.size > 2000) { const t = now - 300000; for (const [kk, vv] of flexLastTry) if (vv < t) flexLastTry.delete(kk); }
   return false;
 }
-async function tryFlexTopUp(inst, needUsdtWei, needGasWei) {
+async function tryFlexTopUp(inst, needUsdtWei, needGasWei, needFtsWei = 0n) {
   if (!CFG.FLEX_ENABLED || DRY_RUN) return;
   const needGas = needGasWei || 0n;
   const needUsdt = needUsdtWei || 0n;
-  // 两个方向分别节流: 缺 USDT 和缺 BNB 是独立事件
+  const needFts = needFtsWei || 0n;
+  // 三个方向分别节流: 缺 USDT / 缺 BNB / 缺 FTS 是独立事件
   const allowGas = CFG.FLEX_GAS_POOLING && needGas > 0n && !flexThrottled(inst, 'bnb');
   const allowUsdt = CFG.FLEX_FUND_AGGREGATION && needUsdt > 0n && !flexThrottled(inst, 'usdt');
-  if (!allowGas && !allowUsdt) return;
-  let bnbBal = 0n, usdtBal = 0n;
+  const allowFts = CFG.FLEX_FUND_AGGREGATION && needFts > 0n && !flexThrottled(inst, 'fts');
+  if (!allowGas && !allowUsdt && !allowFts) return;
+  let bnbBal = 0n, usdtBal = 0n, ftsBal = 0n;
   try {
-    [bnbBal, usdtBal] = await Promise.all([
+    [bnbBal, usdtBal, ftsBal] = await Promise.all([
       mgr.rpc(p => p.getBalance(inst.address), null, inst.node),
-      needUsdt > 0n ? mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node) : Promise.resolve(0n)
+      needUsdt > 0n ? mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node) : Promise.resolve(0n),
+      needFts > 0n ? mgr.rpc(p => ftsTokenOf(p).balanceOf(inst.address), null, inst.node) : Promise.resolve(0n)
     ]);
   } catch (e) { return; }
   // 1) gas 匀开: 本账号 BNB 不足以发交易 -> 找 BNB 富余的 donor 转入差额
@@ -5331,6 +5834,18 @@ async function tryFlexTopUp(inst, needUsdtWei, needGasWei) {
       flexRelease(donor.inst.address, short);
       if (!okSend) warnOnce(inst.address, '[灵活决策] USDT 转账广播失败，本轮可能仍不足，下轮重试', 60000);
     } else warnOnce(inst.address, '[灵活决策] 需凑 USDT 但无单账号富余可匀出(或均不足)', 120000);
+  }
+  // 3) v1.11.0 FTS 凑单(子币 FStar 门票): 打子币缺 FTS 时同样从富余账号转入差额
+  if (allowFts && ftsBal < needFts) {
+    const short = needFts - ftsBal;
+    const donor = await pickFlexDonor(inst, 'fts', short);
+    if (donor) {
+      flexReserve(donor.inst.address, short);
+      info(inst.address, `[灵活决策] FTS 不足(${ethers.formatUnits(ftsBal, 18)})，从 ${donor.inst.address} 凑 ${ethers.formatUnits(short, 18)} FTS`);
+      const okSend = await sendTx(donor.inst, { label: `[灵活决策] 转 FTS 给 ${inst.address}`, contract: donor.inst.ftsToken, method: 'transfer', args: [inst.address, short] });
+      flexRelease(donor.inst.address, short);
+      if (!okSend) warnOnce(inst.address, '[灵活决策] FTS 转账广播失败，本轮可能仍不足，下轮重试', 60000);
+    } else warnOnce(inst.address, '[灵活决策] 需凑 FTS 但无单账号富余可匀出(或均不足)', 120000);
   }
 }
 
@@ -5368,6 +5883,71 @@ function computeApproveTarget(ticketPrice, bal, cfg, parseUnits) {
   if (target > bal) target = bal;
   if (!(target > 0n)) return null;
   return { target, note: note.join('；') };
+}
+
+// v1.11.0: 授权计划(纯函数，便于测试)。
+//   infinite(默认): MaxUint256 无限授权 —— 一次授权尽可能多、长期有效
+//   webpage       : 跟随官网页面 —— V9 授权恰好 1 场票价；FStar 官网默认档位(FSTAR_APPROVE_WEB_ROUNDS=10 场)票价
+//   rounds / usd  : 旧版有限额度（兼容保留，受 APPROVE_MAX_* 上限约束）
+const MAX_UINT256 = (1n << 256n) - 1n;
+function computeApprovePlan(opts) {
+  const cfg = (opts && opts.cfg) || {};
+  const ticket = BigInt(opts.ticketPrice);
+  const mode = String(opts.mode || 'infinite').toLowerCase();
+  if (mode === 'infinite') return { target: MAX_UINT256, infinite: true, note: '无限授权 MaxUint256(一次授权长期可用)' };
+  if (mode === 'webpage') {
+    if (opts.isFstar) {
+      const rounds = Math.max(1, Math.floor(Number(cfg.FSTAR_APPROVE_WEB_ROUNDS) || 10));
+      return { target: ticket * BigInt(rounds), infinite: false, note: `按官网页面默认档位: ${rounds} 场票价` };
+    }
+    return { target: ticket, infinite: false, note: '按官网页面: 恰好 1 场票价' };
+  }
+  const legacy = computeApproveTarget(ticket, BigInt(opts.bal), cfg, opts.parseUnits);
+  if (!legacy) return null;
+  return { target: legacy.target, infinite: false, note: legacy.note };
+}
+function approveLabelFor(label, target) {
+  return target === MAX_UINT256 ? `${label} 授权 无限(MaxUint256)` : `${label} 授权 ${ethers.formatUnits(target, 18)}`;
+}
+// 统一入场授权(V9 的 USDT 与 FStar 的 FTS 共用):
+//   1) 默认发无限授权；若代币/合约明确拒绝(预检 revert 等硬拒绝)，自动回落到官网页面金额重试；
+//   2) 若代币要求"非零授权先清零才能改额度"(类以太坊 USDT)，预检失败且当前授权>0 时先 approve(0) 再重试。
+async function approveEntryAllowance(inst, opts) {
+  const { tag, label, tokenContract, spender, ticketPrice, bal, need } = opts;
+  let allowance = BigInt(opts.allowance || 0n);
+  const mode = String(CFG.APPROVE_MODE || 'infinite').toLowerCase();
+  const chain = mode === 'infinite' ? ['infinite', 'webpage'] : [mode];
+  for (let i = 0; i < chain.length; i++) {
+    const m = chain[i];
+    let plan;
+    try { plan = computeApprovePlan({ mode: m, ticketPrice, bal, cfg: CFG, isFstar: !!opts.isFstar, parseUnits: ethers.parseUnits }); }
+    catch (e) { err(inst.address, `[${tag}] 计算授权额度失败，本轮放弃入场: ${formatError(e)}`); return false; }
+    if (!plan) {
+      warnOnce(inst.address, `[${tag}] ${label} 余额 ${ethers.formatUnits(bal, 18)} < 本轮票价 ${ethers.formatUnits(need, 18)}，不发起无意义授权，跳过本轮`, 60000);
+      return false;
+    }
+    const target = plan.target;
+    info(inst.address, `[${tag}] ${label} 授权不足(当前 ${ethers.formatUnits(allowance, 18)} < 本轮需要 ${ethers.formatUnits(need, 18)})，${plan.note}`);
+    const attempt = amt => sendTxResult(inst, {
+      label: `[${tag}] ${approveLabelFor(label, amt)}`,
+      contract: tokenContract, method: 'approve', args: [spender, amt]
+    });
+    let r = await attempt(target);
+    const hardFail = x => x.failure === 'precheck' || x.failure === 'reverted' || x.failure === 'business-permanent';
+    if (!r.ok && allowance > 0n && hardFail(r)) {
+      info(inst.address, `[${tag}] ${label} 当前授权非零，先清零再授权(兼容需归零的代币)`);
+      const z = await attempt(0n);
+      if (z.ok) { allowance = 0n; r = await attempt(target); }
+    }
+    if (r.ok) return true;
+    if (m === 'infinite' && i + 1 < chain.length && hardFail(r)) {
+      warnOnce(inst.address, `[${tag}] ${label} 无限授权被拒绝(${r.failure})，回落到官网页面金额重试`, 60000);
+      continue;
+    }
+    err(inst.address, `[${tag}] ${label} 授权失败，本轮放弃入场(不会扣款)。具体原因见上方 sendTx 的日志(余额不足 / gas 不够 / revert / 广播失败)`);
+    return false;
+  }
+  return false;
 }
 
 async function ensureFunds(inst, ticketPrice, room) {
@@ -5421,37 +6001,13 @@ async function ensureFunds(inst, ticketPrice, room) {
     err(inst.address, `[${tag}] 排查: 确认 USDT 合约支持 allowance(view)；若该节点异常请换节点`);
     return false;
   }
-  // 每轮只授权"刚好这一轮"的票价，用完下一轮再授权（不做多轮/大额授权）
+  // v1.11.0: 统一授权策略(默认无限授权 MaxUint256，被拒回落官网单场票价)
   const need = ticketPrice;
   if (allowance >= need) return true;
-
-  // v1.7.1: 统一走 computeApproveTarget —— 拒绝"全部余额"、压上限、余额不足不空发 approve
-  let plan;
-  try {
-    plan = computeApproveTarget(ticketPrice, bal, CFG, ethers.parseUnits);
-  } catch (e) {
-    err(inst.address, `[${tag}] 计算授权额度失败，本轮放弃入场: ${formatError(e)}`);
-    return false;
-  }
-  if (!plan) {
-    warnOnce(inst.address, `[${tag}] USDT 余额 ${ethers.formatUnits(bal, 18)} < 本轮票价 ${ethers.formatUnits(need, 18)}，不发起无意义授权，跳过本轮`, 60000);
-    return false;
-  }
-  const target = plan.target;
-  if (plan.note) warnOnce(inst.address, `[${tag}] ${plan.note}`, 300000);
-  const rounds = Number(ethers.formatUnits(target, 18)) / Number(ethers.formatUnits(ticketPrice, 18));
-  info(inst.address, `[${tag}] 授权不足(当前 ${ethers.formatUnits(allowance, 18)} < 本轮需要 ${ethers.formatUnits(need, 18)})，发起授权 ${ethers.formatUnits(target, 18)} USDT (${rounds >= 1 ? Math.round(rounds) : rounds.toFixed(2)} 轮用量，上限 ${CFG.APPROVE_MAX_USD}U / ${CFG.APPROVE_MAX_ROUNDS} 场)`);
-  const okTx = await sendTx(inst, {
-    label: `[${tag}] USDT 授权 ${ethers.formatUnits(target, 18)}`,
-    contract: inst.usdt,
-    method: 'approve',
-    args: [CFG.QUEUE_ADDR, target]
+  return approveEntryAllowance(inst, {
+    tag, label: 'USDT', tokenContract: inst.usdt, spender: CFG.QUEUE_ADDR,
+    ticketPrice, bal, need, allowance, isFstar: false
   });
-  if (!okTx) {
-    err(inst.address, `[${tag}] 授权失败，本轮放弃入场(不会扣款)。具体原因见上方 sendTx 的日志(余额不足 / gas 不够 / revert / 广播失败)`);
-    return false;
-  }
-  return true;
 }
 
 // ---------------- 手续费策略: 运行时探测，不硬编码 ----------------
@@ -5644,12 +6200,24 @@ function startGapFixer(inst) {
 // v1.10.0: 永久性业务拒绝(同一轮次内不会再成功) —— 已入场/已满/官方每日上限/已领过/不在轮次/非中奖者等。
 // 命中后 snipeWithState 不再删除 acted 标记：避免已入场的轮次每个区块都重新申请一次许可(POST /permit)
 // 并反复发注定 revert 的 estimateGas。许可本身的问题(过期/round 变化/签名)不在此列，仍允许下一块重试。
-const PERMANENT_TX_REVERT_RE = /already joined|already in queue|already entered|already joined round|full|capacity|daily round limit|already claimed|not in round|not refunding|not winner|window|已经|已满/i;
-async function sendTx(inst, opt) {
+const PERMANENT_TX_REVERT_RE = /already joined|already in queue|already entered|already joined round|full|capacity|daily round limit|already claimed|not in round|not refunding|not winner|window|permit used|permit already used|already used|已经|已满/i;
+// v1.11.0: 拆成 sendTxInner(纯发送逻辑) + sendTxResult(返回 {ok,failure} 快照) + sendTx(布尔兼容包装)。
+// 返回快照避免 V9/FStar 并行入场时共享的 inst.lastTxFailure 被另一路 sendTx 覆盖的竞态。
+async function sendTxResult(inst, opt) {
   const release = await inst.mutex.acquire();
   inst.inflight = (inst.inflight || 0) + 1;
   inst.lastTxFailure = null;
   try {
+    const ok = await sendTxInner(inst, opt);
+    return { ok: !!ok, failure: ok ? null : (inst.lastTxFailure || null) };
+  } finally {
+    inst.inflight = Math.max(0, (inst.inflight || 1) - 1);
+    release();
+  }
+}
+async function sendTx(inst, opt) { return (await sendTxResult(inst, opt)).ok; }
+async function sendTxInner(inst, opt) {
+  {
     // 跨 attempt 保留的 nonce: 第一次读出来就锁定。
     // 不锁的话: attempt 1 广播超时(交易其实可能已进 mempool)后 inst.nonce 仍是 null，
     // attempt 2 会重新读 pending 拿到 N+1，结果是"并排发两笔"而不是
@@ -5825,9 +6393,6 @@ async function sendTx(inst, opt) {
       }
     }
     return false;
-  } finally {
-    inst.inflight = Math.max(0, (inst.inflight || 1) - 1);
-    release();
   }
 }
 
@@ -5848,8 +6413,10 @@ function contractFor(p, addr, abi) {
 }
 const queueOf = p => contractFor(p, CFG.QUEUE_ADDR, QUEUE_ABI);
 const usdtOf = p => contractFor(p, CFG.USDT_ADDR, USDT_ABI);
+const ftsTokenOf = p => contractFor(p, CFG.FSTAR_FTS_ADDR, FSTAR_ERC20_ABI);
 const riskOf = p => contractFor(p, CFG.RISK_CONTROL_ADDR, V9_RISK_ABI);
 const fstarQueueOf = p => contractFor(p, CFG.FSTAR_QUEUE_ADDR, FSTAR_QUEUE_ABI);
+const referralAdapterOf = p => contractFor(p, FSTAR_REFERRAL_ADAPTER_ADDR, REFERRAL_ADAPTER_ABI);
 const fstarFtsOf = p => contractFor(p, CFG.FSTAR_FTS_ADDR, FSTAR_ERC20_ABI);
 const fstarRiskOf = p => contractFor(p, CFG.FSTAR_RISK_CONTROL_ADDR, FSTAR_RISK_ABI);
 // selftest 的合约对象也必须跟随主节点轮换重建，否则会一直打已失效的旧节点(实测超时主因)。
@@ -6078,19 +6645,29 @@ function writeEntryCounter(c) {
     try { fs.unlinkSync(tmp); } catch (e2) { }
   }
 }
-// 返回 {allowed, reason, used, limit}；两个限制都关时直接放行，零开销。
+// v1.11.0 每日场次语义: 数值 0 就是 0 场(不允许入场)；"不限"必须通过 *_ENABLED=false 关闭限制。
+// 每账号(wallets.json): DAILY_ENTRY_LIMIT_ENABLED = undefined 跟随全局 / false 该账号不限 / true 用 DAILY_ENTRY_LIMIT(0 合法)
+// 兼容旧 wallets.json: 只有 DAILY_ENTRY_LIMIT>0 且没写 ENABLED 时，视为该账号独立上限。
+// 返回 {allowed, reason, used, limit}；限制关闭时直接放行，零开销。
 function checkEntryLimit(inst) {
-  const global = Math.max(0, Math.floor(Number(CFG.DAILY_ENTRY_LIMIT) || 0));
-  const acct = inst && inst.conf && inst.conf.DAILY_ENTRY_LIMIT !== undefined
-    ? Math.max(0, Math.floor(Number(inst.conf.DAILY_ENTRY_LIMIT) || 0)) : 0;
-  if (global <= 0 && acct <= 0) return { allowed: true, global: 0, acct: 0 };
+  const gOn = CFG.DAILY_ENTRY_LIMIT_ENABLED === true;
+  const global = gOn ? Math.max(0, Math.floor(Number(CFG.DAILY_ENTRY_LIMIT) || 0)) : 0;
+  const conf = (inst && inst.conf) || {};
+  let aOn = false, acct = 0;
+  if (conf.DAILY_ENTRY_LIMIT_ENABLED !== undefined && conf.DAILY_ENTRY_LIMIT_ENABLED !== null) {
+    aOn = conf.DAILY_ENTRY_LIMIT_ENABLED === true;
+    if (aOn) acct = Math.max(0, Math.floor(Number(conf.DAILY_ENTRY_LIMIT) || 0));
+  } else if (conf.DAILY_ENTRY_LIMIT !== undefined && conf.DAILY_ENTRY_LIMIT !== null && conf.DAILY_ENTRY_LIMIT !== '' && Number(conf.DAILY_ENTRY_LIMIT) > 0) {
+    aOn = true; acct = Math.max(0, Math.floor(Number(conf.DAILY_ENTRY_LIMIT)));
+  }
+  if (!gOn && !aOn) return { allowed: true, global: 0, acct: 0 };
   const c = readEntryCounter();
   const aUsed = inst ? (c.accounts[inst.address] || 0) : 0;
-  if (global > 0 && c.total >= global) {
-    return { allowed: false, reason: `全局每日 ${global} 场已用完(今日 ${c.total})`, used: c.total, limit: global };
+  if (gOn && c.total >= global) {
+    return { allowed: false, reason: global === 0 ? '全局每日场次限制为 0 场(不允许入场；要不限请关闭每日场次限制)' : `全局每日 ${global} 场已用完(今日 ${c.total})`, used: c.total, limit: global };
   }
-  if (acct > 0 && aUsed >= acct) {
-    return { allowed: false, reason: `本账号每日 ${acct} 场已用完(今日 ${aUsed})`, used: aUsed, limit: acct };
+  if (aOn && aUsed >= acct) {
+    return { allowed: false, reason: acct === 0 ? '本账号每日场次限制为 0 场(不允许入场；要跟随全局请清除账号限制)' : `本账号每日 ${acct} 场已用完(今日 ${aUsed})`, used: aUsed, limit: acct };
   }
   return { allowed: true, global, acct, used: c.total, aUsed };
 }
@@ -6125,11 +6702,12 @@ function writeFStarEntryCounter(c) {
     try { fs.unlinkSync(tmp); } catch (e2) { }
   }
 }
+// v1.11.0: FSTAR_DAILY_ENTRY_LIMIT_ENABLED=false 才是不限；开启时数值 0 就是 0 场(不允许入场)。
 function checkFStarEntryLimit(inst) {
+  if (CFG.FSTAR_DAILY_ENTRY_LIMIT_ENABLED !== true) return { allowed: true, limit: 0 };
   const limit = Math.max(0, Math.floor(Number(CFG.FSTAR_DAILY_ENTRY_LIMIT) || 0));
-  if (limit <= 0) return { allowed: true, limit: 0 };
   const c = readFStarEntryCounter();
-  if (c.total >= limit) return { allowed: false, reason: `FStar 每日 ${limit} 场已用完(今日 ${c.total})`, used: c.total, limit };
+  if (c.total >= limit) return { allowed: false, reason: limit === 0 ? 'FStar 每日场次限制为 0 场(不允许入场；要不限请关闭限制)' : `FStar 每日 ${limit} 场已用完(今日 ${c.total})`, used: c.total, limit };
   return { allowed: true, used: c.total, limit };
 }
 function recordFStarEntry(inst) {
@@ -6155,96 +6733,108 @@ async function getExpectedRound(inst, room) {
     return null;
   }
 }
+// V9 母币分支(独立函数: 由 snipeWithState 与 FStar 分支并行执行)
+async function snipeV9WithState(inst, rooms) {
+  for (const room of CFG.ROOMS) {
+    const st = rooms[room];
+    if (!st) continue;
+    const count = st.count;
+    if (st.state !== 0) continue;                    // 0=进行中
+    if (count < inst.min || count >= inst.max) continue;
+
+    const now = Math.floor(Date.now() / 1000);
+    if (now < st.startTime + inst.delayMs / 1000) continue;
+
+    const key = `${room}:${st.rId}`;
+    if (inst.acted.has(key)) continue;
+    if (!st.enabled) { warnOnce(inst.address, `${roomLabel(room, st.ticketPrice)} 已停用，跳过`, 300000); continue; }
+    // v1.10.0: 官方 V9 每日场次上限已满(UTC+8 日界)：不再申请许可，也不发必然 revert 的交易
+    if (st.dailyLimitReached) {
+      warnOnce(inst.address, `[${roomLabel(room, st.ticketPrice)}] V9 官方每日场次已用完(${st.todayRounds}/${st.dailyLimit})，跳过本轮，次日(UTC+8)自动重置`, 300000);
+      continue;
+    }
+    // 注意不能用 !st.ticketPrice 判断: 0n 在 JS 里是 falsy，票价真为 0 时会被误判成"读不到票价"
+    if (st.ticketPrice === null || st.ticketPrice === undefined) {
+      errOnce(inst.address, `[房间${room}] 读不到票价(roomConfigs 返回空)，跳过本轮。排查: 该房间是否已在链上配置`, 300000);
+      continue;
+    }
+    const tag = roomLabel(room, st.ticketPrice);
+
+    // v1.9.0: 官方 V9 风控熔断期间不发起新入场（读取失败按熔断处理）。
+    if (await isCircuitTripped('v9')) continue;
+
+    // v1.11.0: 每日场次限制提前到资金/授权之前检查 —— 达到上限(含 0 场)时不再白白发授权交易，零交易跳过。
+    const lim = checkEntryLimit(inst);
+    if (!lim.allowed) {
+      warnOnce(inst.address, `[${tag}] 跳过入场: ${lim.reason}`, 300000);
+      continue;
+    }
+
+    if (!(await ensureFunds(inst, st.ticketPrice, room))) { continue; }
+
+    // v1.9.0: V9 入场必须先取得官方一次性许可。许可绑定 expectedRound(room)；
+    // 任何失败都只跳过本轮，不提交不带许可的旧 enterQueue 交易。
+    const expRound = await getExpectedRound(inst, room);
+    if (expRound === null) continue;
+    let v9permit = null;
+    try {
+      if (!initV9Engine()) throw new Error('V9 许可引擎未加载');
+      v9permit = await V9ENGINE.acquirePermit({
+        profile: 'v9',
+        address: inst.address,
+        privateKey: inst.pk,
+        room,
+        expectedRound: expRound.toString()
+      });
+    } catch (e) {
+      warnOnce(inst.address, `[${tag}] V9 许可申请失败，本轮跳过(未发交易): ${formatError(e).slice(0, 200)}`, 30000);
+      continue;
+    }
+    if (!v9permit || !v9permit.permit || !v9permit.signature) {
+      warnOnce(inst.address, `[${tag}] V9 许可响应不完整，本轮跳过`, 30000);
+      continue;
+    }
+    inst.acted.add(key);
+    const txRes = await sendTxResult(inst, {
+      label: `[${tag}] V9 许可入场(当前 ${count} 人, 轮次 ${expRound})`,
+      contract: inst.queue,
+      method: 'enterQueueWithPermit',
+      args: [
+        room,
+        inst.referrer,
+        [v9permit.permit.player, v9permit.permit.room, BigInt(v9permit.permit.round), BigInt(v9permit.permit.expiry), BigInt(v9permit.permit.nonce)],
+        v9permit.signature
+      ]
+    });
+    if (txRes.ok) recordEntry(inst);       // 确认上链成功才计场次
+    else if (txRes.failure === 'business-permanent') {
+      // v1.10.0: 链上业务规则明确拒绝(已入场/已满/每日上限等) —— 保留 acted，本轮不再重复申请许可
+      info(inst.address, `[${tag}] V9 入场被链上业务规则拒绝，本轮不再重试(不重复申请许可)`);
+    } else inst.acted.delete(key);     // 其他失败(许可/网络/超时)允许下一块重试
+  }
+}
 async function snipeWithState(inst, rooms, fstarRooms = null) {
   if (!inst || inst.busy) return;
   inst.busy = true;
   try {
-    for (const room of CFG.ROOMS) {
-      const st = rooms[room];
-      if (!st) continue;
-      const count = st.count;
-      if (st.state !== 0) continue;                    // 0=进行中
-      if (count < inst.min || count >= inst.max) continue;
-
-      const now = Math.floor(Date.now() / 1000);
-      if (now < st.startTime + inst.delayMs / 1000) continue;
-
-      const key = `${room}:${st.rId}`;
-      if (inst.acted.has(key)) continue;
-      if (!st.enabled) { warnOnce(inst.address, `${roomLabel(room, st.ticketPrice)} 已停用，跳过`, 300000); continue; }
-      // v1.10.0: 官方 V9 每日场次上限已满(UTC+8 日界)：不再申请许可，也不发必然 revert 的交易
-      if (st.dailyLimitReached) {
-        warnOnce(inst.address, `[${roomLabel(room, st.ticketPrice)}] V9 官方每日场次已用完(${st.todayRounds}/${st.dailyLimit})，跳过本轮，次日(UTC+8)自动重置`, 300000);
-        continue;
+    // v1.11.0: 子母币同时开场时【并行处理】，不再先跑完 V9 再跑 FStar。
+    // 许可申请/浏览器页面请求等网络等待两路同时进行；真正发交易时由 inst.mutex 串行，nonce 仍安全。
+    const runV9 = (async () => {
+      if (!rooms) return;
+      try { await snipeV9WithState(inst, rooms); }
+      catch (e) {
+        err(inst.address, '抢单流程异常: ' + formatError(e));
+        err(inst.address, '抢单流程排查: 若持续报错，先用 --selftest 检查合约地址/ABI/余额/授权');
       }
-      // 注意不能用 !st.ticketPrice 判断: 0n 在 JS 里是 falsy，票价真为 0 时会被误判成"读不到票价"
-      if (st.ticketPrice === null || st.ticketPrice === undefined) {
-        errOnce(inst.address, `[房间${room}] 读不到票价(roomConfigs 返回空)，跳过本轮。排查: 该房间是否已在链上配置`, 300000);
-        continue;
-      }
-      const tag = roomLabel(room, st.ticketPrice);
-
-      // v1.9.0: 官方 V9 风控熔断期间不发起新入场（读取失败按熔断处理）。
-      if (await isCircuitTripped('v9')) continue;
-
-      if (!(await ensureFunds(inst, st.ticketPrice, room))) { continue; }
-
-      // 每日场次限制: 在发交易前拦截，避免超限后还白烧 gas
-      const lim = checkEntryLimit(inst);
-      if (!lim.allowed) {
-        warnOnce(inst.address, `[${tag}] 跳过入场: ${lim.reason}`, 300000);
-        continue;
-      }
-
-      // v1.9.0: V9 入场必须先取得官方一次性许可。许可绑定 expectedRound(room)；
-      // 任何失败都只跳过本轮，不提交不带许可的旧 enterQueue 交易。
-      const expRound = await getExpectedRound(inst, room);
-      if (expRound === null) continue;
-      let v9permit = null;
-      try {
-        if (!initV9Engine()) throw new Error('V9 许可引擎未加载');
-        v9permit = await V9ENGINE.acquirePermit({
-          profile: 'v9',
-          address: inst.address,
-          privateKey: inst.pk,
-          room,
-          expectedRound: expRound.toString()
-        });
-      } catch (e) {
-        warnOnce(inst.address, `[${tag}] V9 许可申请失败，本轮跳过(未发交易): ${formatError(e).slice(0, 200)}`, 30000);
-        continue;
-      }
-      if (!v9permit || !v9permit.permit || !v9permit.signature) {
-        warnOnce(inst.address, `[${tag}] V9 许可响应不完整，本轮跳过`, 30000);
-        continue;
-      }
-      inst.acted.add(key);
-      const okTx = await sendTx(inst, {
-        label: `[${tag}] V9 许可入场(当前 ${count} 人, 轮次 ${expRound})`,
-        contract: inst.queue,
-        method: 'enterQueueWithPermit',
-        args: [
-          room,
-          inst.referrer,
-          [v9permit.permit.player, v9permit.permit.room, BigInt(v9permit.permit.round), BigInt(v9permit.permit.expiry), BigInt(v9permit.permit.nonce)],
-          v9permit.signature
-        ]
-      });
-      if (okTx) recordEntry(inst);       // 确认上链成功才计场次
-      else if (inst.lastTxFailure === 'business-permanent') {
-        // v1.10.0: 链上业务规则明确拒绝(已入场/已满/每日上限等) —— 保留 acted，本轮不再重复申请许可
-        info(inst.address, `[${tag}] V9 入场被链上业务规则拒绝，本轮不再重试(不重复申请许可)`);
-      } else inst.acted.delete(key);     // 其他失败(许可/网络/超时)允许下一块重试
-    }
+    })();
     // v1.9.0: 子币 FStar（星辰计划）在同一账号/同一脚本/同一受管浏览器中联动入场。
     // 它使用自己的房间、FTS 门票、FStar 许可 API 与 FStar 风控；失败不阻塞母币 V9。
-    if (CFG.FSTAR_ENABLED && fstarRooms) {
+    const runFstar = (async () => {
+      if (!(CFG.FSTAR_ENABLED && fstarRooms)) return;
       try { await snipeFStarWithState(inst, fstarRooms); }
       catch (e) { err(inst.address, 'FStar 抢场异常(不影响 V9): ' + formatError(e)); }
-    }
-  } catch (e) {
-    err(inst.address, '抢单流程异常: ' + formatError(e));
-    err(inst.address, '抢单流程排查: 若持续报错，先用 --selftest 检查合约地址/ABI/余额/授权');
+    })();
+    await Promise.all([runV9, runFstar]);
   } finally {
     inst.busy = false;
     if (inst.acted.size > 300) inst.acted = new Set([...inst.acted].slice(-100));
@@ -6267,15 +6857,28 @@ async function ensureFStarFunds(inst, ticketFts, room) {
     return false;
   }
   if (bal < ticketFts) {
-    warnOnce(inst.address, `[${tag}] FTS 余额不足: 本轮需要 ${ethers.formatUnits(ticketFts, 18)} FTS，当前 ${ethers.formatUnits(bal, 18)} -> 跳过 FStar 本轮（不影响 V9 母币）`, 300000);
-    return false;
+    // v1.11.0: 灵活资金决策覆盖子币 FTS 流转 —— 打 FStar 缺 FTS 时同样从富余账号凑
+    if (CFG.FLEX_ENABLED) {
+      await tryFlexTopUp(inst, 0n, 0n, ticketFts);
+      try { bal = BigInt(await mgr.rpc(p => fstarFtsOf(p).balanceOf(inst.address), null, inst.node)); } catch (e) { }
+    }
+    if (bal < ticketFts) {
+      warnOnce(inst.address, `[${tag}] FTS 余额不足: 本轮需要 ${ethers.formatUnits(ticketFts, 18)} FTS，当前 ${ethers.formatUnits(bal, 18)} -> 跳过 FStar 本轮（不影响 V9 母币）`, 300000);
+      return false;
+    }
   }
-  // BNB gas 只用于发交易；沿用 V9 的 60s 缓存。余额偏低只提醒，不阻断（sendTx 会再判）。
+  // BNB gas 只用于发交易；沿用 V9 的 60s 缓存。不足时同样走灵活决策匀 gas。
   try {
     if (!inst.bnbCache || Date.now() - inst.bnbCache.at > 60000) {
       inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
     }
     const gasNeed = ethers.parseEther(String(CFG.MIN_BNB_GAS));
+    if (inst.bnbCache.v < gasNeed) {
+      if (CFG.FLEX_ENABLED) {
+        await tryFlexTopUp(inst, 0n, gasNeed, 0n);
+        inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
+      }
+    }
     if (inst.bnbCache.v < gasNeed) warnOnce(inst.address, `[${tag}] BNB 余额偏低(gas): ${ethers.formatEther(inst.bnbCache.v)} BNB（建议 > ${CFG.MIN_BNB_GAS}）`, 300000);
   } catch (e) { /* 非致命 */ }
   let allowance = 0n;
@@ -6286,19 +6889,13 @@ async function ensureFStarFunds(inst, ticketFts, room) {
     return false;
   }
   if (allowance >= ticketFts) return true;
-  // 只授权本轮精确票价；FStar 的票以 FTS 计。绝不使用无限授权。
-  info(inst.address, `[${tag}] FTS 授权不足(当前 ${ethers.formatUnits(allowance, 18)} < 本轮 ${ethers.formatUnits(ticketFts, 18)})，授权恰好本轮票价给 FStar 队列`);
-  const okTx = await sendTx(inst, {
-    label: `[${tag}] FTS 授权 ${ethers.formatUnits(ticketFts, 18)}`,
-    contract: inst.ftsToken,
-    method: 'approve',
-    args: [CFG.FSTAR_QUEUE_ADDR, ticketFts]
+  // v1.11.0: 与 V9 统一授权策略 —— 默认无限授权 MaxUint256；被拒回落官网页面默认档位(10 场票价)
+  const ok = await approveEntryAllowance(inst, {
+    tag, label: 'FTS', tokenContract: inst.ftsToken, spender: CFG.FSTAR_QUEUE_ADDR,
+    ticketPrice: ticketFts, bal, need: ticketFts, allowance, isFstar: true
   });
-  if (!okTx) {
-    warnOnce(inst.address, `[${tag}] FTS 授权失败，本轮跳过 FStar（不影响 V9）`, 60000);
-    return false;
-  }
-  return true;
+  if (!ok) warnOnce(inst.address, `[${tag}] FTS 授权失败，本轮跳过 FStar（不影响 V9）`, 60000);
+  return ok;
 }
 
 async function snipeFStarWithState(inst, rooms) {
@@ -6356,7 +6953,7 @@ async function snipeFStarWithState(inst, rooms) {
     }
     inst.fstarActed.add(key);
     // FStar 的 enterQueueWithPermit 没有 referrer 参数；签名许可绑 player/room/round/expiry/nonce。
-    const okTx = await sendTx(inst, {
+    const txRes = await sendTxResult(inst, {
       label: `[${tag}] FStar 许可入场(当前 ${st.count} 人, 轮次 ${st.rId})`,
       contract: inst.fstarQueue,
       method: 'enterQueueWithPermit',
@@ -6366,8 +6963,8 @@ async function snipeFStarWithState(inst, rooms) {
         permit.signature
       ]
     });
-    if (okTx) recordFStarEntry(inst);
-    else if (inst.lastTxFailure === 'business-permanent') {
+    if (txRes.ok) recordFStarEntry(inst);
+    else if (txRes.failure === 'business-permanent') {
       info(inst.address, `[${tag}] FStar 入场被链上业务规则拒绝，本轮不再重试(不重复申请许可)`);
     } else inst.fstarActed.delete(key);
   }
@@ -6468,9 +7065,13 @@ async function claimLoop(inst) {
               if (rec.state !== 0) inst.claimed.add(ck);
               continue;
             }
+            // v1.11.0: minFtsOut 不再固定 0 —— 与官网一致取 max(协议下限 winClaimFloorFts, USDT→FTS 报价×(1-滑点))
+            let cfgRoom = null;
+            try { cfgRoom = await getRoomCfg(room); } catch (e) { }
+            const minFtsOut = await computeV9ClaimWinMinOut(inst, room, cfgRoom && cfgRoom.ticketPrice ? BigInt(cfgRoom.ticketPrice) : 0n);
             let canWin = true;
             try {
-              await mgr.rpc(p => queueOf(p).claimWin.staticCall(room, r, 0, { from: inst.address }), null, inst.node);
+              await mgr.rpc(p => queueOf(p).claimWin.staticCall(room, r, minFtsOut, { from: inst.address }), null, inst.node);
             } catch (e) {
               canWin = false;
               const hardFail = e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null;
@@ -6482,10 +7083,10 @@ async function claimLoop(inst) {
             }
             if (!canWin) continue;
             const okWin = await sendTx(inst, {
-              label: `[房间${room}] 领取中奖额度 轮次${r}`,
+              label: `[房间${room}] 领取中奖额度 轮次${r}(minFts=${minFtsOut})`,
               contract: inst.queue,
               method: 'claimWin',
-              args: [room, r, 0],
+              args: [room, r, minFtsOut],
               noWait: true,
               onFailed: () => { inst.claimed.delete(ck); claimMarkFail(inst, ck); }
             });
@@ -6558,6 +7159,193 @@ async function claimLoop(inst) {
     }
     if (inst.claimed.size > 500) inst.claimed = new Set([...inst.claimed].slice(-200));
     // 纯定时扫描: 默认 20 秒一轮，随机抖动避免多账号同时打节点
+    await sleep(CFG.CLAIM_INTERVAL_MS + Math.random() * 5000);
+  }
+}
+
+// ---------------- v1.11.0: 领取(母币 V9 + 子币 FStar 统一机制) ----------------
+// V9 中奖 claimWin 的 minFtsOut(与官网当前实现一致):
+//   max(winClaimFloorFts(room) 协议下限, router.getAmountsOut(ticketPrice,[USDT,FTS]) 报价 × (1 - 滑点))
+// 任何一步失败时降级: 只剩协议下限 → 用下限；全失败 → 0(旧行为，至少不阻断领取)。
+async function computeV9ClaimWinMinOut(inst, room, ticketPrice) {
+  const bps = BigInt(Math.min(5000, Math.max(0, Math.floor(Number(CFG.CLAIM_WIN_SLIPPAGE_BPS) || 300))));
+  let floor = 0n, quote = 0n;
+  try { floor = BigInt(await mgr.rpc(p => queueOf(p).winClaimFloorFts(room), null, inst.node)); } catch (e) { floor = 0n; }
+  try {
+    if (ticketPrice > 0n) {
+      const router = await mgr.rpc(p => queueOf(p).router(), null, inst.node);
+      if (router && String(router).toLowerCase() !== ZERO_ADDR) {
+        const amounts = await mgr.rpc(p => contractFor(p, router, ROUTER_ABI).getAmountsOut(ticketPrice, [CFG.USDT_ADDR, CFG.FTS_TOKEN_ADDR]), null, inst.node);
+        const out = BigInt((amounts && amounts[amounts.length - 1]) || 0n);
+        quote = (out * (10000n - bps)) / 10000n;
+      }
+    }
+  } catch (e) { quote = 0n; }
+  if (floor > 0n && quote > 0n) return floor > quote ? floor : quote;
+  if (floor > 0n) return floor;
+  if (quote > 0n) return quote;
+  return 0n;
+}
+// FStar 中奖 claimWin 的 minFstarBought(与官网实现一致):
+//   buybackBps() → ftsIn = ticketFts × buybackBps / 10000 → router.getAmountsOut(ftsIn,[FTS,FSTAR]) × (1 - 滑点)
+// 失败时与官网一样回落 1n(最小正值，不阻断领取)。
+async function computeFStarClaimMinOut(inst, ticketFts) {
+  const bps = BigInt(Math.min(5000, Math.max(0, Math.floor(Number(CFG.CLAIM_WIN_SLIPPAGE_BPS) || 300))));
+  try {
+    let buyback = 6000n;
+    try {
+      const b = BigInt(await mgr.rpc(p => fstarQueueOf(p).buybackBps(), null, inst.node));
+      if (b > 0n && b <= 10000n) buyback = b;
+    } catch (e) { buyback = 6000n; }
+    const ftsIn = (BigInt(ticketFts) * buyback) / 10000n;
+    if (ftsIn <= 0n) return 1n;
+    const router = await mgr.rpc(p => fstarQueueOf(p).router(), null, inst.node);
+    if (!router || String(router).toLowerCase() === ZERO_ADDR) return 1n;
+    const amounts = await mgr.rpc(p => contractFor(p, router, ROUTER_ABI).getAmountsOut(ftsIn, [CFG.FSTAR_FTS_ADDR, CFG.FSTAR_TOKEN_ADDR]), null, inst.node);
+    const out = BigInt((amounts && amounts[amounts.length - 1]) || 0n);
+    const min = (out * (10000n - bps)) / 10000n;
+    return min > 0n ? min : 1n;
+  } catch (e) { return 1n; }
+}
+// FStar 轮次信息缓存: getRoundInfo → state 0=开放中 1=开奖中 2=已开奖 3=退款中
+const fstarRoundInfoCache = new Map();
+async function getFStarRoundInfo(inst, room, r) {
+  const key = `${room}:${r}`;
+  const hit = fstarRoundInfoCache.get(key);
+  if (hit && (hit.settled || Date.now() - hit.at < 10000)) return hit;
+  const info = await mgr.rpc(p => fstarQueueOf(p).getRoundInfo(room, r), null, inst && inst.node);
+  const state = Number(info.state);
+  const rec = {
+    at: Date.now(), state,
+    entryCount: Number(info.entryCount),
+    startTime: Number(info.startTime),
+    winnerClaimDeadline: Number(info.winnerClaimDeadline),
+    winners: (info.winners || []).map(w => String(w).toLowerCase()),
+    settled: state !== 0 && state !== 1
+  };
+  fstarRoundInfoCache.set(key, rec);
+  if (fstarRoundInfoCache.size > 3000) [...fstarRoundInfoCache.keys()].slice(0, 1000).forEach(k => fstarRoundInfoCache.delete(k));
+  return rec;
+}
+// FStar 子币自动领取(v1.11.0): 与母币 claimLoop 同一套机制(定时扫描/节流冷却/终态短路/staticCall 预检/广播后后台确认)。
+// 按官网前端逻辑:
+//   state=2 已开奖 & 中奖 → claimWin(room, roundId, minFstarBought)；state=2 & 未中奖 → claimRefundAndAirdrop(room, roundId)
+//   state=3 退款中 → claimRefundOnly(room, roundId)；state=0/1 未结算 → 跳过
+//   结合 getUserRoundStatus 判断 joined / isWinner / refundClaimed / winClaimed，避免重复领取。
+async function fstarClaimLoop(inst) {
+  if (!inst.fstarClaimed) inst.fstarClaimed = new Set();
+  while (true) {
+    try {
+      for (const room of CFG.FSTAR_ROOMS) {
+        let latest = NaN;
+        try {
+          latest = Number(await mgr.rpc(p => fstarQueueOf(p).roundCount(room), null, inst.node));
+        } catch (e) {
+          try { latest = Number(await mgr.rpc(p => fstarQueueOf(p).expectedRound(room), null, inst.node)); }
+          catch (e2) {
+            if (isNetworkErr(e2)) warnOnce(inst.address, `[FStar·房间${room}] 读取轮次数失败(网络)，本轮跳过: ${formatError(e2).slice(0, 120)}`, 60000);
+            else errOnce(inst.address, `[FStar·房间${room}] 读取轮次数失败: ${formatError(e2)}`, 60000);
+            continue;
+          }
+        }
+        if (!Number.isFinite(latest) || latest <= 0) continue;
+        // roundCount 等于"下一个轮次号"(= expectedRound)；最新一轮可能尚未创建(getRoundInfo 会 revert，自动跳过)
+        const start = Math.max(1, latest - CFG.CLAIM_LOOKBACK);
+        let netErrs = 0;
+        for (let r = start; r <= latest; r++) {
+          const ck = `fstar:${room}:${r}`;
+          if (inst.fstarClaimed.has(ck)) continue;
+          if (claimCooling(inst, ck)) continue;
+          let rec;
+          try { rec = await getFStarRoundInfo(inst, room, r); }
+          catch (e) {
+            // 尚未创建的轮次 getRoundInfo 必然 revert(ARRAY_RANGE_ERROR): 正常，不计网络错误
+            const hard = e && (e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null || /ARRAY_RANGE|revert/i.test(rpcDetail(e)));
+            if (!hard) { netErrs++; if (netErrs >= 2) { warnOnce(inst.address, `[FStar·房间${room}] 连续读取轮次失败(网络)，本轮跳过`, 60000); break; } }
+            continue;
+          }
+          netErrs = 0;
+          if (rec.state !== 2 && rec.state !== 3) continue;   // 0 开放中 / 1 开奖中: 未结算
+          let status;
+          try { status = await mgr.rpc(p => fstarQueueOf(p).getUserRoundStatus(room, r, inst.address), null, inst.node); }
+          catch (e) { if (isNetworkErr(e)) { netErrs++; if (netErrs >= 2) break; } continue; }
+          const joined = Boolean(status && status.joined);
+          const isWinner = Boolean(status && status.isWinner);
+          const refundClaimed = Boolean(status && status.refundClaimed);
+          const winClaimed = Boolean(status && status.winClaimed);
+          if (!joined) { inst.fstarClaimed.add(ck); continue; }
+          if (rec.state === 2 && isWinner) {
+            if (winClaimed) { inst.fstarClaimed.add(ck); continue; }
+            if (!CFG.CLAIM_WIN) { inst.fstarClaimed.add(ck); continue; }   // 与 V9 一致: 关闭中奖领取时放弃该奖励
+            const nowSec = Math.floor(Date.now() / 1000);
+            if (rec.winnerClaimDeadline > 0 && nowSec > rec.winnerClaimDeadline) { inst.fstarClaimed.add(ck); continue; }
+            let cfgRoom = null;
+            try { cfgRoom = await getFStarRoomCfg(room); } catch (e) { }
+            const ticketFts = cfgRoom && cfgRoom.ticketFts ? BigInt(cfgRoom.ticketFts) : 0n;
+            const minOut = await computeFStarClaimMinOut(inst, ticketFts);
+            let canWin = true;
+            try {
+              await mgr.rpc(p => fstarQueueOf(p).claimWin.staticCall(room, r, minOut, { from: inst.address }), null, inst.node);
+            } catch (e) {
+              canWin = false;
+              const hardFail = e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null;
+              if (hardFail && isTerminalClaimSkipReason(e)) inst.fstarClaimed.add(ck);
+              else if (hardFail) warnOnce(inst.address, `[FStar·房间${room}] 轮次${r} 中奖暂不可领(窗口/资金/未知)，保留稍后重试: ${formatError(e).slice(0, 120)}`, 120000);
+              else warnOnce(inst.address, `[FStar·房间${room}] 轮次${r} 中奖预检遇到网络问题，稍后重试: ${formatError(e).slice(0, 120)}`, 60000);
+            }
+            if (!canWin) continue;
+            const okWin = await sendTx(inst, {
+              label: `[FStar·房间${room}] 领取中奖奖励 轮次${r}(minOut=${minOut})`,
+              contract: inst.fstarQueue, method: 'claimWin', args: [room, r, minOut], noWait: true,
+              onFailed: () => { inst.fstarClaimed.delete(ck); claimMarkFail(inst, ck); }
+            });
+            if (okWin) { inst.fstarClaimed.add(ck); claimClearFail(inst, ck); }
+            continue;
+          }
+          if (refundClaimed) { inst.fstarClaimed.add(ck); continue; }
+          let method = rec.state === 3 ? 'claimRefundOnly' : 'claimRefundAndAirdrop';
+          let claimable = true;
+          try {
+            if (method === 'claimRefundOnly') await mgr.rpc(p => fstarQueueOf(p).claimRefundOnly.staticCall(room, r, { from: inst.address }), null, inst.node);
+            else await mgr.rpc(p => fstarQueueOf(p).claimRefundAndAirdrop.staticCall(room, r, { from: inst.address }), null, inst.node);
+          } catch (e) {
+            const hardFail = e.code === 'CALL_EXCEPTION' || decodeRevert(e) !== null;
+            if (!hardFail) { claimable = false; warnOnce(inst.address, `[FStar·房间${room}] 轮次${r} 预检遇到网络问题，稍后重试(不标记已领): ${formatError(e).slice(0, 120)}`, 60000); }
+            else if (isTerminalClaimSkipReason(e)) { claimable = false; inst.fstarClaimed.add(ck); }
+            else if (method === 'claimRefundAndAirdrop') {
+              try {
+                await mgr.rpc(p => fstarQueueOf(p).claimRefundOnly.staticCall(room, r, { from: inst.address }), null, inst.node);
+                method = 'claimRefundOnly';
+              } catch (e2) {
+                claimable = false;
+                const hard2 = e2.code === 'CALL_EXCEPTION' || decodeRevert(e2) !== null;
+                if (hard2 && isTerminalClaimSkipReason(e2)) inst.fstarClaimed.add(ck);
+                else if (hard2) warnOnce(inst.address, `[FStar·房间${room}] 轮次${r} 退款暂不可领(窗口/资金/未知)，保留稍后重试: ${formatError(e2).slice(0, 120)}`, 120000);
+                else warnOnce(inst.address, `[FStar·房间${room}] 轮次${r} 退款预检遇到网络问题，稍后重试(不标记已领): ${formatError(e2).slice(0, 120)}`, 60000);
+              }
+            } else {
+              claimable = false;
+              warnOnce(inst.address, `[FStar·房间${room}] 轮次${r} 退款暂不可领(窗口/资金/未知)，保留稍后重试: ${formatError(e).slice(0, 120)}`, 120000);
+            }
+          }
+          if (!claimable) continue;
+          // 与母币一致: 广播成功即返回，确认在后台进行；上链失败撤标记+退避
+          const okTx = await sendTx(inst, {
+            label: method === 'claimRefundOnly'
+              ? `[FStar·房间${room}] 领取退款 轮次${r}(state=${rec.state})`
+              : `[FStar·房间${room}] 领取返利 轮次${r}(state=${rec.state})`,
+            contract: inst.fstarQueue, method, args: [room, r], noWait: true,
+            onFailed: () => { inst.fstarClaimed.delete(ck); claimMarkFail(inst, ck); }
+          });
+          if (okTx) { inst.fstarClaimed.add(ck); claimClearFail(inst, ck); }
+          else errOnce(inst.address, `[FStar·房间${room}] 轮次${r} 预检通过但广播未成功，已保留标记会在下一轮重试(不会漏领)`, 60000);
+        }
+      }
+    } catch (e) {
+      if (isNetworkErr(e)) { warnOnce(inst.address, 'FStar 领取流程遇到网络问题，稍后自动重试: ' + formatError(e), 60000); await mgr.rotate(); }
+      else err(inst.address, 'FStar 领取流程异常: ' + formatError(e));
+    }
+    if (inst.fstarClaimed.size > 500) inst.fstarClaimed = new Set([...inst.fstarClaimed].slice(-200));
     await sleep(CFG.CLAIM_INTERVAL_MS + Math.random() * 5000);
   }
 }
@@ -7029,70 +7817,39 @@ async function selftest() {
   exitFlush(allReady ? 0 : 1);
 }
 
-// ---------------- 钱包文件加密 ----------------
-// 格式: {"v":1,"encrypted":true,"salt":hex,"iv":hex,"tag":hex,"data":hex}
-// 密钥: scrypt(密码, salt, N=2^14) -> 32 字节 AES-256 密钥；AES-256-GCM 认证加密。
-// 密码只从环境变量 FTS_WALLET_PASSWORD 读一次；解密后明文私钥仅在内存停留到进程结束，
-// 不写日志、不回显、不进环境变量(避免 /proc/<pid>/environ 泄露)。
-const CRYPTO = require('crypto');
-const WALLET_ENC_VERSION = 1;
-function deriveKey(password, salt) {
-  // scrypt 内存硬函数，抗暴力破解；N=16384 约 16MB，单次 ~50ms
-  return CRYPTO.scryptSync(password, salt, 32, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
-}
-function encryptWalletsFile(plainObj, password) {
-  const salt = CRYPTO.randomBytes(16);
-  const iv = CRYPTO.randomBytes(12);
-  const key = deriveKey(password, salt);
-  const cipher = CRYPTO.createCipheriv('aes-256-gcm', key, iv);
-  const plaintext = Buffer.from(JSON.stringify(plainObj), 'utf8');
-  const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-  const tag = cipher.getAuthTag();
-  key.fill(0); plaintext.fill(0);
-  return {
-    v: WALLET_ENC_VERSION, encrypted: true,
-    salt: salt.toString('hex'), iv: iv.toString('hex'),
-    tag: tag.toString('hex'), data: enc.toString('hex')
-  };
-}
-function decryptWalletsFile(obj, password) {
-  if (!obj || obj.encrypted !== true) throw new Error('不是加密格式');
-  if (obj.v !== WALLET_ENC_VERSION) throw new Error('不支持的加密版本: ' + obj.v);
-  const salt = Buffer.from(obj.salt, 'hex'), iv = Buffer.from(obj.iv, 'hex');
-  const tag = Buffer.from(obj.tag, 'hex'), enc = Buffer.from(obj.data, 'hex');
-  const key = deriveKey(password, salt);
-  const decipher = CRYPTO.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAuthTag(tag);
-  let dec;
-  try { dec = Buffer.concat([decipher.update(enc), decipher.final()]); }
-  catch (e) { key.fill(0); throw new Error('解密失败: 密码错误或文件被篡改'); }
-  key.fill(0);
-  const txt = dec.toString('utf8'); dec.fill(0);
-  return JSON.parse(txt);
-}
-function getWalletPassword() {
-  if (process.env.FTS_WALLET_PASSWORD) return process.env.FTS_WALLET_PASSWORD;
-  return null;
-}
-
-// ---------------- 网页自动探测合约地址 ----------------
-// 游戏前端把合约地址写成 VITE_P2_XXX:"0x..." 映射在 JS bundle 里，网页换合约时
-// 这个映射会变。直接抓页面 -> 提取 JS 地址 -> 解析映射 -> 写回 config.json，
-// 无需改代码。所有地址都做链上代码存在性校验，避免抓到假地址。
-// 脚本真正用到的合约字段 <- 网页 VITE 键名。一个字段可对应多个候选键(按顺序取第一个命中)。
-// v1.7.1: 只保留引擎真正会读的字段。FTS_ADDR / PAIR_ADDR 在 v1.7.0 里只是往 config.json
-// 多写两个永远没人读的死键(现货价实际来自 market.fts()/market.pair())，已移除。
+// ---------------- 网页自动探测合约地址(v1.11.0: 母币 + 子币 + 市场 + 入场许可方式) ----------------
+// 用户只需要设置 GAME_URL(主域名或该域名下任意网页)。探测会从该域名的页面与 JS bundle 中解析:
+//   母币 V9: 队列 / 风控 / 入口验证器 / USDT / FTS 代币 / 市场合约 / entry-permit API
+//   子币 FStar: 门户 /fstar/、lotteryQueue / FStar 代币 / FTS / 风控 / 验证器 / fstar-permit API
+//   入场许可方式: 由 API 路径与 enterQueueWithPermit 的 ABI 签名判定(V9 4 参数含 referrer / FStar 3 参数)
+// 所有地址都做链上代码存在性校验，避免抓到假地址；派生 URL 只接受与 GAME_URL 同源的地址。
 const WEB_CONTRACT_MAP = {
-  QUEUE_ADDR: ['VITE_P2_QUEUE'],
+  QUEUE_ADDR: ['VITE_P2_V9_QUEUE', 'VITE_P2_QUEUE'],
+  RISK_CONTROL_ADDR: ['VITE_P2_V9_RISK_CONTROL'],
+  ENTRY_VERIFIER_ADDR: ['VITE_P2_V9_ENTRY_VERIFIER'],
   MINER_QUEUE_ADDR: ['VITE_P2_LEGACY_QUEUE', 'VITE_P2_LEGACY_QUEUE_V7'],
   MINING_VAULT_ADDR: ['VITE_P2_MINING'],
   LEGACY_MINING_ADDR: ['VITE_P2_LEGACY_MINING'],
-  USDT_ADDR: ['VITE_P2_USDT', 'VITE_USDT_ADDRESS'],
-  MARKET_ADDR: ['VITE_MARKET_ESCROW']
+  USDT_ADDR: ['VITE_P2_USDT', 'VITE_USDT_TOKEN', 'VITE_USDT_ADDRESS'],
+  FTS_TOKEN_ADDR: ['VITE_P2_TOKEN'],
+  MARKET_ADDR: ['VITE_MARKET_ESCROW'],
+  // ---- 子币 FStar(官方 /fstar/ 门户 bundle 的 VITE_* 键) ----
+  FSTAR_QUEUE_ADDR: ['VITE_LOTTERY_QUEUE'],
+  FSTAR_TOKEN_ADDR: ['VITE_FSTAR_TOKEN'],
+  FSTAR_FTS_ADDR: ['VITE_FTS_TOKEN'],
+  FSTAR_RISK_CONTROL_ADDR: ['VITE_RISK_CONTROL'],
+  FSTAR_ENTRY_VERIFIER_ADDR: ['VITE_ENTRY_VERIFIER']
 };
-// 资金相关字段: USDT approve 的 spender、USDT 合约、老队列、市场合约都直接触达资金。
-// 默认禁止网页自动写回；必须 VITE 映射命中 + 链上校验通过 + 用户显式允许三者同时成立。
-const WEB_FUNDS_KEYS = ['QUEUE_ADDR', 'USDT_ADDR', 'MINER_QUEUE_ADDR', 'MARKET_ADDR'];
+// 派生字段(API 路径 / 子币门户): 不是地址，按同源 URL 规则校验。键名来自 bundle 的 VITE_* API 配置。
+const WEB_DERIVED_MAP = {
+  PERMIT_API_BASE: { keys: ['VITE_ENTRY_PERMIT_API'], literal: '/api/entry-permit', kind: 'api' },
+  FSTAR_API_BASE: { keys: ['VITE_FSTAR_PERMIT_API'], literal: '/api/fstar-permit', kind: 'api' },
+  FSTAR_GAME_URL: { kind: 'portal', path: '/fstar/' }
+};
+// 资金相关字段: USDT approve 的 spender、代币合约、老队列、市场合约、FTS 授权 spender(FStar 队列)都直接触达资金。
+// 默认禁止网页自动写回 config.json；必须 VITE 映射命中 + 链上校验通过 + 用户显式允许三者同时成立。
+// (v1.11.0 运行时自动探测 SITE_DISCOVERY 是另一层: 只内存覆盖，不写 config.json。)
+const WEB_FUNDS_KEYS = ['QUEUE_ADDR', 'USDT_ADDR', 'MINER_QUEUE_ADDR', 'MARKET_ADDR', 'FTS_TOKEN_ADDR', 'FSTAR_QUEUE_ADDR', 'FSTAR_FTS_ADDR'];
 // ABI 特征 -> 合约字段。VITE 映射缺失/改名时的兜底识别：
 // 地址附近(上下文窗口)出现这组函数名，就认定是该类合约。
 // v1.7.1: 兜底只用于"提示"，绝不用于写回资金相关字段（见 filterSyncCandidates）。
@@ -7116,7 +7873,7 @@ function absoluteUrl(base, path) {
   try { return new URL(path, base).href; } catch (e) { return null; }
 }
 // 探测网页返回 {found:{configKey:addr}, all:{VITE_*:addr}, jsUrls}
-// 同时抓游戏页和市场页(市场合约 VITE_MARKET_ESCROW 只在市场页 bundle 里)
+// 同时抓游戏页和市场页(市场合约 VITE_MARKET_ESCROW 只在市场页 bundle 里)，以及同域的子币门户 /fstar/
 // 并发受限的批量抓取: 同一域名下 JS 很多，一次全抓会打爆站点也会拖慢启动
 async function fetchMany(urls, limit, timeoutMs) {
   const out = [];
@@ -7163,19 +7920,64 @@ function extractChunks(js, jsUrl, origin) {
   }
   return [...new Set(out)];
 }
-// 广域探测: 从用户配置的页面出发，扫同域页面 + 递归扫 JS chunk，
+// 从 bundle 正文里解析: VITE_* 地址映射、API 路径、子币门户路径、入场许可方式(enterQueueWithPermit 参数形态)
+function extractViteAddresses(body, found, all) {
+  const re = /(VITE_[A-Z0-9_]+)\s*:\s*["'](0x[a-fA-F0-9]{40})["']/g;
+  let m;
+  while ((m = re.exec(body))) {
+    all[m[1]] = m[2];
+    for (const [field, keys] of Object.entries(WEB_CONTRACT_MAP)) {
+      if (!found[field] && keys.includes(m[1])) found[field] = m[2];
+    }
+  }
+}
+function extractDerivedAndPermitInfo(body, jsUrl, origin, acc) {
+  // API 路径: 优先 VITE_*_PERMIT_API 配置值，其次 bundle 中直接出现的标准路径字面量
+  for (const [field, spec] of Object.entries(WEB_DERIVED_MAP)) {
+    if (!spec.keys) continue;
+    for (const key of spec.keys) {
+      const re = new RegExp(key + "\\s*:\\s*[\"']([^\"']+)[\"']");
+      const m = re.exec(body);
+      if (m && m[1]) {
+        const raw = m[1].trim();
+        if (raw.startsWith('/')) acc.apiPaths[field] = raw;
+        else {
+          try { const u = new URL(raw); if (u.origin === origin) acc.apiPaths[field] = u.pathname; } catch (e) { }
+        }
+      }
+    }
+    if (!acc.apiPaths[field] && spec.literal && body.includes('"' + spec.literal + '"')) acc.apiPaths[field] = spec.literal;
+  }
+  // 子币门户: bundle 位于 /fstar/ 路径下, 或正文出现 VITE_FSTAR_PERMIT_API / VITE_LOTTERY_QUEUE / fstar 门户路径
+  try {
+    const u = new URL(jsUrl);
+    if (/^\/fstar(\/|$)/i.test(u.pathname)) acc.portal = '/fstar/';
+  } catch (e) { }
+  if (!acc.portal && /"VITE_FSTAR_PERMIT_API"|VITE_LOTTERY_QUEUE|"VITE_FSTAR_TOKEN"/.test(body)) {
+    if (acc.fromFstarPage || /\/fstar\//i.test(jsUrl)) acc.portal = '/fstar/';
+  }
+  // 入场许可方式: 官方 V9 为 4 参数(含 address referrer)、FStar 为 3 参数
+  if (/enterQueueWithPermit\s*\(\s*uint8\s+room\s*,\s*address\s+referrer/.test(body)) acc.permit.v9 = 'enterQueueWithPermit(uint8 room, address referrer, permit, bytes signature)';
+  if (/enterQueueWithPermit\s*\(\s*uint8\s+room\s*,\s*\(\s*address\s+player/.test(body)) acc.permit.fstar = 'enterQueueWithPermit(uint8 room, permit, bytes signature)';
+  if (!acc.permit.legacy && /enterQueue\s*\(\s*uint8\s+room\s*,\s*address\s+referrer\s*\)/.test(body)) acc.permit.legacy = 'enterQueue(uint8 room, address referrer)';
+}
+// 广域探测: 从用户配置的页面出发(主域名或域名下任意网页)，扫同域页面 + 递归扫 JS chunk，
 // 汇总所有 VITE_* 映射；VITE 缺失时用 ABI 特征兜底识别。
-// 返回 {found:{configField:addr}, all:{VITE_KEY:addr}, jsUrls, pagesScanned, viaAbi}
+// 返回 {found:{configField:addr}, all:{VITE_KEY:addr}, derived:{...}, apiPaths, permitMethods, portal, jsUrls, pagesScanned, viaAbi}
 async function probeWebContracts(gameUrl, marketUrl, deep) {
   deep = deep !== false;   // 默认完整扫描；启动时传 false 走轻量(只抓主bundle+一层chunk)
-  const startPages = [gameUrl, marketUrl].filter(Boolean);
-  if (!startPages.length) throw new Error('未配置游戏/市场网址');
+  const startPages0 = [gameUrl, marketUrl].filter(Boolean);
+  if (!startPages0.length) throw new Error('未配置游戏/市场网址');
   let origin;
-  try { origin = new URL(startPages[0]).origin; } catch (e) { throw new Error('网址格式错误: ' + startPages[0]); }
+  try { origin = new URL(startPages0[0]).origin; } catch (e) { throw new Error('网址格式错误: ' + startPages0[0]); }
+  // 站点任意网页都能作为入口: 统一补全同域的已知入口(游戏页/市场页/子币门户)，去重保序
+  const startPages = [...new Set([...startPages0.map(u => absoluteUrl(u, u) || u), origin + '/fstar/', origin + '/dapp/game', origin + '/dapp/market'])];
+  const isFstarStart = /\/fstar(\/|$)/i.test(String(gameUrl || '')) || /\/fstar(\/|$)/i.test(String(marketUrl || ''));
 
   const MAX_PAGES = deep ? 15 : 2, MAX_JS = deep ? 40 : 8;
   const pagesSeen = new Set(), jsSeen = new Set(), jsQueue = [];
   const found = {}, all = {};
+  const acc = { apiPaths: {}, permit: {}, portal: isFstarStart ? '/fstar/' : null, fromFstarPage: isFstarStart };
   const addJs = u => { if (u && !jsSeen.has(u) && jsSeen.size + jsQueue.length < MAX_JS) jsQueue.push(u); };
 
   // 1) 抓起始页 + 同域链接页。SPA 各路由往往返回同一份 HTML，用内容指纹去重避免重复解析。
@@ -7187,6 +7989,7 @@ async function probeWebContracts(gameUrl, marketUrl, deep) {
     pagesSeen.add(pageUrl);
     let html;
     try { html = await fetchText(pageUrl, 15000); } catch (e) { continue; }
+    if (/\/fstar(\/|$)/i.test(pageUrl)) acc.fromFstarPage = true;
     const fp = html.length + ':' + html.slice(0, 300);
     if (htmlSeen.has(fp)) continue;      // 同一份 SPA 外壳，已解析过
     htmlSeen.add(fp);
@@ -7202,15 +8005,9 @@ async function probeWebContracts(gameUrl, marketUrl, deep) {
     batch.forEach(u => jsSeen.add(u));
     const bodies = await fetchMany(batch, 10, 25000);
     for (const { url, body } of bodies) {
-      // VITE 映射
-      const re = /(VITE_[A-Z0-9_]+)\s*:\s*["'](0x[a-fA-F0-9]{40})["']/g;
-      let m;
-      while ((m = re.exec(body))) {
-        all[m[1]] = m[2];
-        for (const [field, keys] of Object.entries(WEB_CONTRACT_MAP)) {
-          if (!found[field] && keys.includes(m[1])) found[field] = m[2];
-        }
-      }
+      extractViteAddresses(body, found, all);
+      if (acc.fromFstarPage && !acc.portal) acc.portal = '/fstar/';
+      extractDerivedAndPermitInfo(body, url, origin, acc);
       // 继续发现 chunk
       if (round === 0) extractChunks(body, url, origin).filter(u => !jsSeen.has(u)).forEach(addJs);
     }
@@ -7225,7 +8022,7 @@ async function probeWebContracts(gameUrl, marketUrl, deep) {
       for (const m of body.matchAll(/["'`](\/[a-z][a-z0-9/_-]{2,40})["'`]/g)) {
         const p = m[1];
         // 只保留像路由的(排除 assets/静态资源)
-        if (/^\/(dapp|dashboard|market|game|claim|ranks|v9|relief|lp|operator|simulator)/i.test(p) && !/\.(js|css|png|svg|jpg)$/i.test(p)) {
+        if (/^\/(dapp|dashboard|market|game|claim|ranks|v9|fstar|relief|lp|operator|simulator)/i.test(p) && !/\.(js|css|png|svg|jpg)$/i.test(p)) {
           routeSet.add(p);
         }
       }
@@ -7246,15 +8043,9 @@ async function probeWebContracts(gameUrl, marketUrl, deep) {
     extra.forEach(u => jsSeen.add(u));
     if (extra.length) {
       const more = await fetchMany(extra, 10, 20000);
-      for (const { body } of more) {
-        const re = /(VITE_[A-Z0-9_]+)\s*:\s*["'](0x[a-fA-F0-9]{40})["']/g;
-        let m;
-        while ((m = re.exec(body))) {
-          all[m[1]] = m[2];
-          for (const [field, keys] of Object.entries(WEB_CONTRACT_MAP)) {
-            if (!found[field] && keys.includes(m[1])) found[field] = m[2];
-          }
-        }
+      for (const { url, body } of more) {
+        extractViteAddresses(body, found, all);
+        extractDerivedAndPermitInfo(body, url, origin, acc);
       }
     }
   }
@@ -7274,7 +8065,13 @@ async function probeWebContracts(gameUrl, marketUrl, deep) {
       }
     }
   }
-  return { found, all, jsUrls: [...jsSeen], pagesScanned: pagesSeen.size, viaAbi };
+  // 派生字段(只接受同源地址): API 路径 → 绝对 URL；门户 → origin + /fstar/
+  const derived = {};
+  if (acc.apiPaths.PERMIT_API_BASE) derived.PERMIT_API_BASE = origin + acc.apiPaths.PERMIT_API_BASE;
+  if (acc.apiPaths.FSTAR_API_BASE) derived.FSTAR_API_BASE = origin + acc.apiPaths.FSTAR_API_BASE;
+  if (acc.portal) derived.FSTAR_GAME_URL = origin + acc.portal;
+  const permitMethods = { v9: acc.permit.v9 || null, fstar: acc.permit.fstar || null, legacy: acc.permit.legacy || null };
+  return { found, all, derived, apiPaths: acc.apiPaths, permitMethods, portal: acc.portal ? origin + acc.portal : null, origin, jsUrls: [...jsSeen], pagesScanned: pagesSeen.size, viaAbi };
 }
 // 在 JS 文本里找"上下文含指定函数名"的地址
 // v1.7.1: 6000 字符窗口几乎必然命中特征函数名，返回的只是"文本顺序上第一个地址"。
@@ -7305,11 +8102,23 @@ async function validateContractAddresses(addrs) {
   }));
   return out;
 }
+// 校验派生 URL(API 基址 / 子币门户): 必须 http(s) 且与 GAME_URL 同源(防网页污染把请求引去外站)。
+function validateDerivedUrls(derived, origin) {
+  const out = {};
+  for (const [k, v] of Object.entries(derived || {})) {
+    try {
+      const u = new URL(String(v));
+      out[k] = (u.protocol === 'https:' || u.protocol === 'http:') && u.origin === origin;
+    } catch (e) { out[k] = false; }
+  }
+  return out;
+}
 
 // v1.7.1: 决定哪些网页地址允许写回 config.json（纯函数，可回归测试）。
 // 原则: 校验必须显式通过；RPC 不可用(valid 为空)一个都不写；ABI 启发式不碰资金字段；
 // 资金字段默认冻结，只有显式配置 WEB_SYNC_ALLOW_FUNDS_KEYS 才放行。
-function filterSyncCandidates(found, valid, viaAbi, cfg) {
+// v1.11.0: 额外支持派生字段(derived/validDerived): 仅接受同源校验通过的 API 基址/子币门户。
+function filterSyncCandidates(found, valid, viaAbi, cfg, derived = null, validDerived = null) {
   const accepted = {}, rejected = {};
   const allowFunds = !!(cfg && cfg.WEB_SYNC_ALLOW_FUNDS_KEYS);
   const v = valid || {}, abi = viaAbi || {};
@@ -7324,20 +8133,30 @@ function filterSyncCandidates(found, valid, viaAbi, cfg) {
     }
     accepted[k] = addr;
   }
+  const vd = validDerived || {};
+  for (const [k, val] of Object.entries(derived || {})) {
+    if (!Object.prototype.hasOwnProperty.call(WEB_DERIVED_MAP, k)) { rejected[k] = '非白名单派生字段'; continue; }
+    if (vd[k] !== true) { rejected[k] = '站点不同源或 URL 无效'; continue; }
+    accepted[k] = val;
+  }
   return { accepted, rejected };
 }
-// 把探测到的地址写回 config.json（保留其它配置，只改合约字段）
-function saveWebContracts(found) {
+// 把探测到的地址与派生字段写回 config.json（保留其它配置，只改白名单字段）
+function saveWebContracts(found, derived = null) {
   let cfg = {};
   try {
-    const raw = fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, '');
+    const raw = fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^﻿/, '');
     cfg = JSON.parse(raw);
     if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) cfg = {};
   } catch (e) { /* 新文件 */ }
   let changed = 0;
-  for (const [k, v] of Object.entries(found)) {
+  for (const [k, v] of Object.entries(found || {})) {
     if (!Object.prototype.hasOwnProperty.call(WEB_CONTRACT_MAP, k)) continue;  // v1.7.1: 不写未知键
     if (/^0x[a-fA-F0-9]{40}$/.test(v) && cfg[k] !== v) { cfg[k] = v; changed++; }
+  }
+  for (const [k, v] of Object.entries(derived || {})) {
+    if (!Object.prototype.hasOwnProperty.call(WEB_DERIVED_MAP, k)) continue;
+    if (typeof v === 'string' && v && cfg[k] !== v) { cfg[k] = v; changed++; }
   }
   if (changed) {
     const tmp = CONFIG_FILE + '.tmp';
@@ -7348,7 +8167,7 @@ function saveWebContracts(found) {
   }
   return changed;
 }
-// 完整同步流程: 探测 -> 校验链上代码 -> 写回；返回报告
+// 完整同步流程: 探测 -> 校验链上代码/同源 URL -> 写回(config)；返回报告(含子母币许可方式)
 async function syncWebContracts(apply, deep) {
   info('SYS', `从网页广域探测合约: ${CFG.GAME_URL}`);
   const r = await probeWebContracts(CFG.GAME_URL, CFG.MARKET_URL, deep);
@@ -7363,15 +8182,42 @@ async function syncWebContracts(apply, deep) {
     try { await mgr.pickBest(); } catch (e) { warn('SYS', 'RPC 不可用，本次不写回任何合约地址: ' + formatError(e).slice(0, 100)); }
   }
   const valid = mgr.provider ? await validateContractAddresses(r.found) : {};
-  const { accepted, rejected } = filterSyncCandidates(r.found, valid, r.viaAbi, CFG);
+  const validDerived = validateDerivedUrls(r.derived, r.origin);
+  const { accepted, rejected } = filterSyncCandidates(r.found, valid, r.viaAbi, CFG, r.derived, validDerived);
   for (const [k, why] of Object.entries(rejected)) {
-    warn('SYS', `${k}=${r.found[k]} 未写回: ${why}`);
+    warn('SYS', `${k}=${(r.found[k] || (r.derived || {})[k])} 未写回: ${why}`);
   }
   if (!Object.keys(accepted).length) {
     warn('SYS', '没有任何合约地址通过校验，config.json 保持不变（不会因网页污染改授权对象）');
   }
-  const changed = apply ? saveWebContracts(accepted) : 0;
-  return { found: r.found, accepted, rejected, all: r.all, jsUrls: r.jsUrls, pagesScanned: r.pagesScanned, viaAbi: r.viaAbi, changed };
+  const accAddr = {}, accDerived = {};
+  for (const [k, v] of Object.entries(accepted)) {
+    if (Object.prototype.hasOwnProperty.call(WEB_CONTRACT_MAP, k)) accAddr[k] = v; else accDerived[k] = v;
+  }
+  const changed = apply ? saveWebContracts(accAddr, accDerived) : 0;
+  return { found: r.found, accepted, rejected, all: r.all, derived: r.derived, validDerived, apiPaths: r.apiPaths, permitMethods: r.permitMethods, portal: r.portal, origin: r.origin, jsUrls: r.jsUrls, pagesScanned: r.pagesScanned, viaAbi: r.viaAbi, changed };
+}
+// v1.11.0 运行时站点探测: 从 GAME_URL(主域名或任意页面)直接探测子母币合约、市场合约与入场许可方式，
+// 链上校验通过/同源校验通过的字段直接覆盖到内存 CFG(不写 config.json)。探测失败保留内置/配置值。
+async function discoverSiteConfig(opts = {}) {
+  const r = await probeWebContracts(CFG.GAME_URL, CFG.MARKET_URL, opts.deep !== false);
+  const applied = {}, rejected = {};
+  let valid = {}, validDerived = {};
+  if (opts.applyOverrides !== false && CFG.SITE_DISCOVERY) {
+    valid = mgr.provider ? await validateContractAddresses(r.found) : {};
+    validDerived = validateDerivedUrls(r.derived, r.origin);
+    for (const [k, v] of Object.entries(r.found)) {
+      if (!Object.prototype.hasOwnProperty.call(WEB_CONTRACT_MAP, k)) continue;
+      if (valid[k] === true) { if (CFG[k] !== v) { CFG[k] = v; applied[k] = v; } }
+      else rejected[k] = '链上校验未通过或 RPC 不可用';
+    }
+    for (const [k, v] of Object.entries(r.derived || {})) {
+      if (!Object.prototype.hasOwnProperty.call(WEB_DERIVED_MAP, k)) continue;
+      if (validDerived[k] === true) { if (CFG[k] !== v) { CFG[k] = v; applied[k] = v; } }
+      else rejected[k] = '站点不同源或 URL 无效';
+    }
+  }
+  return { ...r, applied, rejected };
 }
 
 // ---------------- FTS 自动买卖 ----------------
@@ -7579,7 +8425,12 @@ function startTrading(inst) {
   if (CFG.TRADE_SELL_ENABLED) { info(inst.address, `卖单循环启动(模式${CFG.TRADE_SELL_MODE}, 阈值${CFG.TRADE_SELL_PRICE})`); tradeSellLoop(inst); }
 }
 
-// ---------------- 钱包加载 ----------------
+// ---------------- 钱包加载 / 自动加密(v1.11.0: 免密码) ----------------
+// 设计要求(v1.11.0):
+//   - 加密由脚本自动完成，不再要求用户手动设置 FTS_WALLET_PASSWORD，也没有任何"输入密码"的交互。
+//   - 只加密敏感内容: 私钥、钱包地址(wallets.json 整体) 与 GitHub 更新 Token(config.json 的 UPDATE_TOKEN_ENC)。
+//   - 自动密钥保存在脚本目录 secret.key (32 随机字节, 0600)；加解密对调用方完全透明。
+//   - 兼容旧版 v1 密码加密文件: 若环境里恰好有旧密码 FTS_WALLET_PASSWORD, 读取后自动迁移为 v2 自动加密。
 function loadWallets() {
   if (!fs.existsSync(WALLETS_FILE)) {
     fatal('CFG', `找不到 ${WALLETS_FILE}，请先运行配置向导`);
@@ -7588,19 +8439,14 @@ function loadWallets() {
   let data;
   try { data = JSON.parse(fs.readFileSync(WALLETS_FILE, 'utf8').replace(/^﻿/, '')); }
   catch (e) { fatal('CFG', `wallets.json 解析失败: ${e.message}`); return []; }
-  // 加密文件解密
-  if (data.encrypted === true) {
-    const pwd = getWalletPassword();
-    if (!pwd) {
-      fatal('CFG', 'wallets.json 已加密，但未提供密码。请设置环境变量 FTS_WALLET_PASSWORD 后重试');
-      return [];
-    }
-    try { data = decryptWalletsFile(data, pwd); }
+  let plain = data;
+  if (data && data.encrypted === true) {
+    try { plain = decryptWalletsObject(data); }
     catch (e) { fatal('CFG', '钱包解密失败: ' + e.message); return []; }
   } else {
-    warn('CFG', '⚠️ wallets.json 是明文存储！设置环境变量 FTS_WALLET_PASSWORD 可自动加密，避免私钥泄露');
+    warn('CFG', '⚠️ wallets.json 是明文存储，将在启动时自动加密');
   }
-  const list = data.wallets || [];
+  const list = (plain && plain.wallets) || [];
   const out = [];
   for (const c of list) {
     try {
@@ -7618,76 +8464,319 @@ function loadWallets() {
   return out;
 }
 
-// 从 stdin 逐行读密码。管道模式一次性读完再按行取(避免流提前结束导致第二次读为空)；
-// TTY 模式用 readline 交互。密码不回显由终端负责。
-const readline = require('readline');
-function readPasswordLines() {
-  return new Promise(resolve => {
-    if (!process.stdin.isTTY) {
-      // 管道/重定向: 一次性读全部，按行分割
-      let buf = '';
-      process.stdin.setEncoding('utf8');
-      process.stdin.on('data', c => { buf += c; });
-      process.stdin.on('end', () => resolve(buf.split(/\r?\n/).filter((s, i, a) => s !== '' || i < a.length - 1)));
-      return;
-    }
-    // TTY: 交互式逐行
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-    const lines = [];
-    rl.question('设置密码(至少8位): ', p1 => {
-      lines.push(p1);
-      rl.question('再输入一次确认: ', p2 => { lines.push(p2); rl.close(); resolve(lines); });
-    });
-  });
+const CRYPTO = require('crypto');
+const WALLET_ENC_VERSION = 1;        // 旧版: 用户密码(scrypt)派生的 AES-256-GCM
+const AUTO_ENC_VERSION = 2;          // v1.11.0: secret.key 自动加密(免密码)
+const SECRET_KEY_FILE = path.join(ROOT, 'secret.key');
+const TOKEN_ENC_PREFIX = 'ftssec1:';
+
+function deriveKey(secret, salt) {
+  return CRYPTO.scryptSync(String(secret), salt, 32, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
 }
-// 把明文 wallets.json 加密写盘。password 由调用方给出。返回 true=已加密 / false=跳过。绝不抛异常到调用方。
-function encryptWalletsWithPassword(password, opts) {
+function encryptWalletsFile(plainObj, password) {
+  const salt = CRYPTO.randomBytes(16);
+  const iv = CRYPTO.randomBytes(12);
+  const key = deriveKey(password, salt);
+  const cipher = CRYPTO.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(plainObj), 'utf8');
+  const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  key.fill(0); plaintext.fill(0);
+  return {
+    v: WALLET_ENC_VERSION, encrypted: true,
+    salt: salt.toString('hex'), iv: iv.toString('hex'),
+    tag: tag.toString('hex'), data: enc.toString('hex')
+  };
+}
+function decryptWalletsFile(obj, password) {
+  if (!obj || obj.encrypted !== true) throw new Error('不是加密格式');
+  if (obj.v !== WALLET_ENC_VERSION && obj.v !== AUTO_ENC_VERSION) throw new Error('不支持的加密版本: ' + obj.v);
+  const salt = Buffer.from(obj.salt, 'hex'), iv = Buffer.from(obj.iv, 'hex');
+  const tag = Buffer.from(obj.tag, 'hex'), enc = Buffer.from(obj.data, 'hex');
+  const key = deriveKey(password, salt);
+  const decipher = CRYPTO.createDecipheriv('aes-256-gcm', key, iv);
+  decipher.setAuthTag(tag);
+  let dec;
+  try { dec = Buffer.concat([decipher.update(enc), decipher.final()]); }
+  catch (e) { key.fill(0); throw new Error('解密失败: 密钥错误或文件被篡改'); }
+  key.fill(0);
+  const txt = dec.toString('utf8'); dec.fill(0);
+  return JSON.parse(txt);
+}
+function encryptWalletsAuto(plainObj, secret) {
+  const salt = CRYPTO.randomBytes(16);
+  const iv = CRYPTO.randomBytes(12);
+  const key = deriveKey(secret, salt);
+  const cipher = CRYPTO.createCipheriv('aes-256-gcm', key, iv);
+  const plaintext = Buffer.from(JSON.stringify(plainObj), 'utf8');
+  const enc = Buffer.concat([cipher.update(plaintext), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  key.fill(0); plaintext.fill(0);
+  return {
+    v: AUTO_ENC_VERSION, encrypted: true, auto: true, cipher: 'aes-256-gcm', kdf: 'scrypt(secret.key)',
+    salt: salt.toString('hex'), iv: iv.toString('hex'),
+    tag: tag.toString('hex'), data: enc.toString('hex')
+  };
+}
+// 旧版密码只从环境变量读(用于一次性迁移 v1 文件)；脚本任何地方都不会向用户索要密码。
+function getWalletPassword() {
+  return process.env.FTS_WALLET_PASSWORD || null;
+}
+function readSecretKey() {
+  try {
+    const raw = fs.readFileSync(SECRET_KEY_FILE, 'utf8').trim();
+    if (/^[0-9a-fA-F]{64,}$/.test(raw) && raw.length % 2 === 0) return raw.toLowerCase();
+  } catch (e) { }
+  return null;
+}
+function getOrCreateSecretKey() {
+  const existing = readSecretKey();
+  if (existing) return existing;
+  const key = CRYPTO.randomBytes(32).toString('hex');
+  try {
+    fs.writeFileSync(SECRET_KEY_FILE, key + '\n', { mode: 0o600 });
+    try { fs.chmodSync(SECRET_KEY_FILE, 0o600); } catch (e) { }
+    return key;
+  } catch (e) {
+    warnOnce('CFG', '无法写入自动加密密钥 secret.key，将退回明文存储: ' + formatError(e).slice(0, 120), 60000);
+    return null;
+  }
+}
+function decryptWalletsObject(data) {
+  if (!data || data.encrypted !== true) return data;
+  if (data.auto === true || data.v === AUTO_ENC_VERSION) {
+    const secret = readSecretKey();
+    if (!secret) { const e = new Error('缺少自动加密密钥 secret.key，无法解密 wallets.json（请恢复/备份该文件，或用旧版密码重新导入）'); e.code = 'SECRET_KEY_MISSING'; throw e; }
+    return decryptWalletsFile(data, secret);
+  }
+  // 旧版 v1(用户密码): 只读环境变量，不交互索要
+  const pwd = getWalletPassword();
+  if (!pwd) {
+    const e = new Error('wallets.json 是旧版密码加密(v1)。设置一次旧密码环境变量 FTS_WALLET_PASSWORD 后运行脚本即可自动迁移为免密码自动加密(之后不再需要)');
+    e.code = 'LEGACY_PASSWORD_REQUIRED';
+    throw e;
+  }
+  return decryptWalletsFile(data, pwd);
+}
+function readWalletsPlain() {
+  if (!fs.existsSync(WALLETS_FILE)) return { exists: false, plain: { wallets: [] }, encrypted: false };
+  const data = JSON.parse(fs.readFileSync(WALLETS_FILE, 'utf8').replace(/^﻿/, ''));
+  const plain = decryptWalletsObject(data);
+  if (!plain || typeof plain !== 'object' || !Array.isArray(plain.wallets)) throw new Error('wallets.json 结构无效(缺少 wallets 数组)');
+  return { exists: true, plain, encrypted: data.encrypted === true };
+}
+// 统一写盘: 只要 secret.key 可用就写成 v2 加密(私钥 + 地址都在密文里)；写前自检解密。
+function writeWalletsPlain(plain, opts) {
+  opts = opts || {};
+  const obj = { wallets: Array.isArray(plain.wallets) ? plain.wallets : [] };
+  const secret = getOrCreateSecretKey();
+  let out = null, encrypted = false;
+  if (secret) {
+    try {
+      const enc = encryptWalletsAuto(obj, secret);
+      const back = decryptWalletsFile(enc, secret);
+      if (!back || !Array.isArray(back.wallets) || back.wallets.length !== obj.wallets.length) throw new Error('解密后账号数不符');
+      out = enc; encrypted = true;
+    } catch (e) { warn('CFG', '钱包加密自检失败，改为明文写入: ' + e.message); out = null; }
+  }
+  if (!out) out = obj;
+  const tmp = WALLETS_FILE + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(out), { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch (e) { }
+    fs.renameSync(tmp, WALLETS_FILE);
+    try { fs.chmodSync(WALLETS_FILE, 0o600); } catch (e) { }
+  } finally { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e) { } }
+  if (!opts.quiet && encrypted) ok('CFG', 'wallets.json 已自动加密保存(私钥、钱包地址；密钥为本目录 secret.key，无需密码)');
+  return encrypted;
+}
+// config.json 里的敏感值(GitHub 更新 Token)用同一把自动密钥加密成字符串。
+function encryptConfigSecret(text) {
+  const secret = getOrCreateSecretKey();
+  if (!secret) return '';
+  const salt = CRYPTO.randomBytes(16), iv = CRYPTO.randomBytes(12);
+  const key = deriveKey(secret, salt);
+  const cipher = CRYPTO.createCipheriv('aes-256-gcm', key, iv);
+  const enc = Buffer.concat([cipher.update(Buffer.from(String(text), 'utf8')), cipher.final()]);
+  const tag = cipher.getAuthTag(); key.fill(0);
+  const env = { v: AUTO_ENC_VERSION, auto: true, salt: salt.toString('hex'), iv: iv.toString('hex'), tag: tag.toString('hex'), data: enc.toString('hex') };
+  return TOKEN_ENC_PREFIX + Buffer.from(JSON.stringify(env), 'utf8').toString('base64');
+}
+function decryptConfigSecret(blob) {
+  if (typeof blob !== 'string' || !blob.startsWith(TOKEN_ENC_PREFIX)) return '';
+  const secret = readSecretKey();
+  if (!secret) return '';
+  try {
+    const env = JSON.parse(Buffer.from(blob.slice(TOKEN_ENC_PREFIX.length), 'base64').toString('utf8'));
+    const key = deriveKey(secret, Buffer.from(env.salt, 'hex'));
+    const decipher = CRYPTO.createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(env.tag, 'hex'));
+    const dec = Buffer.concat([decipher.update(Buffer.from(env.data, 'hex')), decipher.final()]);
+    key.fill(0);
+    return dec.toString('utf8');
+  } catch (e) { return ''; }
+}
+// 自动加密(v1.11.0): 明文 -> 立即加密；旧版 v1 密码密文 + 环境里有旧密码 -> 迁移为自动加密；v2 -> 无需处理。
+function autoEncryptWallets(opts) {
   opts = opts || {};
   const quiet = !!opts.quiet;
   if (!fs.existsSync(WALLETS_FILE)) { if (!quiet) warn('CFG', '找不到 ' + WALLETS_FILE + '，跳过加密'); return false; }
   let obj;
   try { obj = JSON.parse(fs.readFileSync(WALLETS_FILE, 'utf8').replace(/^﻿/, '')); }
   catch (e) { if (!quiet) warn('CFG', 'wallets.json 解析失败，跳过加密: ' + e.message); return false; }
-  if (obj.encrypted === true) { if (!quiet) info('CFG', 'wallets.json 已是加密格式，跳过'); return false; }
-  if (!obj.wallets || !obj.wallets.length) { if (!quiet) warn('CFG', 'wallets.json 没有账号，跳过加密'); return false; }
-  if (!password || password.length < 8) { if (!quiet) warn('CFG', '密码少于8位，跳过加密'); return false; }
-  const enc = encryptWalletsFile(obj, password);
-  try {
-    const back = decryptWalletsFile(enc, password);
-    if (!back.wallets || back.wallets.length !== obj.wallets.length) throw new Error('解密后账号数不符');
-  } catch (e) { warn('CFG', '加密自检失败，未写入: ' + e.message); return false; }
-  const tmp = WALLETS_FILE + '.tmp';
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(enc), { mode: 0o600 });
-    fs.renameSync(tmp, WALLETS_FILE);
-  } catch (e) { warn('CFG', '加密写入失败，保持明文: ' + e.message); return false; }
-  finally { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e) { } }
-  ok('CFG', `wallets.json 已加密(${obj.wallets.length} 个账号，密码来自 FTS_WALLET_PASSWORD)`);
-  if (!quiet) warn('CFG', '⚠️ 请务必记住密码，丢失后无法恢复钱包！');
+  if (obj && obj.encrypted === true) {
+    if (obj.auto === true || obj.v === AUTO_ENC_VERSION) return false;    // 已是自动加密
+    const pwd = getWalletPassword();
+    if (!pwd) {
+      if (!quiet) warnOnce('CFG', 'wallets.json 是旧版密码加密(v1)；设置一次 FTS_WALLET_PASSWORD 运行即可自动迁移为免密码自动加密(之后不再需要)', 60000);
+      return false;
+    }
+    let plain;
+    try { plain = decryptWalletsFile(obj, pwd); } catch (e) { warn('CFG', '旧版 wallets.json 解密失败: ' + e.message); return false; }
+    try { writeWalletsPlain(plain, { quiet: true }); } catch (e) { warn('CFG', '迁移自动加密失败: ' + formatError(e)); return false; }
+    if (!quiet) ok('CFG', '旧版密码加密已迁移为自动加密(secret.key，不再需要 FTS_WALLET_PASSWORD)');
+    return true;
+  }
+  if (!obj || !Array.isArray(obj.wallets) || !obj.wallets.length) { if (!quiet) info('CFG', 'wallets.json 没有账号，跳过加密'); return false; }
+  try { writeWalletsPlain(obj, { quiet: true }); } catch (e) { warn('CFG', '自动加密写入失败: ' + formatError(e)); return false; }
+  if (!quiet) ok('CFG', `wallets.json 已自动加密(${obj.wallets.length} 个账号: 私钥与钱包地址；密钥为脚本目录 secret.key，无需手动设环境变量)`);
   return true;
 }
-// 自动加密: 只在设了 FTS_WALLET_PASSWORD 且钱包是明文时加密；没设密码=可选跳过，不阻断。
-function autoEncryptWallets(opts) {
-  const pwd = getWalletPassword();
-  if (!pwd) { info('CFG', '未设置 FTS_WALLET_PASSWORD，保持明文(加密可选，跳过)'); return false; }
-  return encryptWalletsWithPassword(pwd, opts);
-}
-// 内部命令: 向导保存后调用。有环境变量就加密，没有就跳过(不交互、不阻断)。
+// 内部命令: 向导保存/启动时调用(自动，不交互)。
 function cmdAutoEncrypt() { autoEncryptWallets(); exitFlush(0); }
-// 交互式加密(内部保留)
-async function cmdEncrypt() {
-  if (!fs.existsSync(WALLETS_FILE)) { fatal('CFG', '找不到 ' + WALLETS_FILE); exitFlush(1); return; }
-  const raw = fs.readFileSync(WALLETS_FILE, 'utf8').replace(/^﻿/, '');
-  let obj;
-  try { obj = JSON.parse(raw); } catch (e) { fatal('CFG', 'wallets.json 解析失败: ' + e.message); exitFlush(1); return; }
-  if (obj.encrypted === true) { warn('CFG', 'wallets.json 已经是加密格式，无需重复加密'); exitFlush(0); return; }
-  if (!obj.wallets || !obj.wallets.length) { fatal('CFG', 'wallets.json 中没有账号，无需加密'); exitFlush(1); return; }
-  const lines = await readPasswordLines();
-  const p1 = lines[0], p2 = lines[1];
-  if (!p1 || p1.length < 8) { fatal('CFG', '密码不能少于8位，已取消'); exitFlush(1); return; }
-  if (p1 !== p2) { fatal('CFG', '两次密码不一致，已取消'); exitFlush(1); return; }
-  encryptWalletsWithPassword(p1);
-  exitFlush(0);
+
+// ---------------- 钱包管理子命令(供向导调用; 统一经这里读写加密的 wallets.json) ----------------
+async function cmdWalletAdmin() {
+  const sub = String(process.argv[3] || '').toLowerCase();
+  const out = s => process.stdout.write(String(s) + '\n');
+  const die = (code, msg) => { const e = new Error(msg); e.cliExit = code; throw e; };
+  const load = () => { try { return readWalletsPlain(); } catch (e) { die(1, e.message); } };
+  const save = plain => { try { writeWalletsPlain(plain, { quiet: true }); } catch (e) { die(1, '写入 wallets.json 失败: ' + e.message); } };
+  try {
+    if (sub === 'count') { out(load().plain.wallets.length); return; }
+    if (sub === 'check') {
+      const r = load();
+      const n = r.plain.wallets.length;
+      if (!n) die(1, 'wallets.json 中没有账号');
+      out(`已加载 ${n} 个账号配置`);
+      return;
+    }
+    if (sub === 'list') {
+      const r = load();
+      out(JSON.stringify(r.plain.wallets.map((w, i) => ({
+        index: i, address: w.ADDRESS, referrer: w.REFERRER,
+        dailyLimitEnabled: w.DAILY_ENTRY_LIMIT_ENABLED, dailyLimit: w.DAILY_ENTRY_LIMIT
+      }))));
+      return;
+    }
+    if (sub === 'list-text') {
+      const r = load();
+      if (!r.plain.wallets.length) { out('    (还没有账号)'); return; }
+      r.plain.wallets.forEach((w, i) => {
+        let lim;
+        if (w.DAILY_ENTRY_LIMIT_ENABLED === true) lim = `${Math.max(0, Math.floor(Number(w.DAILY_ENTRY_LIMIT) || 0))} 场`;
+        else if (w.DAILY_ENTRY_LIMIT_ENABLED === false) lim = '不限';
+        else if (Number(w.DAILY_ENTRY_LIMIT) > 0) lim = `${Math.floor(Number(w.DAILY_ENTRY_LIMIT))} 场`;
+        else lim = '跟随全局';
+        const ref = /^0x[a-fA-F0-9]{40}$/.test(String(w.REFERRER || '')) ? w.REFERRER : '未设置';
+        out(`    [${i + 1}] ${w.ADDRESS}   推荐人 ${ref}   每日场次 ${lim}`);
+      });
+      return;
+    }
+    if (sub === 'detect-referrer') {
+      const addr = String(process.argv[4] || '').trim();
+      if (!/^0x[a-fA-F0-9]{40}$/.test(addr)) die(2, '地址格式错误');
+      out(await detectReferrerFor(addr));
+      return;
+    }
+    if (sub === 'add') {
+      const lines = String(fs.readFileSync(0, 'utf8')).split(/\r?\n/);
+      const pkRaw = (lines[0] || '').trim().replace(/^0x/i, '');
+      const addr = (lines[1] || '').trim();
+      const refRaw = (lines[2] || '').trim();
+      if (!/^[0-9a-fA-F]{64}$/.test(pkRaw)) die(4, '私钥格式错误(需64位hex)');
+      if (!/^0x[a-fA-F0-9]{40}$/.test(addr)) die(4, '钱包地址格式错误(需0x+40位十六进制)');
+      let derived;
+      try { derived = new ethers.Wallet('0x' + pkRaw).address; } catch (e) { die(4, '私钥无效: ' + e.message); }
+      if (derived.toLowerCase() !== addr.toLowerCase()) die(3, '私钥与地址不匹配(实际 ' + derived + ')，未写入');
+      // 统一存 EIP-55 校验和地址；推荐人非法/留空时用零地址(无推荐人)
+      const addrNorm = ethers.getAddress(addr.toLowerCase());
+      const refNorm = /^0x[a-fA-F0-9]{40}$/.test(refRaw) ? ethers.getAddress(refRaw.toLowerCase()) : ZERO_ADDR;
+      const r = load();
+      if (r.plain.wallets.some(w => String(w.ADDRESS || '').toLowerCase() === addrNorm.toLowerCase())) die(2, '该地址已在列表中');
+      r.plain.wallets.push({ PRIVATE_KEY: pkRaw, ADDRESS: addrNorm, REFERRER: refNorm });
+      save(r.plain);
+      return;
+    }
+    if (sub === 'del') {
+      const idx = Number(process.argv[4]);
+      const r = load();
+      if (!Number.isInteger(idx) || idx < 0 || idx >= r.plain.wallets.length) die(2, '账号索引无效: ' + process.argv[4]);
+      const removed = r.plain.wallets.splice(idx, 1)[0];
+      save(r.plain);
+      out((removed && removed.ADDRESS) || '');
+      return;
+    }
+    // 清空不需要解密旧文件(旧版密码加密忘记密码时也能重录)
+    if (sub === 'clear') { save({ wallets: [] }); return; }
+    if (sub === 'limit') {
+      const idx = Number(process.argv[4]);
+      const mode = String(process.argv[5] ?? '').trim().toLowerCase();
+      const r = load();
+      if (!Number.isInteger(idx) || idx < 0 || idx >= r.plain.wallets.length) die(2, '账号索引无效: ' + process.argv[4]);
+      const w = r.plain.wallets[idx];
+      if (mode === '' || mode === 'keep') { /* 保持不变 */ }
+      else if (mode === 'off' || mode === 'unlimited' || mode === 'none') { w.DAILY_ENTRY_LIMIT_ENABLED = false; delete w.DAILY_ENTRY_LIMIT; }
+      else if (/^\d{1,9}$/.test(mode)) { w.DAILY_ENTRY_LIMIT_ENABLED = true; w.DAILY_ENTRY_LIMIT = Math.floor(Number(mode)); }
+      else die(2, '参数无效(应为数字 / off / keep): ' + mode);
+      save(r.plain);
+      return;
+    }
+    if (sub === 'set-update-token') {
+      const tok = String(fs.readFileSync(0, 'utf8')).trim();
+      let cfg = {};
+      try { cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^﻿/, '')); } catch (e) { cfg = {}; }
+      if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) cfg = {};
+      delete cfg.UPDATE_TOKEN;                     // 不再保留明文 Token
+      if (tok) {
+        const blob = encryptConfigSecret(tok);
+        if (!blob) die(1, '无法创建自动加密密钥 secret.key，Token 未保存');
+        cfg.UPDATE_TOKEN_ENC = blob;
+      } else {
+        delete cfg.UPDATE_TOKEN_ENC;
+      }
+      const tmp = CONFIG_FILE + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n');
+      try { fs.renameSync(tmp, CONFIG_FILE); } finally { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e) { } }
+      return;
+    }
+    if (sub === 'token-status' || sub === 'get-update-token') {
+      let cfg = {};
+      try { cfg = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^﻿/, '')); } catch (e) { cfg = {}; }
+      let tok = '';
+      if (cfg.UPDATE_TOKEN_ENC) tok = decryptConfigSecret(cfg.UPDATE_TOKEN_ENC);
+      else if (cfg.UPDATE_TOKEN) tok = String(cfg.UPDATE_TOKEN);
+      if (sub === 'token-status') out(tok ? 'configured' : '');
+      else out(tok);
+      return;
+    }
+    if (sub === 'legacy-snipe-count') {
+      const r = load();
+      out(r.plain.wallets.filter(w => w.SNIPE_MIN_COUNT !== undefined || w.SNIPE_MAX_COUNT !== undefined || w.SNIPE_DELAY_MS !== undefined).length);
+      return;
+    }
+    if (sub === 'legacy-snipe-clear') {
+      const r = load();
+      r.plain.wallets.forEach(w => { delete w.SNIPE_MIN_COUNT; delete w.SNIPE_MAX_COUNT; delete w.SNIPE_DELAY_MS; });
+      save(r.plain);
+      return;
+    }
+    if (sub === 'encrypt' || sub === 'autoencrypt') { autoEncryptWallets(); return; }
+    die(2, '未知子命令: ' + sub);
+  } catch (e) {
+    if (e && e.cliExit) { console.error(e.message); exitFlush(e.cliExit); }
+    else { console.error('钱包管理失败: ' + formatError(e)); exitFlush(1); }
+  }
 }
 
 // ---------------- v1.9.0: V9/FStar 许可引擎配置 ----------------
@@ -7717,14 +8806,12 @@ function v9EngineSettings() {
     browserLaunchTimeoutMs: CFG.BROWSER_LAUNCH_TIMEOUT_MS,
     extensionMode: CFG.EXTENSION_MODE,
     extensionDir: CFG.EXTENSION_DIR,
-    captchaMode: CFG.CAPTCHA_MODE,
+    // v1.11.0: 验证码只有一个开关；求解器由 v9 引擎自动安装/调用(ddddocr 优先, tesseract.js 兜底)
+    captchaAutoSolve: CFG.CAPTCHA_AUTO_SOLVE !== false,
     captchaMaxAttempts: CFG.CAPTCHA_MAX_ATTEMPTS,
     captchaPauseMs: CFG.CAPTCHA_PAUSE_MS,
     captchaBackoffMs: CFG.CAPTCHA_BACKOFF_MS,
-    captchaCommand: CFG.CAPTCHA_COMMAND,
-    captchaExternalUrl: CFG.CAPTCHA_EXTERNAL_URL,
-    captchaExternalKeyEnv: CFG.CAPTCHA_EXTERNAL_KEY_ENV,
-    captchaManualTimeoutMs: CFG.CAPTCHA_MANUAL_TIMEOUT_MS,
+    captchaSolverDir: path.join(ROOT, 'captcha-solver'),
     logger: v9log
   };
 }
@@ -7748,13 +8835,19 @@ function hookV9Shutdown() {
 
 // ---------------- 主流程 ----------------
 async function main() {
-  if (MODE === 'autoencrypt') return cmdAutoEncrypt();
-  if (MODE === 'encrypt') return cmdEncrypt();
+  if (MODE === 'autoencrypt' || MODE === 'encrypt') return cmdAutoEncrypt();
+  if (MODE === 'wadmin') return cmdWalletAdmin();
   if (MODE === 'sync-web') {
     try {
       const r = await syncWebContracts(true);
       ok('SYS', `网页合约同步完成: 写入 ${r.changed} 项; 抓取 ${r.jsUrls.length} 个 JS`);
       for (const [k, v] of Object.entries(r.accepted)) console.log(`  ${k} = ${v}`);
+      if (r.permitMethods && (r.permitMethods.v9 || r.permitMethods.fstar || r.permitMethods.legacy)) {
+        console.log(`  入场许可方式: V9=${r.permitMethods.v9 || '未识别'} | FStar=${r.permitMethods.fstar || '未识别'}${r.permitMethods.legacy ? ' | 旧版 enterQueue 仍在 bundle 中' : ''}`);
+      }
+      if (r.derived && Object.keys(r.derived).length) {
+        for (const [k, v] of Object.entries(r.derived)) console.log(`  [探测] ${k} = ${v}`);
+      }
       if (r.rejected && Object.keys(r.rejected).length) {
         warn('SYS', `以下字段按安全策略未写回: ${Object.entries(r.rejected).map(([k, v]) => k + '(' + v + ')').join(', ')}`);
       }
@@ -7768,7 +8861,31 @@ async function main() {
     warn('SYS', `配置发现 ${cfgIssues.length} 处问题，已按下列方式处理:`);
     cfgIssues.forEach(s => warn('SYS', '  - ' + s));
   }
-  // v1.9.0: 初始化 V9/FStar 许可与受管浏览器引擎。configure 不启动浏览器；首次入场时才懒加载。
+  // v1.11.0: 钱包/Token 自动加密(免密码, secret.key)；旧版密码加密文件有旧密码环境变量时顺带迁移
+  autoEncryptWallets();
+  const wallets = loadWallets();
+  if (!wallets.length) { fatal('SYS', '没有可用账号，退出(错误码 21)'); exitFlush(21); return; }
+  try { fs.chmodSync(WALLETS_FILE, 0o600); } catch (e) { }
+
+  if (SELFTEST) { selftestWallets = wallets; return selftest(); }
+
+  try { await mgr.pickBest(); }
+  catch (e) { fatal('SYS', 'RPC 初始化失败: ' + formatError(e)); exitFlush(22); return; }
+  // v1.11.0: 从 GAME_URL(主域名或域名下任意网页)自动探测子母币合约、市场合约与入场许可方式，
+  // 链上校验通过/同源的字段直接覆盖到内存 CFG(不写 config.json)；探测失败保留内置/配置值。
+  if (CFG.SITE_DISCOVERY) {
+    try {
+      const d = await withTimeout(discoverSiteConfig({ deep: false }), 45000, 'site-discovery');
+      const applied = Object.entries(d.applied || {});
+      if (applied.length) info('SYS', `站点自动探测(${CFG.GAME_URL}) 更新 ${applied.length} 项: ${applied.map(([k, v]) => k + '=' + v).join(', ')}`);
+      if (d.permitMethods && (d.permitMethods.v9 || d.permitMethods.fstar)) info('SYS', `入场许可方式: V9=${d.permitMethods.v9 || '未识别'} | FStar=${d.permitMethods.fstar || '未识别'}`);
+      const rej = Object.keys(d.rejected || {});
+      if (rej.length) warnOnce('SYS', `站点探测有 ${rej.length} 项未采用(保留配置/默认值): ${rej.join(', ')}`, 300000);
+    } catch (e) {
+      warnOnce('SYS', `站点自动探测失败(不影响运行，使用内置/配置地址): ${formatError(e).slice(0, 140)}`, 300000);
+    }
+  }
+  // v1.9.0: 初始化 V9/FStar 许可与受管浏览器引擎(使用探测后的 CFG)。configure 不启动浏览器；首次入场时才懒加载。
   const v9Loaded = initV9Engine();
   hookV9Shutdown();
 
@@ -7778,22 +8895,14 @@ async function main() {
   info('SYS', `FTS 引擎 v${VERSION} 启动 | 模式=${MODE} | 房间=${CFG.ROOMS.join(',')} | 抢位=[${CFG.SNIPE_MIN_COUNT},${CFG.SNIPE_MAX_COUNT}) | 延迟=${CFG.SNIPE_DELAY_MS}ms | 手续费=${gasDesc}`);
   info('SYS', `V9 入场=${v9Loaded ? '许可链(浏览器/CDP 可用时)' : '引擎未加载'} | 许可API=${CFG.PERMIT_API_BASE} | 风控=${CFG.RISK_CONTROL_ADDR}`);
   if (CFG.FSTAR_ENABLED) {
-    info('SYS', `FStar 联动=开 | 房间=${CFG.FSTAR_ROOMS.join(',')} | 队列=${CFG.FSTAR_QUEUE_ADDR} | 门票=母币 FTS | 许可API=${CFG.FSTAR_API_BASE} | 与 V9 共用浏览器/环境/错峰/验证码/抢位区间`);
+    info('SYS', `FStar 联动=开 | 房间=${CFG.FSTAR_ROOMS.join(',')} | 队列=${CFG.FSTAR_QUEUE_ADDR} | 门票=母币 FTS | 门户=${CFG.FSTAR_GAME_URL} | 许可API=${CFG.FSTAR_API_BASE} | 与 V9 共用浏览器/环境/错峰/验证码/抢位区间/领取/灵活资金`);
   } else {
-    info('SYS', 'FStar 联动=关（可通过 --init 的 [20] 或 config.json 的 FSTAR_ENABLED 开启）');
+    info('SYS', 'FStar 联动=关（可在设置 → 子币 / FStar 开启，或手改 config.json 的 FSTAR_ENABLED）');
   }
-  info('SYS', `浏览器自动化=${CFG.BROWSER_AUTO ? `开(${CFG.BROWSER_HEADLESS ? '无头' : '有头'})` : '关(Node 最小请求头)'} | 自动安装=${CFG.BROWSER_AUTO_INSTALL ? '开' : '关'} | 扩展=${CFG.EXTENSION_MODE} | 验证码=${CFG.CAPTCHA_MODE}(最多${CFG.CAPTCHA_MAX_ATTEMPTS}次/暂停${Math.round(CFG.CAPTCHA_PAUSE_MS / 1000)}s)`);
-  info('SYS', `队列合约=${CFG.QUEUE_ADDR} | 中奖自动领取=${CFG.CLAIM_WIN ? '开' : '关'} | 组矿机=${CFG.MINER_ENABLED ? `${CFG.MINER_MODE}(固定${CFG.MINER_USD}U/老队列 ${CFG.MINER_QUEUE_ADDR})` : '关'} | 矿机产出领取=${CFG.MINING_CLAIM ? `开(每${Math.round(CFG.MINING_CLAIM_MS / 1000)}s检测)` : '关'}`);
-  autoEncryptWallets();   // 可选: 设了 FTS_WALLET_PASSWORD 且明文 -> 自动加密；没设 -> 保持明文不阻断
-  const wallets = loadWallets();
-  if (!wallets.length) { fatal('SYS', '没有可用账号，退出(错误码 21)'); exitFlush(21); return; }
-  try { fs.chmodSync(WALLETS_FILE, 0o600); } catch (e) { }
-
-  if (SELFTEST) { selftestWallets = wallets; return selftest(); }
-
-  try { await mgr.pickBest(); }
-  catch (e) { fatal('SYS', 'RPC 初始化失败: ' + formatError(e)); exitFlush(22); return; }
-  // 网页合约同步: 默认关闭(WEB_AUTO_SYNC=false)。开启后也只在链上校验通过且非资金字段时写回。
+  info('SYS', `浏览器自动化=${CFG.BROWSER_AUTO ? `开(${CFG.BROWSER_HEADLESS ? '无头' : '有头'})` : '关(Node 最小请求头)'} | 自动安装=${CFG.BROWSER_AUTO_INSTALL ? '开' : '关'} | 扩展=${CFG.EXTENSION_MODE} | 验证码自动识别=${CFG.CAPTCHA_AUTO_SOLVE ? '开' : '关'}(最多${CFG.CAPTCHA_MAX_ATTEMPTS}次/暂停${Math.round(CFG.CAPTCHA_PAUSE_MS / 1000)}s)`);
+  info('SYS', `队列合约=${CFG.QUEUE_ADDR} | 授权模式=${CFG.APPROVE_MODE} | 中奖自动领取=${CFG.CLAIM_WIN ? '开' : '关'} | 组矿机=${CFG.MINER_ENABLED ? `${CFG.MINER_MODE}(固定${CFG.MINER_USD}U/老队列 ${CFG.MINER_QUEUE_ADDR})` : '关'} | 矿机产出领取=${CFG.MINING_CLAIM ? `开(每${Math.round(CFG.MINING_CLAIM_MS / 1000)}s检测)` : '关'}`);
+  info('SYS', `每日场次限制: V9=${CFG.DAILY_ENTRY_LIMIT_ENABLED ? `开(${CFG.DAILY_ENTRY_LIMIT} 场)` : '关(不限)'} | FStar=${CFG.FSTAR_DAILY_ENTRY_LIMIT_ENABLED ? `开(${CFG.FSTAR_DAILY_ENTRY_LIMIT} 场)` : '关(不限)'}`);
+  // 网页合约写回(默认关闭 WEB_AUTO_SYNC=false): 开启后也只在链上校验通过且非资金字段时写回 config.json。
   if (CFG.WEB_AUTO_SYNC && MODE === 'run') {
     syncWebContracts(true, false)   // 启动用轻量扫描(不拖带宽)，--probe 开头的网页探测才是完整扫描
       .then(r => { if (r.changed) warn('SYS', `网页检测到 ${r.changed} 个合约地址变化，已写入 config.json，重启后生效`); })
@@ -7809,7 +8918,7 @@ async function main() {
       max: num(w.SNIPE_MAX_COUNT, CFG.SNIPE_MAX_COUNT),
       delayMs: num(w.SNIPE_DELAY_MS, CFG.SNIPE_DELAY_MS),
       mutex: new (class { constructor() { this.q = Promise.resolve(); } async acquire() { let rel; const next = new Promise(r => rel = r); const prev = this.q; this.q = this.q.then(() => next); await prev; return rel; } })(),
-      acted: new Set(), fstarActed: new Set(), claimed: new Set(), nonce: null, busy: false,
+      acted: new Set(), fstarActed: new Set(), claimed: new Set(), fstarClaimed: new Set(), nonce: null, busy: false,
       bnbCache: null,
       stats: { sent: 0, failed: 0 }
     };
@@ -7834,10 +8943,12 @@ async function main() {
     const loopDelay = loopIdx++ * CFG.ACCOUNT_STAGGER_MS;
     if (loopDelay > 0) {
       setTimeout(() => claimLoop(inst), loopDelay);
+      if (CFG.FSTAR_ENABLED) setTimeout(() => fstarClaimLoop(inst), loopDelay);   // v1.11.0: 子币自动领取(与母币同一套机制)
       if (CFG.MINER_ENABLED) setTimeout(() => minerLoop(inst), loopDelay);
       if (CFG.MINING_CLAIM) setTimeout(() => miningClaimLoop(inst), loopDelay);
     } else {
       claimLoop(inst);
+      if (CFG.FSTAR_ENABLED) fstarClaimLoop(inst);
       if (CFG.MINER_ENABLED) minerLoop(inst);
       if (CFG.MINING_CLAIM) miningClaimLoop(inst);
     }
@@ -8272,6 +9383,11 @@ $UpdateJs = @'
  * 配置: config.json 里 UPDATE_REPO / UPDATE_TOKEN；也可用环境变量
  *   FTS_UPDATE_REPO / FTS_UPDATE_TOKEN
  *
+ * v1.11.0:
+ *   - GitHub 更新 Token 自动加密：config.json 的 UPDATE_TOKEN_ENC（ftssec1:…，scrypt + AES-256-GCM，
+ *     密钥为本目录 secret.key）；兼容旧明文 UPDATE_TOKEN 与环境变量 FTS_UPDATE_TOKEN
+ *   - 支持 FTS_GITHUB_API_BASE 覆盖 API 基址（自建镜像 / 测试）
+ *   - 配套 scripts/update.sh / update.ps1 在缺 Node/npm 时自动安装运行时与依赖
  * v1.10.0:
  *   - 私有仓库实测：github.com/.../releases/download/... 即使带 PAT 也返回 404；
  *     下载改为先试 browser_download_url（公开仓库直链），失败回退 API asset 端点
@@ -8302,8 +9418,40 @@ function readJson(p) {
   try { return JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')); } catch (e) { return null; }
 }
 const cfg = readJson(path.join(DIR, 'config.json')) || {};
+// v1.11.0: GitHub 更新 Token 自动加密存储(config.json 的 UPDATE_TOKEN_ENC, 密钥为本目录 secret.key)。
+// 兼容旧的明文 UPDATE_TOKEN 与环境变量 FTS_UPDATE_TOKEN。
+function readSecretKey(dir) {
+  try {
+    const raw = fs.readFileSync(path.join(dir, 'secret.key'), 'utf8').trim();
+    if (/^[0-9a-fA-F]{64,}$/.test(raw) && raw.length % 2 === 0) return raw.toLowerCase();
+  } catch (e) { }
+  return null;
+}
+function decryptConfigSecret(blob, dir) {
+  if (typeof blob !== 'string' || !blob.startsWith('ftssec1:')) return '';
+  const secret = readSecretKey(dir);
+  if (!secret) return '';
+  try {
+    const env = JSON.parse(Buffer.from(blob.slice('ftssec1:'.length), 'base64').toString('utf8'));
+    const key = crypto.scryptSync(secret, Buffer.from(env.salt, 'hex'), 32, { N: 16384, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'hex'));
+    decipher.setAuthTag(Buffer.from(env.tag, 'hex'));
+    const dec = Buffer.concat([decipher.update(Buffer.from(env.data, 'hex')), decipher.final()]);
+    key.fill(0);
+    return dec.toString('utf8');
+  } catch (e) { return ''; }
+}
+function getUpdateToken() {
+  if (process.env.FTS_UPDATE_TOKEN) return process.env.FTS_UPDATE_TOKEN;
+  const enc = decryptConfigSecret(cfg.UPDATE_TOKEN_ENC, DIR);
+  if (enc) return enc;
+  if (typeof cfg.UPDATE_TOKEN === 'string' && cfg.UPDATE_TOKEN) return cfg.UPDATE_TOKEN;
+  return '';
+}
 const REPO = process.env.FTS_UPDATE_REPO || cfg.UPDATE_REPO || '0041995/FTS-Queue-Bot';
-const TOKEN = process.env.FTS_UPDATE_TOKEN || cfg.UPDATE_TOKEN || '';
+const TOKEN = getUpdateToken();
+// 测试/镜像可覆盖 GitHub API 基址(默认官方)；下载仍使用 API 返回的 asset.url / browser_download_url
+const API_BASE = String(process.env.FTS_GITHUB_API_BASE || 'https://api.github.com').replace(/\/+$/, '');
 const ASSET = argOf('asset') || (process.platform === 'win32' ? 'autofts.ps1' : 'autofts.sh');
 const CURRENT = (argOf('current') || '0.0.0').replace(/^v/i, '');
 const TARGET = path.join(DIR, ASSET);
@@ -8404,7 +9552,7 @@ function expectHash(sumsTxt, name) {
 
   let rel;
   try {
-    const r = await api(`https://api.github.com/repos/${REPO}/releases/latest`);
+    const r = await api(`${API_BASE}/repos/${REPO}/releases/latest`);
     if (r.status === 404) { out('SKIP_PRIVATE_OR_NOT_FOUND'); return; }
     if (r.status === 401 || r.status === 403 || r.status === 429) {
       // 公开仓库未认证请求撞上限流也是 403，不能一律提示"需要 token"
@@ -8547,17 +9695,20 @@ if ($Mode -eq 'probe') {
     exit $LASTEXITCODE
 }
 
-# --update: 原地替换脚本（私有仓库需在 config.json 写 UPDATE_TOKEN）
+# --update: 原地替换脚本（私有仓库需在向导里设置 GitHub Token，自动加密保存）
 if ($Mode -eq 'update') {
     Write-Host ""
-    & $Script:NodeExe update.js --apply --current="1.10.0" --asset=autofts.ps1
+    & $Script:NodeExe update.js --apply --current="1.11.0" --asset=autofts.ps1
     exit $LASTEXITCODE
 }
 
 # ============================================================
-# [3/5] 引导配置页
+# [3/8] 引导配置页 (v1.11.0 整理: 顶层按类别分组，子菜单只放同类设置)
 # ============================================================
-# 只放"日常真的要改"的项；节点池、并发、超时等高级参数请直接改 config.json
+# 只放"日常真的要改"的项；节点池、并发、超时等高级参数请直接改 config.json。
+# v1.11.0: 账号增删改全部经 node core.js wadmin(自动加密的 wallets.json 也能正常读写)；
+#          授权默认无限额度 / 每日场次 0 就是 0 场 / 验证码只有一个开关；
+#          网站只填 GAME_URL 自动探测子母币合约与许可方式；GitHub Token 只加密保存。
 
 $Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
 $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
@@ -8565,14 +9716,19 @@ $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
 $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
 $Script:WizFlex = '0'
 $Script:WizUpdateToken = ''
+$Script:WizLegacyUpdateToken = ''
+$Script:WizTokenAction = 'keep'      # keep | set | clear
+$Script:WizTokenConfigured = '0'
 $Script:WizAutoUpdate = '0'   # v1.7.1: 自动更新开关与 token 解绑，默认关
 $Script:WizBuyOn = '0'; $Script:WizBuyMaxPrice = ''; $Script:WizBuyMaxTotal = ''
 $Script:WizSellOn = '0'; $Script:WizSellMode = 'fixed'; $Script:WizSellPrice = ''; $Script:WizSellAmount = ''
-$Script:WizApproveMode = 'rounds'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''
+# 授权额度(v1.11.0): infinite(默认, 有无限给无限) / webpage(跟随官网) / rounds / usd
+$Script:WizApproveMode = 'infinite'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''; $Script:WizFstarWebRounds = '10'
 $Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
-$Script:WizDailyLimit = '0'
-# ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
-# 布尔在向导内用 '0'/'1' 表示，写入 config.json 时统一序列化为 true/false。
+# 每日场次(v1.11.0): '1' 才是开启限制，此时数值 0 就是 0 场；'0' = 关闭限制(不限)
+$Script:WizDailyLimitOn = '0'; $Script:WizDailyLimit = '0'
+$Script:WizFstarDailyLimitOn = '0'; $Script:WizFstarDailyEntryLimit = '0'
+# 浏览器自动化 / 扩展 (布尔在向导内用 '0'/'1'，写入 config.json 统一序列化为 true/false)
 $Script:WizBrowserAuto = '1'
 $Script:WizBrowserAutoInstall = '1'
 $Script:WizBrowserHeadless = '1'
@@ -8582,30 +9738,39 @@ $Script:WizBrowserEnvVary = '1'
 $Script:WizBrowserStaggerMs = '1200'
 $Script:WizExtensionMode = 'auto'
 $Script:WizExtensionDir = ''
-$Script:WizCaptchaMode = 'manual'
+# 验证码(v1.11.0): 只有一个开关；求解器由脚本自动安装/调用
+$Script:WizCaptchaAuto = '1'
 $Script:WizCaptchaMaxAttempts = '3'
 $Script:WizCaptchaPauseMs = '300000'
-$Script:WizCaptchaCommand = ''
-# FStar 已上线子币（星辰计划）: 与 V9 母币同时参与，有自己的房间/每日上限/队列/许可 API
+# FStar 子币: 与 V9 同时参与；队列/合约/许可 API 由站点地址自动探测
 $Script:WizFstarEnabled = '1'
 $Script:WizFstarRooms = '0,1,2'
-$Script:WizFstarDailyEntryLimit = '0'
-$Script:WizFstarQueueAddr = '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1'
-$Script:WizFstarApiBase = 'https://fatris.fans/api/fstar-permit'
-$Script:WizAccountCount = -1   # -1 = 未缓存；每次重绘都起 node 会明显卡顿
-$Script:WizAccountStamp = [datetime]::MinValue   # 缓存时 wallets.json 的 mtime
+# 站点(GAME_URL)与自动探测
+$Script:WizGameUrl = ''
+$Script:WizSiteDiscovery = '1'
 
-# 手改 config.json 写成 "abc" 时，后面的 [int] 转换会抛异常把整个向导搞崩。
-# 统一在这里挡一道: 不是合法数字就保留默认值。
 function Test-IsNum { param([string]$v) return ($v -match '^[0-9]+([.][0-9]+)?$') }
 
+# 调用 core.js 子命令(经 stdin 传敏感内容，不放进环境变量/命令行参数)
+function Invoke-Core {
+    param([string[]]$CoreArgs, [string]$StdinText = $null)
+    if ($null -ne $StdinText) {
+        $out = $StdinText | & $Script:NodeExe 'core.js' @CoreArgs 2>&1
+    } else {
+        $out = & $Script:NodeExe 'core.js' @CoreArgs 2>&1
+    }
+    $Script:LastNodeExit = $LASTEXITCODE
+    return $out
+}
+
 function Load-Wiz {
-    if (-not (Test-Path -LiteralPath 'config.json')) { return }
+    if (-not (Test-Path -LiteralPath 'config.json')) { Load-TokenState; return }
     $code = @'
 const fs=require("fs");
 let c={};
-try{c=JSON.parse(fs.readFileSync("config.json","utf8"))}catch(e){}
+try{c=JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,""))}catch(e){}
 const put=(k,v)=>{ if(v!==undefined&&v!==null&&v!=="") console.log(k+"="+(Array.isArray(v)?v.join(","):String(v))); };
+const truthy=v=>v===true||v===1||v==="1"||v==="true"||v==="on";
 put("ROOMS",c.ROOMS);
 put("SNIPE_MIN_COUNT",c.SNIPE_MIN_COUNT);
 put("SNIPE_MAX_COUNT",c.SNIPE_MAX_COUNT);
@@ -8616,25 +9781,40 @@ console.log("GAS_MODE="+(c.GAS_GWEI===null?"auto":"fixed"));
 put("GAS_GWEI",c.GAS_GWEI);
 put("GAS_MAX_GWEI",c.GAS_MAX_GWEI);
 put("GAS_MULT",c.GAS_MULT);
-console.log("MINER_ENABLED="+(c.MINER_ENABLED===true||c.MINER_ENABLED==="true"||c.MINER_ENABLED===1?"1":"0"));
+console.log("MINER_ENABLED="+(truthy(c.MINER_ENABLED)?"1":"0"));
 put("MINER_USD",c.MINER_USD);
 console.log("CLAIM_WIN="+(c.CLAIM_WIN===false||c.CLAIM_WIN===0||c.CLAIM_WIN==="0"||c.CLAIM_WIN==="false"?"0":"1"));
 put("MINER_MODE",c.MINER_MODE);
-console.log("FLEX="+(c.FLEX_DECISION===true||c.FLEX_DECISION==="true"||c.FLEX_DECISION===1?"1":"0"));
-console.log("TRADE_BUY="+(c.TRADE_BUY_ENABLED===true||c.TRADE_BUY_ENABLED==="true"||c.TRADE_BUY_ENABLED===1?"1":"0"));
+console.log("FLEX="+(truthy(c.FLEX_DECISION)?"1":"0"));
+console.log("TRADE_BUY="+(truthy(c.TRADE_BUY_ENABLED)?"1":"0"));
 put("TRADE_BUY_MAX_PRICE",c.TRADE_BUY_MAX_PRICE);
 put("TRADE_BUY_MAX_TOTAL",c.TRADE_BUY_MAX_TOTAL);
-console.log("TRADE_SELL="+(c.TRADE_SELL_ENABLED===true||c.TRADE_SELL_ENABLED==="true"||c.TRADE_SELL_ENABLED===1?"1":"0"));
+console.log("TRADE_SELL="+(truthy(c.TRADE_SELL_ENABLED)?"1":"0"));
 put("TRADE_SELL_MODE",c.TRADE_SELL_MODE);
 put("TRADE_SELL_PRICE",c.TRADE_SELL_PRICE);
 put("TRADE_SELL_AMOUNT",c.TRADE_SELL_AMOUNT);
-if(c.APPROVE_USD!==undefined&&c.APPROVE_USD!==null){console.log("APPROVE_MODE=usd");put("APPROVE_USD",c.APPROVE_USD);}
-else{console.log("APPROVE_MODE=rounds");put("APPROVE_ROUNDS",c.APPROVE_ROUNDS);}
-console.log("AUTO_UPDATE="+(c.AUTO_UPDATE===true||c.AUTO_UPDATE===1||c.AUTO_UPDATE==="true"?"1":"0"));
+const am=String(c.APPROVE_MODE||"").toLowerCase();
+if(["infinite","webpage","rounds","usd"].indexOf(am)>=0) console.log("APPROVE_MODE="+am);
+else if(c.APPROVE_USD!==undefined&&c.APPROVE_USD!==null) console.log("APPROVE_MODE=usd");
+else console.log("APPROVE_MODE=rounds");
+put("APPROVE_USD",c.APPROVE_USD);
+put("APPROVE_ROUNDS",c.APPROVE_ROUNDS);
+put("FSTAR_APPROVE_WEB_ROUNDS",c.FSTAR_APPROVE_WEB_ROUNDS);
+console.log("AUTO_UPDATE="+(truthy(c.AUTO_UPDATE)?"1":"0"));
 put("DAILY_ENTRY_LIMIT",c.DAILY_ENTRY_LIMIT);
-console.log("WEB_SYNC="+(c.WEB_AUTO_SYNC===true||c.WEB_AUTO_SYNC===1||c.WEB_AUTO_SYNC==="true"?"1":"0"));
-console.log("WEB_FUNDS="+(c.WEB_SYNC_ALLOW_FUNDS_KEYS===true||c.WEB_SYNC_ALLOW_FUNDS_KEYS===1||c.WEB_SYNC_ALLOW_FUNDS_KEYS==="true"?"1":"0"));
-// ---- v1.9.0 追加字段: 缺失/空值不输出，向导保持默认；只有 config 里确实有值才覆盖 ----
+{
+  const on=(c.DAILY_ENTRY_LIMIT_ENABLED!==undefined&&c.DAILY_ENTRY_LIMIT_ENABLED!==null&&c.DAILY_ENTRY_LIMIT_ENABLED!=="")
+    ? truthy(c.DAILY_ENTRY_LIMIT_ENABLED) : (Number(c.DAILY_ENTRY_LIMIT)>0);
+  console.log("DAILY_LIMIT_ON="+(on?"1":"0"));
+}
+put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
+{
+  const on=(c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!==undefined&&c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!==null&&c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED!=="")
+    ? truthy(c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED) : (Number(c.FSTAR_DAILY_ENTRY_LIMIT)>0);
+  console.log("FSTAR_DAILY_LIMIT_ON="+(on?"1":"0"));
+}
+console.log("WEB_SYNC="+(truthy(c.WEB_AUTO_SYNC)?"1":"0"));
+console.log("WEB_FUNDS="+(truthy(c.WEB_SYNC_ALLOW_FUNDS_KEYS)?"1":"0"));
 put("BROWSER_AUTO",c.BROWSER_AUTO);
 put("BROWSER_AUTO_INSTALL",c.BROWSER_AUTO_INSTALL);
 put("BROWSER_HEADLESS",c.BROWSER_HEADLESS);
@@ -8644,19 +9824,18 @@ put("BROWSER_ENV_VARY",c.BROWSER_ENV_VARY);
 put("BROWSER_STAGGER_MS",c.BROWSER_STAGGER_MS);
 put("EXTENSION_MODE",c.EXTENSION_MODE);
 put("EXTENSION_DIR",c.EXTENSION_DIR);
-put("CAPTCHA_MODE",c.CAPTCHA_MODE);
+if(c.CAPTCHA_AUTO_SOLVE!==undefined&&c.CAPTCHA_AUTO_SOLVE!==null&&c.CAPTCHA_AUTO_SOLVE!=="") console.log("CAPTCHA_AUTO="+(truthy(c.CAPTCHA_AUTO_SOLVE)?"1":"0"));
+else console.log("CAPTCHA_AUTO="+(String(c.CAPTCHA_MODE||"").toLowerCase()==="disabled"?"0":"1"));
 put("CAPTCHA_MAX_ATTEMPTS",c.CAPTCHA_MAX_ATTEMPTS);
 put("CAPTCHA_PAUSE_MS",c.CAPTCHA_PAUSE_MS);
-put("CAPTCHA_COMMAND",c.CAPTCHA_COMMAND);
 put("FSTAR_ENABLED",c.FSTAR_ENABLED);
 put("FSTAR_ROOMS",c.FSTAR_ROOMS);
-put("FSTAR_DAILY_ENTRY_LIMIT",c.FSTAR_DAILY_ENTRY_LIMIT);
-put("FSTAR_QUEUE_ADDR",c.FSTAR_QUEUE_ADDR);
-put("FSTAR_API_BASE",c.FSTAR_API_BASE);
+put("GAME_URL",c.GAME_URL);
+console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===null||c.SITE_DISCOVERY===""?"1":(truthy(c.SITE_DISCOVERY)?"1":"0")));
 '@
     $lines = Invoke-NodeJs 'cfg-read' $code
     foreach ($l in $lines) {
-        if ($l -match '^([A-Z_]+)=(.*)$') {
+        if ("$l" -match '^([A-Z_]+)=(.*)$') {
             $k = $Matches[1]; $v = $Matches[2]
             switch ($k) {
                 'ROOMS'             { if ($v -match '^[0-2](,[0-2])*$') { $Script:WizRooms = $v } }
@@ -8667,8 +9846,6 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                     # config.json 被手改成非法值时不能把整个向导搞崩
                     try {
                         $Script:WizClaim = [string][int]([double]$v / 1000)
-                        # 500ms 会被截成 0；存回去就是 0 -> claimLoop 几乎不停顿，
-                        # 退款扫描会把节点打到 429，反而漏领
                         if ([int]$Script:WizClaim -lt 10) { $Script:WizClaim = '10' }
                     } catch { }
                 }
@@ -8680,7 +9857,6 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                 'MINER_ENABLED'     { if ($v -eq '1') { $Script:WizMiner = '1' } else { $Script:WizMiner = '0' } }
                 'MINER_USD'         { if (Test-IsNum $v) { $Script:WizMinerUsd = $v } }
                 'CLAIM_WIN'         { if ($v -eq '1') { $Script:WizClaimWin = '1' } else { $Script:WizClaimWin = '0' } }
-                'UPDATE_TOKEN'      { $Script:WizUpdateToken = $v }
                 'AUTO_UPDATE'       { if ($v -eq '1' -or $v -eq 'true') { $Script:WizAutoUpdate = '1' } else { $Script:WizAutoUpdate = '0' } }
                 'MINER_MODE'        { if ($v -in @('old','new','both')) { $Script:WizMinerMode = $v } }
                 'FLEX'              { if ($v -eq '1') { $Script:WizFlex = '1' } else { $Script:WizFlex = '0' } }
@@ -8691,13 +9867,25 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                 'TRADE_SELL_MODE'   { if ($v -in @('fixed','spotminus')) { $Script:WizSellMode = $v } }
                 'TRADE_SELL_PRICE'  { if (Test-IsNum $v) { $Script:WizSellPrice = $v } }
                 'TRADE_SELL_AMOUNT' { if (Test-IsNum $v) { $Script:WizSellAmount = $v } }
-                'DAILY_ENTRY_LIMIT' { if (Test-IsNum $v) { $Script:WizDailyLimit = $v } }
                 'WEB_SYNC'          { if ($v -eq '1') { $Script:WizWebSync = '1' } else { $Script:WizWebSync = '0' } }
                 'WEB_FUNDS'         { if ($v -eq '1') { $Script:WizWebFunds = '1' } else { $Script:WizWebFunds = '0' } }
-                'APPROVE_MODE'      { if ($v -in @('rounds','usd')) { $Script:WizApproveMode = $v } }
+                'APPROVE_MODE'      { if ($v -in @('infinite','webpage','rounds','usd')) { $Script:WizApproveMode = $v } }
                 'APPROVE_ROUNDS'    { if (Test-IsNum $v) { $Script:WizApproveRounds = $v } }
                 'APPROVE_USD'       { if (Test-IsNum $v) { $Script:WizApproveUsd = $v } }
-                # ---- v1.9.0 新字段: 只在 config.json 里确实有合法值时才覆盖默认 ----
+                'FSTAR_APPROVE_WEB_ROUNDS' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 1 -and $n -le 100) { $Script:WizFstarWebRounds = [string]$n }
+                }
+                'DAILY_LIMIT_ON'    { if ($v -eq '1') { $Script:WizDailyLimitOn = '1' } else { $Script:WizDailyLimitOn = '0' } }
+                'DAILY_ENTRY_LIMIT' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0) { $Script:WizDailyLimit = [string]$n }
+                }
+                'FSTAR_DAILY_LIMIT_ON' { if ($v -eq '1') { $Script:WizFstarDailyLimitOn = '1' } else { $Script:WizFstarDailyLimitOn = '0' } }
+                'FSTAR_DAILY_ENTRY_LIMIT' {
+                    $n = [long]0
+                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0) { $Script:WizFstarDailyEntryLimit = [string]$n }
+                }
                 'BROWSER_AUTO'         { if ($v -in @('true','1','on')) { $Script:WizBrowserAuto = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserAuto = '0' } }
                 'BROWSER_AUTO_INSTALL' { if ($v -in @('true','1','on')) { $Script:WizBrowserAutoInstall = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserAutoInstall = '0' } }
                 'BROWSER_HEADLESS'     { if ($v -in @('true','1','on')) { $Script:WizBrowserHeadless = '1' } elseif ($v -in @('false','0','off')) { $Script:WizBrowserHeadless = '0' } }
@@ -8710,7 +9898,7 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                 }
                 'EXTENSION_MODE'       { if ($v -in @('auto','on','off')) { $Script:WizExtensionMode = $v.ToLowerInvariant() } }
                 'EXTENSION_DIR'        { $Script:WizExtensionDir = $v }
-                'CAPTCHA_MODE'         { if ($v -in @('manual','local-command','external','disabled')) { $Script:WizCaptchaMode = $v.ToLowerInvariant() } }
+                'CAPTCHA_AUTO'         { if ($v -eq '1') { $Script:WizCaptchaAuto = '1' } else { $Script:WizCaptchaAuto = '0' } }
                 'CAPTCHA_MAX_ATTEMPTS' {
                     $n = [long]0
                     if ([long]::TryParse($v, [ref]$n) -and $n -ge 1 -and $n -le 10) { $Script:WizCaptchaMaxAttempts = [string]$n }
@@ -8719,17 +9907,26 @@ put("FSTAR_API_BASE",c.FSTAR_API_BASE);
                     $n = [long]0
                     if ([long]::TryParse($v, [ref]$n) -and $n -ge 1000) { $Script:WizCaptchaPauseMs = [string]$n }
                 }
-                'CAPTCHA_COMMAND'      { $Script:WizCaptchaCommand = $v }
                 'FSTAR_ENABLED'        { if ($v -in @('true','1','on')) { $Script:WizFstarEnabled = '1' } elseif ($v -in @('false','0','off')) { $Script:WizFstarEnabled = '0' } }
                 'FSTAR_ROOMS'          { if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v } }
-                'FSTAR_DAILY_ENTRY_LIMIT' {
-                    $n = [long]0
-                    if ([long]::TryParse($v, [ref]$n) -and $n -ge 0) { $Script:WizFstarDailyEntryLimit = [string]$n }
-                }
-                'FSTAR_QUEUE_ADDR'     { $Script:WizFstarQueueAddr = $v }
-                'FSTAR_API_BASE'       { $Script:WizFstarApiBase = $v }
+                'GAME_URL'             { $Script:WizGameUrl = $v }
+                'SITE_DISCOVERY'       { if ($v -eq '1') { $Script:WizSiteDiscovery = '1' } else { $Script:WizSiteDiscovery = '0' } }
             }
         }
+    }
+    Load-TokenState
+}
+
+function Load-TokenState {
+    $Script:WizTokenAction = 'keep'
+    $Script:WizUpdateToken = ''
+    $Script:WizLegacyUpdateToken = ''
+    $Script:WizTokenConfigured = '0'
+    $out = Invoke-Core @('wadmin','get-update-token')
+    $tok = (@($out | ForEach-Object { "$_" }) -join '').Trim()
+    if ($Script:LastNodeExit -eq 0 -and $tok) {
+        $Script:WizTokenConfigured = '1'
+        $Script:WizLegacyUpdateToken = $tok
     }
 }
 
@@ -8746,7 +9943,7 @@ function Get-RoomsText {
         }
     }
     if ($out.Count -eq 0) { return '未选择' }
-    return ($out -join ' / ')
+    return ($out -join ' · ')
 }
 
 function Get-GasText {
@@ -8766,49 +9963,42 @@ function Get-MinerText {
 function Get-UpdateText {
     $sw = '关'
     if ($Script:WizAutoUpdate -eq '1') { $sw = '开' }
-    if ([string]::IsNullOrWhiteSpace($Script:WizUpdateToken)) { return "自动更新=$sw | Token 未配置（公开仓库无需 token）" }
-    $t = $Script:WizUpdateToken
-    if ($t.Length -gt 10) { return "自动更新=$sw | Token 已配置（" + $t.Substring(0, 4) + "****" + $t.Substring($t.Length - 4) + "）" }
-    return "自动更新=$sw | Token 已配置"
+    $tk = '未配置'
+    if ($Script:WizTokenAction -eq 'clear') { $tk = '保存后清除' }
+    elseif ($Script:WizTokenAction -eq 'set') { $tk = '已输入新 Token（保存时自动加密，不回显）' }
+    elseif ($Script:WizTokenConfigured -eq '1') { $tk = '已加密保存（不显示）' }
+    return "自动更新=$sw | Token: $tk"
 }
 
 function Edit-Update {
     Show-WizHeader
-    $sw = Read-Menu "    是否启用自动更新? [y/N]（默认关；公开仓库无需 token）"
-    if ($sw -eq 'y' -or $sw -eq 'Y' -or $sw -eq '1') { $Script:WizAutoUpdate = '1' }
-    elseif ($sw -eq 'n' -or $sw -eq 'N' -or $sw -eq '0' -or [string]::IsNullOrWhiteSpace($sw)) { $Script:WizAutoUpdate = '0' }
-    Write-Host "    ---- 自动更新开关 / Token ----"
-    Write-Host "      公开仓库无需 token；只有私有仓库才需要 GitHub 只读 token"
-    Write-Host "      自动更新默认关闭，开启后仍只在空闲窗口替换，不会打断抢单"
-    Write-Host "      Token 直接回车 = 保持；输入 - = 仅清除 Token（不影响开关）"
+    Write-Host "    ---- 自动更新开关 / GitHub Token ----"
+    Write-Host "      公开仓库无需 token；只有私有仓库才需要 GitHub 只读 token。"
+    Write-Host "      Token 由脚本用本目录 secret.key 自动加密保存(UPDATE_TOKEN_ENC)，配置里不留明文，界面不显示。"
+    Write-Host "      自动更新开启后仍只在空闲窗口替换，不会打断抢单。"
     Write-Host "    当前: $(Get-UpdateText)"
-    if ([Console]::IsInputRedirected) {
-        $tok = "$(Read-Host '    粘贴 Token')".Trim()
-    } else {
-        $sec = Read-Host "    粘贴 Token (输入不显示)" -AsSecureString
-        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
-        try { $tok = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
-        $tok = "$tok".Trim()
-    }
+    $Script:WizAutoUpdate = Ask-Bool "启用自动更新?" $Script:WizAutoUpdate
+    Write-Host "      Token 操作: 直接回车=保持；输入 - = 清除；粘贴新 Token = 更新(输入不显示)"
+    $tok = "$(Read-SecretMenu '    GitHub Token')".Trim()
     if ([string]::IsNullOrWhiteSpace($tok)) { return }
-    if ($tok -eq '-') { $Script:WizUpdateToken = ''; Write-Ok "已清除 Token（不影响自动更新开关）"; return }
+    if ($tok -eq '-') { $Script:WizUpdateToken = ''; $Script:WizTokenAction = 'clear'; Write-Ok "将在保存时清除 Token（不影响自动更新开关）"; return }
     if ($tok -notmatch '^(gh[pousr]_\w+|github_pat_\w+)$') { Write-WarnMsg "看起来不像 GitHub token，仍按输入保存" }
-    $Script:WizUpdateToken = $tok
-    Write-Ok "已保存 Token（明文写入本地 config.json，请自行收紧文件权限）"
+    $Script:WizUpdateToken = $tok; $Script:WizTokenAction = 'set'
+    Write-Ok "已记录新 Token（保存配置时自动加密写入，界面不回显）"
 }
 
 function Get-FlexText {
-    if ($Script:WizFlex -eq '1') { return '开(某账号 USDT/BNB 不足时，从富余账号凑转账)' }
-    return '关(各账号独立，不足即跳过)'
+    if ($Script:WizFlex -eq '1') { return '开启 (USDT / BNB / FTS 可互匀)' }
+    return '关闭'
 }
 
 function Edit-Flex {
     Show-WizHeader
     Write-Host "    ---- 灵活资金决策 ----"
-    Write-Host "      开启后: 当某账号 USDT 或 BNB 不足以入场/组矿机时，"
-    Write-Host "      自动从其余富余账号凑 USDT / 匀 BNB 完成本次操作(真实链上转账)。"
+    Write-Host "      开启后: 某账号 USDT / BNB / FTS 不足以入场或组机时，"
+    Write-Host "      自动从其余富余账号匀 USDT、匀 BNB、转 FTS 完成本次操作(真实链上转账)。"
+    Write-Host "      打子币 FStar 需要 FTS 门票：母币账号的富余 FTS 也会被计入并转给不足的账号。"
     Write-Host "      关闭(默认): 各账号独立，不足即跳过，不互相转钱。"
-    Write-Host "      注意: 只在报资金不足时才会触发，余额够时不做任何转账。"
     Write-Host "    当前: $(Get-FlexText)"
     Write-Host "      [1] 开启    [2] 关闭"
     $ans = Read-Menu "    请选择 [1/2]"
@@ -8874,32 +10064,63 @@ function Edit-Sell {
 }
 
 function Get-DailyText {
-    if ($Script:WizDailyLimit -eq '0' -or [string]::IsNullOrWhiteSpace($Script:WizDailyLimit)) { return '关闭(不限)' }
-    return "每天最多 $($Script:WizDailyLimit) 场(全局)"
+    if ($Script:WizDailyLimitOn -ne '1') { return '不限(关闭限制)' }
+    if ($Script:WizDailyLimit -eq '0') { return '开启: 每天 0 场(不允许入场)' }
+    return "开启: 每天最多 $($Script:WizDailyLimit) 场"
 }
+
 function Edit-Daily {
     Show-WizHeader
-    Write-Host "    ---- 每日场次限制 ----"
-    Write-Host "      限制每天最多入场多少次，控制成本与风险。默认关闭。"
-    Write-Host "      全局限制在此设置；单个账号可在 [7] 账号管理 里单独设(留空跟随全局)。"
+    Write-Host "    ---- 每日场次限制 (V9 母币) ----"
+    Write-Host "      关闭 = 不限场次。开启后输入每天最多入场多少场。"
+    Write-Host "      注意: 开启后数值 0 就是 0 场(当天不允许入场)，不是不限；不限请关闭限制。"
+    Write-Host "      单账号可在 [1] 账号管理 → [4] 单账号每日场次限制 单独覆盖(off/数字)。"
     Write-Host "      计数按本地日期，存在 entry-counter.json，重启不清零。"
     Write-Host "    当前: $(Get-DailyText)"
-    $v = Read-Menu "    每天最多多少场 (0=关闭，留空保持)"
-    if ($v) {
-        if ($v -match '^\d+$' -and [int]$v -le 100000) { $Script:WizDailyLimit = $v }
-        else { Write-WarnMsg "需为 0~100000 的整数，保持原值" }
+    $Script:WizDailyLimitOn = Ask-Bool "开启每日场次限制?" $Script:WizDailyLimitOn
+    if ($Script:WizDailyLimitOn -eq '1') {
+        $Script:WizDailyLimit = Ask-Int "每天最多入场场次(0 = 当天 0 场，不允许入场)" $Script:WizDailyLimit 0 100000
     }
-    Start-Sleep -Seconds 1
+}
+
+function Get-FstarDailyText {
+    if ($Script:WizFstarDailyLimitOn -ne '1') { return '不限(关闭限制)' }
+    if ($Script:WizFstarDailyEntryLimit -eq '0') { return '开启: 每天 0 场(不允许入场)' }
+    return "开启: 每天最多 $($Script:WizFstarDailyEntryLimit) 场"
+}
+
+function Edit-FstarDaily {
+    Show-WizHeader
+    Write-Host "    ---- FStar 每日场次限制 ----"
+    Write-Host "      关闭 = 不限场次(与 V9 分开计数)。开启后输入每天最多入场多少场。"
+    Write-Host "      注意: 开启后数值 0 就是 0 场(当天不允许入场)，不是不限；不限请关闭限制。"
+    Write-Host "    当前: $(Get-FstarDailyText)"
+    $Script:WizFstarDailyLimitOn = Ask-Bool "开启 FStar 每日场次限制?" $Script:WizFstarDailyLimitOn
+    if ($Script:WizFstarDailyLimitOn -eq '1') {
+        $Script:WizFstarDailyEntryLimit = Ask-Int "FStar 每天最多入场场次(0 = 当天 0 场，不允许入场)" $Script:WizFstarDailyEntryLimit 0 100000
+    }
+}
+
+function Edit-FstarRooms {
+    Show-WizHeader
+    Write-Host "    ---- FStar 房间 ----"
+    Write-Host "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
+    Write-Host "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
+    Write-Host "      当前: $($Script:WizFstarRooms)"
+    $v = Read-Menu "    请输入(如 0 或 0,1,2；留空保持)"
+    if ([string]::IsNullOrWhiteSpace($v)) { $v = $Script:WizFstarRooms }
+    $v = $v -replace '\s', ''
+    if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v }
+    else { Write-WarnMsg "只能填 0~5，用英文逗号分隔，本次修改已放弃"; Start-Sleep -Seconds 1 }
 }
 
 # ================================================================
-# v1.9.0 追加子菜单: [18] 浏览器自动化 / [19] 验证码兜底 / [20] 子币 / FStar（星辰计划）
-# 只读写新增的 $Script:Wiz* 变量；原 1~17 项的编辑函数一律不动
+# v1.11.0 整理: 按类别分组的子菜单
 # ================================================================
 function Edit-Browser {
     while ($true) {
         Show-WizHeader
-        Write-Host "    ---- 浏览器自动化 ----"
+        Write-Host "    ---- 浏览器自动化 / 扩展 ----"
         Write-Host "      自动选择浏览器: 已安装的 Chrome/Chromium 可直接用；没有时在 [2] 允许的情况下"
         Write-Host "      自动下载受管 Chromium 到脚本目录 browser-cache；也可以 [4] 指定系统/自定义路径。"
         Write-Host "      [1] 自动浏览器       : $(Get-OnOff $Script:WizBrowserAuto)（关闭=只用原 HTTP/链上流程）"
@@ -8967,120 +10188,15 @@ function Edit-Browser {
 }
 
 function Edit-Captcha {
-    while ($true) {
-        Show-WizHeader
-        Write-Host "    ---- 验证码兜底 ----"
-        Write-Host "      默认 manual=人工处理，不自动识别；超限后按暂停时间冷却，不会无限重试刷接口。"
-        Write-Host "      [1] 验证码模式       : $($Script:WizCaptchaMode)"
-        Write-Host "          manual=人工处理（默认）; local-command=调用本地识别命令;"
-        Write-Host "          external=外部识别服务（需在 config.json 显式配置安全字段）; disabled=关闭处理"
-        Write-Host "      [2] 最大尝试次数     : $($Script:WizCaptchaMaxAttempts)（1~10）"
-        Write-Host "      [3] 超限暂停         : $(Get-CaptchaPauseSeconds) 秒（至少 1 秒，保存为毫秒）"
-        $cmdText = $Script:WizCaptchaCommand
-        if ([string]::IsNullOrWhiteSpace($cmdText)) { $cmdText = '未配置（选 local-command 前必须先配置）' }
-        Write-Host "      [4] 本地识别命令     : $cmdText"
-        Write-Host "      [0] 返回"
-        Write-Host "      说明: local-command 会把验证码临时图片路径传给命令，只读取 stdout 最后一行作为答案；"
-        Write-Host "            命令留空时 local-command 不可用，需在此或 config.json 里配置 CAPTCHA_COMMAND。"
-        Write-Host "            external 必须在 config.json 中显式填写安全字段，向导不收集/不显示任何密钥。"
-        $ch = Read-Menu "    请选择"
-        switch ($ch) {
-            '1' {
-                Write-Host "      请选择模式: [1] manual [2] local-command [3] external [4] disabled"
-                $v = Read-Menu "    请选择 [1/2/3/4，回车保持]"
-                switch ($v) {
-                    '1' { $Script:WizCaptchaMode = 'manual' }
-                    'manual' { $Script:WizCaptchaMode = 'manual' }
-                    '2' { $Script:WizCaptchaMode = 'local-command' }
-                    'local-command' { $Script:WizCaptchaMode = 'local-command' }
-                    '3' { $Script:WizCaptchaMode = 'external' }
-                    'external' { $Script:WizCaptchaMode = 'external' }
-                    '4' { $Script:WizCaptchaMode = 'disabled' }
-                    'disabled' { $Script:WizCaptchaMode = 'disabled' }
-                    '' { }
-                    default { Write-WarnMsg "无效选择，保持原值" }
-                }
-                if ($Script:WizCaptchaMode -eq 'local-command' -and [string]::IsNullOrWhiteSpace($Script:WizCaptchaCommand)) {
-                    Write-WarnMsg "local-command 模式还没有配置本地识别命令，请选择 [4] 填写"
-                }
-            }
-            '2' { $Script:WizCaptchaMaxAttempts = Ask-Int "最大尝试次数" $Script:WizCaptchaMaxAttempts 1 10 }
-            '3' {
-                $pauseLong = [long]0
-                if ([long]::TryParse("$($Script:WizCaptchaPauseMs)", [ref]$pauseLong)) { $def = [string][long]($pauseLong / 1000) } else { $def = '300' }
-                if ([long]$def -lt 1) { $def = '1' }
-                $secs = Ask-Int "暂停时间(秒，超过最大尝试后冷却)" $def 1 86400
-                $Script:WizCaptchaPauseMs = [string]([long]$secs * 1000)
-            }
-            '4' {
-                Write-Host "      命令会在调用时收到验证码临时图片路径作为参数，并需把答案写到 stdout 最后一行。"
-                $v = Read-Menu "    本地识别命令 (留空=清除；local-command 模式需先配置)"
-                $Script:WizCaptchaCommand = "$v".Trim()
-                if ($Script:WizCaptchaCommand) {
-                    Write-Ok "已保存本地识别命令"
-                    if ($Script:WizCaptchaMode -ne 'local-command') { Write-Host "    提示: 当前模式是 $($Script:WizCaptchaMode)，切换到 local-command 后才会使用命令" }
-                } else {
-                    Write-WarnMsg "命令已清空；local-command 模式需要先配置命令才能识别"
-                }
-            }
-            '0' { return }
-            default { }
-        }
-    }
-}
-
-function Edit-Fstar {
-    while ($true) {
-        Show-WizHeader
-        Write-Host "    ---- 子币 / FStar（星辰计划） ----"
-        Write-Host "      FStar 是已上线子币，与 V9 母币在同一份单脚本里同时参与；共用浏览器/环境/错峰/验证码/抢位区间/延迟。"
-        Write-Host "      FStar 有独立房间列表、每日上限（与 V9 分开计数）和独立许可 API；门票以 FTS 支付，需先 approve FTS 给 FStar 队列。"
-        Write-Host "      [1] FStar 同时入场   : $(Get-OnOff $Script:WizFstarEnabled)（默认开；FTS 不足/熔断/未开场自动跳过，不影响 V9 母币）"
-        Write-Host "      [2] FStar 房间       : $($Script:WizFstarRooms)（0/1/2 已开放: 门票 3/10/30 FTS；3/4/5 暂未开放）"
-        Write-Host "      [3] FStar 每日上限   : $($Script:WizFstarDailyEntryLimit)（0=不额外限制；链上每日额度始终生效；与 V9 分开计数）"
-        $queueText = $Script:WizFstarQueueAddr
-        if ([string]::IsNullOrWhiteSpace($queueText)) { $queueText = '官方默认（留空）' }
-        $apiText = $Script:WizFstarApiBase
-        if ([string]::IsNullOrWhiteSpace($apiText)) { $apiText = '官方默认（留空）' }
-        Write-Host "      [4] FStar 队列地址   : $queueText"
-        Write-Host "      [5] FStar 许可 API   : $apiText"
-        Write-Host "      [0] 返回"
-        Write-Host "      说明: FStar 官方门户 https://fatris.fans/fstar/ ；每房 100 席、2 名赢家、每地址每轮 1 席。"
-        Write-Host "            [4][5] 是高级项，留空=回落官方默认；FStar 也有自己的 circuitTripped 熔断与每日额度。"
-        $ch = Read-Menu "    请选择"
-        switch ($ch) {
-            '1' { $Script:WizFstarEnabled = Ask-Bool "启用 FStar 子币同时入场?" $Script:WizFstarEnabled }
-            '2' {
-                Write-Host "      选择参与 FStar 的房间（可多选，英文逗号分隔；范围 0-5）"
-                Write-Host "        0 = 3 FTS    1 = 10 FTS    2 = 30 FTS    3/4/5 暂未开放"
-                Write-Host "      当前: $($Script:WizFstarRooms)"
-                $v = Read-Menu "    请输入(如 0 或 0,1,2；留空保持)"
-                if ([string]::IsNullOrWhiteSpace($v)) { $v = $Script:WizFstarRooms }
-                $v = $v -replace '\s', ''
-                if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v }
-                else { Write-WarnMsg "只能填 0~5，用英文逗号分隔，本次修改已放弃" }
-            }
-            '3' { $Script:WizFstarDailyEntryLimit = Ask-Int "FStar 每日场次上限(0=不额外限制，链上每日额度始终生效)" $Script:WizFstarDailyEntryLimit 0 100000 }
-            '4' {
-                Write-Host "      当前: $queueText"
-                Write-Host "      官方默认 FStar lotteryQueue: 0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1"
-                Write-Host "      高级项: 只有确认过的 FStar 队列地址才填；留空=回落官方默认。"
-                $v = Read-Menu "    FStar 队列地址 (留空=官方默认)"
-                $Script:WizFstarQueueAddr = "$v".Trim()
-                if ($Script:WizFstarQueueAddr) { Write-Ok "已设置 FStar 队列地址" } else { Write-Ok "已清空，使用官方默认 FStar 队列地址" }
-            }
-            '5' {
-                Write-Host "      当前: $apiText"
-                Write-Host "      官方默认 FStar 许可 API: https://fatris.fans/api/fstar-permit"
-                Write-Host "      高级项: 许可流程 challenge -> session -> permit；留空=回落官方默认。"
-                $v = Read-Menu "    FStar 许可 API 基础地址 (留空=官方默认)"
-                $Script:WizFstarApiBase = "$v".Trim()
-                if ($Script:WizFstarApiBase) { Write-Ok "已设置 FStar 许可 API" } else { Write-Ok "已清空，使用官方默认 FStar 许可 API" }
-            }
-            '0' { return }
-            default { }
-        }
-    }
+    Show-WizHeader
+    Write-Host "    ---- 验证码自动识别 ----"
+    Write-Host "      开启(默认): 遇到官方验证码时，由脚本自动安装并调用 OCR 求解器识别"
+    Write-Host "                  (ddddocr 优先，tesseract.js 兜底；多轮预处理投票提高准确率)，"
+    Write-Host "                  答案只交给官方验证码接口；连续失败达上限暂停该账号冷却，不会无限刷。"
+    Write-Host "      关闭: 遇到验证码不识别，直接暂停该账号并提示。"
+    Write-Host "      不需要也不支持设置任何命令/脚本/环境变量。"
+    Write-Host "    当前: $(Get-CaptchaText)"
+    $Script:WizCaptchaAuto = Ask-Bool "开启验证码自动识别?" $Script:WizCaptchaAuto
 }
 
 function Get-WebText {
@@ -9092,8 +10208,8 @@ function Get-WebText {
 function Edit-WebSync {
     Show-WizHeader
     Write-Host "    ---- 网页合约自动同步 ----"
-    Write-Host "      游戏网页会换合约。开启后从网页自动读取最新合约地址。"
-    Write-Host "      默认关闭；资金字段写回需单独确认。"
+    Write-Host "      游戏网页会换合约。开启后从网页自动读取最新合约地址(含子母币/市场/许可 API)。"
+    Write-Host "      默认关闭；资金字段写回需单独确认。启动时的站点自动探测由 [6] 网站地址与探测 控制。"
     Write-Host "    当前: $(Get-WebText)"
     Write-Host "      [1] 开启自动同步    [2] 关闭自动同步"
     Write-Host "      [3] 允许资金字段写回 [4] 禁止资金字段写回"
@@ -9108,35 +10224,82 @@ function Edit-WebSync {
     Start-Sleep -Seconds 1
 }
 
-function Get-ApproveText {
-    if ($Script:WizApproveMode -eq 'usd') {
-        if ($Script:WizApproveUsd -eq '0') { return '按 U 数: 0 已废弃，将按 1 场票价授权' }
-        $u = if ($Script:WizApproveUsd) { $Script:WizApproveUsd } else { '未设' }
-        return "按 U 数: 每次授权 ${u} U (上限 100U)"
+function Get-SiteText {
+    $url = $Script:WizGameUrl
+    if ([string]::IsNullOrWhiteSpace($url)) { $url = 'https://fatris.fans/dapp/game' }
+    return "站点 $url · 自动探测 $(Get-OnOff $Script:WizSiteDiscovery)"
+}
+
+function Edit-Site {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 网站地址与自动探测 ----"
+        Write-Host "      只需填站点主域名或域名下的任意网页(如 https://fatris.fans 或 https://fatris.fans/dapp/game)。"
+        Write-Host "      脚本会自动从该站点的页面/JS 探测: V9 母币合约、FStar 子币合约、市场合约、"
+        Write-Host "      子母币入场许可 API 与入场许可方式(enterQueueWithPermit 参数)，并做链上代码校验与同源校验。"
+        $gu = $Script:WizGameUrl
+        if ([string]::IsNullOrWhiteSpace($gu)) { $gu = '默认 https://fatris.fans/dapp/game' }
+        Write-Host "      [1] 网站地址 (GAME_URL) : $gu"
+        Write-Host "      [2] 启动自动探测        : $(Get-OnOff $Script:WizSiteDiscovery)（关闭=只用内置/已配置地址）"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' {
+                Write-Host "      留空=恢复官方默认(https://fatris.fans/dapp/game)。"
+                $v = "$(Read-Menu '    网站地址')".Trim() -replace '\s', ''
+                if ([string]::IsNullOrWhiteSpace($v)) { $Script:WizGameUrl = ''; Write-Ok "已恢复默认站点地址" }
+                elseif ($v -match '^https?://[^/]+') { $Script:WizGameUrl = $v.TrimEnd('/'); Write-Ok "已设置网站地址: $($Script:WizGameUrl)" }
+                else { Write-WarnMsg "网址必须以 http:// 或 https:// 开头" }
+                Start-Sleep -Seconds 1
+            }
+            '2' { $Script:WizSiteDiscovery = Ask-Bool "启用启动时站点自动探测?" $Script:WizSiteDiscovery }
+            '0' { return }
+        }
     }
-    return "按场数: 每次授权 $($Script:WizApproveRounds) 场的票价 (上限 3 场)"
+}
+
+function Get-ApproveText {
+    switch ($Script:WizApproveMode) {
+        'infinite' { return '无限额度优先（有无限给无限，不可用自动回落官网额度）' }
+        'webpage'  { return "跟随官网（V9 1 场票价；FStar $($Script:WizFstarWebRounds) 场票价）" }
+        'usd'      {
+            $u = if ($Script:WizApproveUsd) { $Script:WizApproveUsd } else { '1' }
+            return "按 U 数: ${u} U"
+        }
+        default    { return "按场数: $($Script:WizApproveRounds) 场票价" }
+    }
 }
 function Edit-Approve {
     Show-WizHeader
-    Write-Host "    ---- 授权额度 (USDT approve 的大小) ----"
+    Write-Host "    ---- 授权额度 (approve 大小) ----"
     Write-Host "      每轮入场前都会检查授权，不足时自动补授权。这里决定补多少："
-    Write-Host "        按场数: 授权 = 当前房间票价 x 场数 (例如 10U 房 x 3 场 = 30U)"
-    Write-Host "        按 U 数: 授权 = 固定金额 (v1.7.1 起填 0 已废弃，按 1 场票价处理)"
-    Write-Host "      上限: 按场数最多 3 场、按 U 数最多 100U。approve 不锁资金，减小的是 spender 可划走的上限，不是资金占用。"
+    Write-Host "        [1] 无限额度优先 (默认): 能授无限(MaxUint256)就授无限，一次授权长期可用；"
+    Write-Host "            若代币/合约拒绝无限授权，自动改用官网页面额度"
+    Write-Host "        [2] 跟随官网页面: V9 授权恰好 1 场票价；FStar 授权官网默认档位($($Script:WizFstarWebRounds) 场票价)"
+    Write-Host "        [3] 按场数: 授权 = 房间票价 x 场数 (旧版有限额度)"
+    Write-Host "        [4] 按 U 数: 固定金额 (旧版有限额度)"
+    Write-Host "      approve 不锁资金，减少的是 spender 可划走的上限，不是资金占用。"
     Write-Host "    当前: $(Get-ApproveText)"
-    Write-Host "      [1] 按场数    [2] 按 U 数"
-    $ch = Read-Menu "    请选择 [1/2]"
-    if ($ch -eq '2') {
-        $Script:WizApproveMode = 'usd'
-        $v = Read-Menu "    每次授权多少 U (填 0 已废弃，将按 1 场票价)"
-        if (Test-IsNum $v) { $Script:WizApproveUsd = $v } elseif ($v) { Write-WarnMsg "无效数字，保持原值" }
-        if (-not $Script:WizApproveUsd) { $Script:WizApproveUsd = '1' }
-    } else {
-        $Script:WizApproveMode = 'rounds'
-        $v = Read-Menu "    每次授权多少场的票价 (整数，默认 1)"
-        if ($v -match '^\d+$' -and [int]$v -ge 1 -and [int]$v -le 100) { $Script:WizApproveRounds = $v }
-        elseif ($v) { Write-WarnMsg "需为 1~100 的整数，保持原值" }
+    $ch = Read-Menu "    请选择 [1/2/3/4，回车保持]"
+    switch ($ch) {
+        '1' { $Script:WizApproveMode = 'infinite' }
+        '2' { $Script:WizApproveMode = 'webpage' }
+        '3' {
+            $Script:WizApproveMode = 'rounds'
+            $v = Read-Menu "    每次授权多少场的票价 (整数，默认 $($Script:WizApproveRounds))"
+            if ($v -match '^\d+$' -and [int]$v -ge 1 -and [int]$v -le 100) { $Script:WizApproveRounds = $v }
+            elseif ($v) { Write-WarnMsg "需为 1~100 的整数，保持原值" }
+        }
+        '4' {
+            $Script:WizApproveMode = 'usd'
+            $v = Read-Menu "    每次授权多少 U (留空保持，默认 $($Script:WizApproveUsd))"
+            if (Test-IsNum $v) { $Script:WizApproveUsd = $v } elseif ($v) { Write-WarnMsg "无效数字，保持原值" }
+            if (-not $Script:WizApproveUsd) { $Script:WizApproveUsd = '1' }
+        }
+        '' { }
+        default { Write-WarnMsg "无效选择，保持原值" }
     }
+    Start-Sleep -Seconds 1
 }
 
 function Get-ClaimWinText {
@@ -9145,20 +10308,13 @@ function Get-ClaimWinText {
 }
 
 function Get-AccountCount {
-    $wf = Join-Path $Script:WorkDir 'wallets.json'
-    $stamp = [datetime]::MinValue
-    if (Test-Path -LiteralPath $wf) { $stamp = (Get-Item -LiteralPath $wf).LastWriteTimeUtc }
-    # 缓存有效 = 有值 且 文件没被外部改过
-    if ($Script:WizAccountCount -ge 0 -and $Script:WizAccountStamp -eq $stamp) { return $Script:WizAccountCount }
-    if (-not (Test-Path -LiteralPath $wf)) { $Script:WizAccountCount = 0; $Script:WizAccountStamp = $stamp; return 0 }
-    $code = 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));console.log((d.wallets||[]).length)}catch(e){console.log(0)}'
-    $n = Invoke-NodeJs 'acc-count' $code
-    if ("$n" -match '^\d+$') { $Script:WizAccountCount = [int]$n } else { $Script:WizAccountCount = 0 }
-    $Script:WizAccountStamp = $stamp
-    return $Script:WizAccountCount
+    $out = Invoke-Core @('wadmin','count')
+    $n = "$(@($out | ForEach-Object { "$_" }) | Select-Object -Last 1)".Trim()
+    if ($n -match '^\d+$') { return [int]$n }
+    return 0
 }
 
-# ---- v1.9.0 追加: 浏览器 / 扩展 / 验证码 / FStar 子币 摘要文本 ----
+# ---- v1.9.0/v1.11.0 摘要文本 ----
 function Get-OnOff {
     param([string]$v)
     if ($v -eq '1') { return '开' }
@@ -9199,16 +10355,15 @@ function Get-CaptchaPauseSeconds {
 }
 
 function Get-CaptchaText {
-    return "$($Script:WizCaptchaMode) · 最多 $($Script:WizCaptchaMaxAttempts) 次 · 暂停 $(Get-CaptchaPauseSeconds) 秒"
+    if ($Script:WizCaptchaAuto -eq '1') {
+        return "自动识别=开 · 最多 $($Script:WizCaptchaMaxAttempts) 次 · 暂停 $(Get-CaptchaPauseSeconds) 秒（求解器自动安装/调用）"
+    }
+    return '自动识别=关（遇到验证码暂停该账号并提示）'
 }
 
 function Get-FstarText {
     if ($Script:WizFstarEnabled -ne '1') { return '关' }
-    $out = "开 · 房间 $($Script:WizFstarRooms)"
-    if ($Script:WizFstarDailyEntryLimit -and $Script:WizFstarDailyEntryLimit -ne '0') {
-        $out += " · 每日上限 $($Script:WizFstarDailyEntryLimit)"
-    }
-    return $out
+    return "开 · 房间 $($Script:WizFstarRooms) · $(Get-FstarDailyText)"
 }
 
 function Show-WizHeader {
@@ -9218,26 +10373,19 @@ function Show-WizHeader {
     Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkCyan
     Write-Host "  |          FTS 自动打金 - 引导配置                   |" -ForegroundColor DarkCyan
     Write-Host "  +----------------------------------------------------+" -ForegroundColor DarkCyan
-    Write-Host "    账号数量   : $(Get-AccountCount) 个"
-    Write-Host "    参与房间   : $(Get-RoomsText)"
-    Write-Host "    抢位区间   : $($Script:WizMin) ~ $($Script:WizMax) 人"
-    Write-Host "    抢单延迟   : $($Script:WizDelay) ms"
-    Write-Host "    手续费     : $(Get-GasText)"
-    Write-Host "    领取间隔   : $($Script:WizClaim) 秒"
-    Write-Host "    最低 BNB   : $($Script:WizBnb)"
-    Write-Host "    组矿机     : $(Get-MinerText)"
-    Write-Host "    中奖处理   : $(Get-ClaimWinText)"
-    Write-Host "    灵活资金   : $(Get-FlexText)"
-    Write-Host "    FTS 买入   : $(Get-BuyText)"
-    Write-Host "    FTS 卖出   : $(Get-SellText)"
-    Write-Host "    授权额度   : $(Get-ApproveText)"
-    Write-Host "    网页合约   : $(Get-WebText)"
-    Write-Host "    每日场次   : $(Get-DailyText)"
-    Write-Host "    自动更新   : $(Get-UpdateText)"
-    Write-Host "    浏览器     : $(Get-BrowserText)"
-    Write-Host "    扩展       : $(Get-ExtensionText)"
-    Write-Host "    验证码     : $(Get-CaptchaText)"
-    Write-Host "    FStar 联动 : $(Get-FstarText)"
+    Write-Host "    账号数量 : $(Get-AccountCount) 个"
+    Write-Host "    站点     : $(Get-SiteText)"
+    Write-Host "    参与房间 : V9 $(Get-RoomsText) | FStar $(Get-FstarText)"
+    Write-Host "    抢位     : 区间 $($Script:WizMin)~$($Script:WizMax) 人 · 延迟 $($Script:WizDelay) ms · 手续费 $(Get-GasText)"
+    Write-Host "    资金     : 授权 $(Get-ApproveText)"
+    Write-Host "               每日 V9 $(Get-DailyText) / FStar $(Get-FstarDailyText)"
+    Write-Host "               灵活 $(Get-FlexText) · 最低BNB $($Script:WizBnb) · 领取间隔 $($Script:WizClaim) 秒"
+    Write-Host "    奖励     : $(Get-ClaimWinText) · 组矿机 $(Get-MinerText)"
+    Write-Host "    交易     : 买入 $(Get-BuyText) · 卖出 $(Get-SellText)"
+    Write-Host "    自动化   : 浏览器 $(Get-BrowserText)"
+    Write-Host "               扩展 $(Get-ExtensionText) · 验证码 $(Get-CaptchaText)"
+    Write-Host "    其它     : 网页同步 $(Get-WebText)"
+    Write-Host "               自动更新 $(Get-UpdateText)"
     Write-Host "  ----------------------------------------------------"
 }
 
@@ -9282,7 +10430,7 @@ function Ask-Bool {
 }
 
 function Read-SecretMenu {
-    # 敏感输入(如带账号密码的代理地址): 交互式用 SecureString 不回显；
+    # 敏感输入(如带账号密码的代理地址/Token): 交互式用 SecureString 不回显；
     # 重定向/管道输入不能走 Read-Host(会把输入回显到输出)，改从 stdin 直接读，
     # EOF 返回 $null 时同样按 EOF 退出，绝不无限重试。
     param([string]$Prompt)
@@ -9300,6 +10448,7 @@ function Read-SecretMenu {
 
 function Edit-Rooms {
     Show-WizHeader
+    Write-Host "    ---- V9 参与房间 ----"
     Write-Host "    选择参与的房间(可多选，逗号分隔)"
     Write-Host "      0 = 10U    1 = 50U    2 = 100U"
     Write-Host "    当前: $($Script:WizRooms)"
@@ -9314,7 +10463,8 @@ function Edit-Rooms {
 
 function Edit-Range {
     Show-WizHeader
-    Write-Host "    抢位区间: 当前轮排队人数落在这个范围内才入场"
+    Write-Host "    ---- 抢位人数区间 ----"
+    Write-Host "    当前轮排队人数落在这个范围内才入场"
     Write-Host "      太小 -> 还没轮到你名额就满了；太大 -> 中签率低"
     $lo = Ask-Int "人数下限" $Script:WizMin 0 9999
     $hi = Ask-Int "人数上限" $Script:WizMax 1 10000
@@ -9324,7 +10474,8 @@ function Edit-Range {
 
 function Edit-Delay {
     Show-WizHeader
-    Write-Host "    抢单延迟: 轮次开始后等待多少毫秒再入场"
+    Write-Host "    ---- 抢单延迟 ----"
+    Write-Host "    轮次开始后等待多少毫秒再入场"
     Write-Host "      0 = 立即入场；适当延迟可避开开轮瞬间的拥堵"
     $Script:WizDelay = Ask-Int "延迟(毫秒)" $Script:WizDelay 0 60000
 }
@@ -9350,29 +10501,35 @@ function Edit-Gas {
 
 function Edit-Claim {
     Show-WizHeader
-    Write-Host "    领取返利间隔: 每隔多少秒扫一次可领取的退款/空投"
+    Write-Host "    ---- 领取间隔 ----"
+    Write-Host "    每隔多少秒扫一次可领取的退款/空投/中奖额度(FStar 子币也用这个间隔)"
     Write-Host "      太小浪费节点额度，太大会漏领"
     $Script:WizClaim = Ask-Int "间隔(秒)" $Script:WizClaim 10 3600
 }
 
 function Edit-Bnb {
     Show-WizHeader
-    Write-Host "    最低 BNB 余额: 低于这个值只提醒，不中断运行"
+    Write-Host "    ---- 最低 BNB 余额 ----"
+    Write-Host "    低于这个值只提醒，不中断运行"
     $Script:WizBnb = Ask-Dec "最低 BNB" $Script:WizBnb 0 1
+}
+
+function Edit-ClaimWin {
+    Show-WizHeader
+    Write-Host "    ---- 中奖处理 ----"
+    Write-Host "      每轮 100 席抽 2 名中奖者，由链上 VRF 随机决定，脚本无法操控中不中奖。"
+    Write-Host "      中奖 = 门票自动换成 FTS + 获得等额矿机额度(需在 48 小时内领取)。"
+    Write-Host "    当前: $(Get-ClaimWinText)"
+    Write-Host "      [1] 中奖后自动领取额度    [2] 中奖后不领取"
+    $cw = Read-Menu "    请选择 [1/2]"
+    $Script:WizClaimWin = if ($cw -eq '2') { '0' } else { '1' }
 }
 
 function Edit-Miner {
     Show-WizHeader
-    Write-Host "    ---- 中奖处理 / 组矿机 ----"
-    Write-Host "      说明: 每轮 100 席抽 2 名中奖者，由链上 VRF 随机决定，脚本无法操控中不中奖。"
-    Write-Host "            中奖 = 门票自动换成 FTS + 获得等额矿机额度(需在 48 小时内领取)。"
-    Write-Host "            老系统保留 formLP 接口: 老额度 >= 房间阈值(通常 100U) 后，"
-    Write-Host "            固定支付 100 USDT + 等值 FTS 即可组机，与额度多少无关。"
-    Write-Host "    当前中奖处理: $(Get-ClaimWinText)"
-    Write-Host "      [1] 中奖后自动领取额度    [2] 中奖后不领取"
-    $cw = Read-Menu "    请选择 [1/2]"
-    $Script:WizClaimWin = if ($cw -eq '2') { '0' } else { '1' }
-    Write-Host ""
+    Write-Host "    ---- 组矿机 ----"
+    Write-Host "      老系统保留 formLP 接口: 老额度 >= 房间阈值(通常 100U) 后，固定支付 100 USDT + 等值 FTS 即可组机。"
+    Write-Host "      新版额度按额度实额支付。"
     Write-Host "    当前组矿机: $(Get-MinerText)"
     Write-Host "      [1] 开启组矿机    [2] 关闭"
     $ch = Read-Menu "    请选择 [1/2]"
@@ -9393,46 +10550,21 @@ function Edit-Miner {
     }
 }
 
-function Get-AutoReferrer {
-    param([string]$Addr)
-    $code = @'
-const { JsonRpcProvider, Contract } = require("ethers");
-(async () => {
-  const fs = require("fs");
-  const addr = fs.readFileSync(0, "utf8").trim();
-  const abi = ["function referrerOfV2(address) view returns (address)"];
-  // V9 队列仍保留 referrerOfV2；默认查 V9。若 config.json 里显式配置了 QUEUE_ADDR，则跟随它。
-  let queue = "0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E";
-  try {
-    const cfg = JSON.parse(fs.readFileSync("config.json", "utf8"));
-    if (typeof cfg.QUEUE_ADDR === "string" && /^0x[a-fA-F0-9]{40}$/.test(cfg.QUEUE_ADDR)) queue = cfg.QUEUE_ADDR;
-  } catch (e) {}
-  for (const u of ["https://bsc-rpc.publicnode.com", "https://bsc-dataseed3.bnbchain.org", "https://rpc-bsc.48.club"]) {
-    try {
-      const p = new JsonRpcProvider(u, 56, { staticNetwork: true });
-      const c = new Contract(queue, abi, p);
-      const r = await Promise.race([
-        c.referrerOfV2(addr),
-        new Promise((_, j) => setTimeout(() => j(new Error("timeout")), 12000))
-      ]);
-      console.log(r);
-      process.exit(0);
-    } catch (e) {}
-  }
-  console.log("");
-})();
-'@
-    $out = Invoke-NodeJs 'ref-detect' $code $Addr
-    $line = @($out | Where-Object { $_ -match '^0x[a-fA-F0-9]{40}$' } | Select-Object -Last 1)
-    if ($line.Count -gt 0) { return [string]$line[0] }
-    return ''
+# ---- 账号管理(全部经 node core.js wadmin；自动加密的 wallets.json 也能正常增删改) ----
+function Show-AccountsList {
+    $out = Invoke-Core @('wadmin','list-text')
+    if ($Script:LastNodeExit -ne 0) {
+        foreach ($l in $out) { if ("$l".Trim()) { Write-Host "    $l" -ForegroundColor Yellow } }
+        Write-Host "    （旧版密码加密的 wallets.json 需迁移一次: 设一次旧密码环境变量 FTS_WALLET_PASSWORD 启动即可自动改为免密码自动加密；"
+        Write-Host "      或直接 [3] 清空全部重录。新版加密全程自动，不需要任何密码）"
+        return
+    }
+    foreach ($l in $out) { Write-Host "$l" }
 }
 
 function Add-Account {
     Show-WizHeader
     Write-Host "    ---- 添加账号 ----"
-    if (-not (Test-Path -LiteralPath 'wallets.json')) { Set-Content -LiteralPath 'wallets.json' -Value '{"wallets": []}' -Encoding ASCII }
-
     $pk = ''
     # 注意: Read-Host -AsSecureString 在 stdin 被重定向时(管道/文件)会永久挂起，
     # 既不报错也不返回。所以重定向时退回普通 Read-Host —— 反正没有回显。
@@ -9454,13 +10586,14 @@ function Add-Account {
             $eof++
             if ($eof -ge 3) { Write-Die "输入已结束(EOF)，配置向导退出" }
         } else { $eof = 0 }
-        if ($pk -match '^0x') { $pk = $pk.Substring(2) }
+        $pk = $pk -replace '\s', ''
+        if ($pk -match '^0[xX]') { $pk = $pk.Substring(2) }
         if ($pk -match '^[0-9a-fA-F]{64}$') { break }
         Write-WarnMsg "私钥格式错误(必须是 64 位十六进制)"
     }
     $addr = ''
     while ($true) {
-        $addr = "$(Read-Host '    钱包地址 (0x开头)')".Trim()
+        $addr = "$(Read-Host '    钱包地址 (0x开头)')".Trim() -replace '\s', ''
         if ($pipeMode -and [string]::IsNullOrWhiteSpace($addr)) {
             $eof++
             if ($eof -ge 3) { Write-Die "输入已结束(EOF)，配置向导退出" }
@@ -9470,21 +10603,23 @@ function Add-Account {
     }
     $ref = ''
     $zeroRef = '0x0000000000000000000000000000000000000000'
-    Write-Host "    推荐人地址: 直接回车 = 自动检测链上绑定；确认没有推荐人可填 $zeroRef"
+    Write-Host "    推荐人地址: 直接回车 = 自动检测(链上绑定 + 官网绑定记录)；确认没有推荐人可填 $zeroRef"
     while ($true) {
-        $ref = "$(Read-Host '    推荐人地址 [自动检测]')".Trim()
+        $ref = "$(Read-Host '    推荐人地址 [自动检测]')".Trim() -replace '\s', ''
         if ($pipeMode -and [string]::IsNullOrWhiteSpace($ref)) {
             $eof++
             if ($eof -ge 3) { Write-Die "输入已结束(EOF)，配置向导退出" }
         } else { $eof = 0 }
         if ([string]::IsNullOrWhiteSpace($ref)) {
-            Write-Host "    正在链上查询推荐关系..."
-            $auto = Get-AutoReferrer $addr
-            if ($auto -match '^0x[a-fA-F0-9]{40}$' -and $auto.ToLower() -ne $zeroRef) {
+            Write-Host "    正在链上/官网查询推荐关系..."
+            $out = Invoke-Core @('wadmin','detect-referrer',$addr)
+            $auto = ''
+            foreach ($l in $out) { if ("$l".Trim() -match '^0x[a-fA-F0-9]{40}$') { $auto = "$($l.Trim())" } }
+            if ($auto -and $auto.ToLower() -ne $zeroRef) {
                 $ref = $auto
                 Write-Ok "已自动识别推荐人: $ref"
             } else {
-                Write-WarnMsg "链上没有已绑定的推荐人，将使用零地址（无推荐人）"
+                Write-WarnMsg "链上和官网绑定记录里都没有该地址的推荐人，将使用零地址（无推荐人）"
                 $ref = $zeroRef
             }
             break
@@ -9493,45 +10628,59 @@ function Add-Account {
         Write-WarnMsg "地址格式错误（0x + 40 位十六进制），或直接回车自动检测"
     }
 
-    # 私钥不放进环境变量(同用户可用 Process Explorer / WMI 读到)，改从 stdin 传
-    $code = @'
-const fs=require("fs");
-const lines=fs.readFileSync(0,"utf8").split("\n");
-const pk=(lines[0]||"").trim(), addr=(lines[1]||"").trim(), ref=(lines[2]||"").trim();
-// v1.7.1: 落盘前即时校验私钥是否对应该地址
-const { Wallet }=require("ethers");
-const derived=new Wallet("0x"+pk).address;
-if(derived.toLowerCase()!==addr.toLowerCase()){
-  console.error("私钥与地址不匹配(实际 "+derived+")，未写入"); process.exit(3);
-}
-const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));
-if(d.wallets.some(w=>String(w.ADDRESS).toLowerCase()===addr.toLowerCase())){
-  console.error("该地址已在列表中"); process.exit(2);
-}
-d.wallets.push({PRIVATE_KEY:pk,ADDRESS:addr,REFERRER:ref});
-const tmp="wallets.json.tmp";
-fs.writeFileSync(tmp,JSON.stringify(d,null,2),{mode:0o600});
-try { fs.renameSync(tmp,"wallets.json"); } finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch(e){} } }
-'@
-    $out = Invoke-NodeJs 'wallet-add' $code ($pk + "`n" + $addr + "`n" + $ref)
+    # 私钥/地址/推荐人经 stdin 传给 core.js wadmin add(不放进环境变量/命令行参数)
+    $out = Invoke-Core @('wadmin','add') ($pk + "`n" + $addr + "`n" + $ref)
     if ($Script:LastNodeExit -ne 0) {
-        foreach ($l in $out) { Write-WarnMsg "$l" }
-        Start-Sleep -Seconds 1
+        $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+        if (-not $msg) { $msg = "未知错误(退出码 $($Script:LastNodeExit))" }
+        Write-WarnMsg "添加失败: $msg"
+        Start-Sleep -Seconds 2
         return
     }
-    $Script:WizAccountCount = -1    # 账号变了，缓存失效
-    Set-FileAcl 'wallets.json'      # 重写过的文件 ACL 会重置，重新收紧
-    Write-Ok "账号 $addr 已添加"
+    Set-FileAcl 'wallets.json'
+    Set-FileAcl 'secret.key'
+    Write-Ok "账号 $addr 已添加（已自动加密保存，无需密码）"
+    Start-Sleep -Seconds 1
+}
+
+function Delete-Account {
+    Show-WizHeader
+    Write-Host "    ---- 删除单个账号 ----"
+    Show-AccountsList
+    Write-Host ""
+    $idxRaw = "$(Read-Menu '    要删除的账号序号 (如 2；留空取消)')".Trim()
+    if (-not $idxRaw) { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    if ($idxRaw -notmatch '^[1-9][0-9]*$') { Write-WarnMsg "序号无效"; Start-Sleep -Seconds 1; return }
+    $idx = [int]$idxRaw
+    $n = Get-AccountCount
+    if ($idx -gt $n) { Write-WarnMsg "序号超出范围(共 $n 个账号)"; Start-Sleep -Seconds 1; return }
+    $a = Read-Menu "    确认删除第 $idx 个账号? 不可恢复 (y/N)"
+    if ($a -match '^[Yy]') {
+        $out = Invoke-Core @('wadmin','del',[string]($idx - 1))
+        if ($Script:LastNodeExit -eq 0) {
+            $addr = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+            Write-Ok "已删除账号: $(if ($addr) { $addr } else { "第 $idx 个" })"
+        } else {
+            $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+            Write-WarnMsg "删除失败: $(if ($msg) { $msg } else { '未知错误' })"
+        }
+    } else {
+        Write-Host "    已取消"
+    }
     Start-Sleep -Seconds 1
 }
 
 function Clear-Accounts {
+    Show-WizHeader
+    Write-Host "    ---- 清空全部账号 ----"
     $a = Read-Menu "    确认清空全部账号? 不可恢复 (y/N)"
     if ($a -match '^[Yy]') {
-        Set-Content -LiteralPath 'wallets.json' -Value '{"wallets": []}' -Encoding ASCII
-        $Script:WizAccountCount = -1    # 账号变了，缓存失效
-        Set-FileAcl 'wallets.json'
-        Write-Ok "已清空"
+        $out = Invoke-Core @('wadmin','clear')
+        if ($Script:LastNodeExit -eq 0) { Write-Ok "已清空" }
+        else {
+            $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+            Write-WarnMsg "清空失败: $(if ($msg) { $msg } else { '未知错误' })"
+        }
     } else {
         Write-Host "    已取消"
     }
@@ -9541,26 +10690,28 @@ function Clear-Accounts {
 function Set-AccountLimits {
     Show-WizHeader
     Write-Host "    ---- 单账号每日场次限制 ----"
-    Write-Host "      为每个账号单独设置每天最多入场多少场。"
-    Write-Host "      输入 0 = 该账号不限制；留空 = 跟随全局设置。"
-    Write-Host "      当前全局: $(Get-DailyText)"
-    $code = @'
-const fs=require("fs");
-try{const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));d.wallets.forEach((w,i)=>console.log(i+"|"+w.ADDRESS+"|"+(w.DAILY_ENTRY_LIMIT===undefined?"":w.DAILY_ENTRY_LIMIT)));}catch(e){}
-'@
-    $lines = Invoke-NodeJs 'acc-limits' $code
-    if (-not $lines -or $lines.Count -eq 0) { Write-Host "    (还没有账号)"; Start-Sleep -Seconds 1; return }
-    foreach ($l in $lines) {
-        $p = "$l".Split('|')
-        if ($p.Count -lt 2) { continue }
-        $idx = $p[0]; $addr = $p[1]; $cur = if ($p.Count -gt 2) { $p[2] } else { '' }
-        $hint = if ($cur) { $cur } else { '跟随全局' }
-        $v = Read-Menu "    [$([int]$idx + 1)] $addr  上限 [$hint]"
-        if ($v -match '^\d+$') {
-            $wc = 'try{const fs=require("fs");const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));d.wallets[' + $idx + '].DAILY_ENTRY_LIMIT=Number("' + $v + '");const t="wallets.json.tmp";fs.writeFileSync(t,JSON.stringify(d,null,2),{mode:0o600});try{fs.renameSync(t,"wallets.json")}finally{if(fs.existsSync(t))try{fs.unlinkSync(t)}catch(e){}}}catch(e){console.error(e.message);process.exit(1)}'
-            $null = Invoke-NodeJs 'acc-limit-set' $wc
-            if ($Script:LastNodeExit -ne 0) { Write-WarnMsg "写入失败" }
-        } elseif ($v) { Write-WarnMsg "需为整数，跳过" }
+    Write-Host "      为每个账号单独设置每天最多入场多少场(与 V9/FStar 各自全局限制分别生效)。"
+    Write-Host "      输入数字 = 开启限制(0 = 当天 0 场，不允许入场)；输入 off = 该账号不限；留空 = 保持不变。"
+    Write-Host "      当前全局 V9: $(Get-DailyText)"
+    $out = Invoke-Core @('wadmin','list')
+    $json = (@($out | ForEach-Object { "$_" }) -join "`n").Trim()
+    $arr = @()
+    try { $arr = @($json | ConvertFrom-Json) } catch { $arr = @() }
+    if ($arr.Count -eq 0) { Write-Host "    (还没有账号，先添加账号)"; Start-Sleep -Seconds 1; return }
+    for ($i = 0; $i -lt $arr.Count; $i++) {
+        $w = $arr[$i]
+        $cur = '跟随全局'
+        if ($w.dailyLimitEnabled -eq $true) { $cur = "开启 $($w.dailyLimit) 场" }
+        elseif ($w.dailyLimitEnabled -eq $false) { $cur = '不限' }
+        elseif ([double]$w.dailyLimit -gt 0) { $cur = "开启 $($w.dailyLimit) 场" }
+        $v = "$(Read-Menu "    [$($i + 1)] $($w.address)  每日场次上限 [$cur] (数字=开启; off=不限; 留空=保持)")".Trim()
+        if (-not $v) { continue }
+        $mode = ''
+        if ($v -in @('off','unlimited','none')) { $mode = 'off' }
+        elseif ($v -match '^\d{1,6}$') { $mode = $v }
+        else { Write-WarnMsg "无效输入(数字 / off)，跳过"; continue }
+        $wout = Invoke-Core @('wadmin','limit',[string]$i,$mode)
+        if ($Script:LastNodeExit -ne 0) { Write-WarnMsg "写入失败" }
     }
     Write-Ok "单账号场次限制已更新"
     Start-Sleep -Seconds 1
@@ -9570,27 +10721,25 @@ function Show-Accounts {
     while ($true) {
         Show-WizHeader
         Write-Host "    ---- 账号管理 ----"
-        if (Test-Path -LiteralPath 'wallets.json') {
-            $code = 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));if(!d.wallets.length)console.log("    (还没有账号)");d.wallets.forEach((w,i)=>console.log("    ["+(i+1)+"] "+w.ADDRESS+"   推荐人 "+w.REFERRER+"   场次 "+(w.DAILY_ENTRY_LIMIT===undefined?"跟随全局":w.DAILY_ENTRY_LIMIT)));}catch(e){console.log("    (还没有账号)")}'
-            $lines = Invoke-NodeJs 'acc-list' $code
-            foreach ($l in $lines) { Write-Host "$l" }
-        } else {
-            Write-Host "    (还没有账号)"
-        }
+        Show-AccountsList
         Write-Host "    ------------------------------------------------"
-        Write-Host "      [1] 添加账号    [2] 清空重录    [3] 场次限制    [0] 返回"
+        Write-Host "      [1] 添加账号        [2] 删除单个账号"
+        Write-Host "      [3] 清空全部重录    [4] 单账号每日场次限制"
+        Write-Host "      [0] 返回"
         $ch = Read-Menu "    请选择"
         switch ($ch) {
             '1' { Add-Account }
-            '2' { Clear-Accounts }
-            '3' { Set-AccountLimits }
-            default { return }
+            '2' { Delete-Account }
+            '3' { Clear-Accounts }
+            '4' { Set-AccountLimits }
+            '0' { return }
         }
     }
 }
 
 function Reset-Defaults {
-    $a = Read-Menu "    恢复全部设置为默认值? (y/N)"
+    Show-WizHeader
+    $a = Read-Menu "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N)"
     if ($a -match '^[Yy]') {
         $Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
         $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
@@ -9599,16 +10748,17 @@ function Reset-Defaults {
         $Script:WizFlex = '0'
         $Script:WizBuyOn = '0'; $Script:WizBuyMaxPrice = ''; $Script:WizBuyMaxTotal = ''
         $Script:WizSellOn = '0'; $Script:WizSellMode = 'fixed'; $Script:WizSellPrice = ''; $Script:WizSellAmount = ''
-        $Script:WizApproveMode = 'rounds'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''
-$Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
-$Script:WizDailyLimit = '0'
+        $Script:WizApproveMode = 'infinite'; $Script:WizApproveRounds = '1'; $Script:WizApproveUsd = ''; $Script:WizFstarWebRounds = '10'
+        $Script:WizWebSync = '0'; $Script:WizWebFunds = '0'
+        $Script:WizDailyLimitOn = '0'; $Script:WizDailyLimit = '0'
+        $Script:WizFstarDailyLimitOn = '0'; $Script:WizFstarDailyEntryLimit = '0'
         $Script:WizBrowserAuto = '1'; $Script:WizBrowserAutoInstall = '1'; $Script:WizBrowserHeadless = '1'
         $Script:WizBrowserPath = ''; $Script:WizBrowserProxy = ''; $Script:WizBrowserEnvVary = '1'; $Script:WizBrowserStaggerMs = '1200'
         $Script:WizExtensionMode = 'auto'; $Script:WizExtensionDir = ''
-        $Script:WizCaptchaMode = 'manual'; $Script:WizCaptchaMaxAttempts = '3'; $Script:WizCaptchaPauseMs = '300000'; $Script:WizCaptchaCommand = ''
-        $Script:WizFstarEnabled = '1'; $Script:WizFstarRooms = '0,1,2'; $Script:WizFstarDailyEntryLimit = '0'
-        $Script:WizFstarQueueAddr = '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1'
-        $Script:WizFstarApiBase = 'https://fatris.fans/api/fstar-permit'
+        $Script:WizCaptchaAuto = '1'; $Script:WizCaptchaMaxAttempts = '3'; $Script:WizCaptchaPauseMs = '300000'
+        $Script:WizFstarEnabled = '1'; $Script:WizFstarRooms = '0,1,2'
+        $Script:WizGameUrl = ''; $Script:WizSiteDiscovery = '1'
+        $Script:WizTokenAction = 'keep'; $Script:WizUpdateToken = ''
         Write-Ok "已恢复默认(尚未保存)"
     } else {
         Write-Host "    已取消"
@@ -9645,10 +10795,13 @@ function Save-Wiz {
     $env:WIZ_APPROVE_MODE = $Script:WizApproveMode
     $env:WIZ_APPROVE_ROUNDS = $Script:WizApproveRounds
     $env:WIZ_APPROVE_USD = $Script:WizApproveUsd
-    $env:WIZ_UPDATE_TOKEN = $Script:WizUpdateToken
+    $env:WIZ_FSTAR_WEB_ROUNDS = $Script:WizFstarWebRounds
     $env:WIZ_AUTO_UPDATE = $Script:WizAutoUpdate
     $env:WIZ_WEB_SYNC = $Script:WizWebSync
+    $env:WIZ_DAILY_LIMIT_ON = $Script:WizDailyLimitOn
     $env:WIZ_DAILY_LIMIT = $Script:WizDailyLimit
+    $env:WIZ_FSTAR_DAILY_LIMIT_ON = $Script:WizFstarDailyLimitOn
+    $env:WIZ_FSTAR_DAILY_ENTRY_LIMIT = $Script:WizFstarDailyEntryLimit
     $env:WIZ_WEB_FUNDS = $Script:WizWebFunds
     $env:WIZ_BROWSER_AUTO = $Script:WizBrowserAuto
     $env:WIZ_BROWSER_AUTO_INSTALL = $Script:WizBrowserAutoInstall
@@ -9659,21 +10812,21 @@ function Save-Wiz {
     $env:WIZ_BROWSER_STAGGER_MS = $Script:WizBrowserStaggerMs
     $env:WIZ_EXTENSION_MODE = $Script:WizExtensionMode
     $env:WIZ_EXTENSION_DIR = $Script:WizExtensionDir
-    $env:WIZ_CAPTCHA_MODE = $Script:WizCaptchaMode
+    $env:WIZ_CAPTCHA_AUTO = $Script:WizCaptchaAuto
     $env:WIZ_CAPTCHA_MAX_ATTEMPTS = $Script:WizCaptchaMaxAttempts
     $env:WIZ_CAPTCHA_PAUSE_MS = $Script:WizCaptchaPauseMs
-    $env:WIZ_CAPTCHA_COMMAND = $Script:WizCaptchaCommand
     $env:WIZ_FSTAR_ENABLED = $Script:WizFstarEnabled
     $env:WIZ_FSTAR_ROOMS = $Script:WizFstarRooms
-    $env:WIZ_FSTAR_DAILY_ENTRY_LIMIT = $Script:WizFstarDailyEntryLimit
-    $env:WIZ_FSTAR_QUEUE_ADDR = $Script:WizFstarQueueAddr
-    $env:WIZ_FSTAR_API_BASE = $Script:WizFstarApiBase
+    $env:WIZ_GAME_URL = $Script:WizGameUrl
+    $env:WIZ_SITE_DISCOVERY = $Script:WizSiteDiscovery
 
     $code = @'
 const fs=require("fs");
 let c={};
-try{c=JSON.parse(fs.readFileSync("config.json","utf8"))}catch(e){}
+try{c=JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,""))}catch(e){}
+if(!c||typeof c!=="object"||Array.isArray(c))c={};
 const e=process.env;
+const wizInt=(v,d,lo,hi)=>{const n=Math.floor(Number(v));if(!Number.isFinite(n))return d;if(n<lo)return lo;if(n>hi)return hi;return n;};
 c.ROOMS=String(e.WIZ_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
 c.SNIPE_MIN_COUNT=Number(e.WIZ_MIN);
 c.SNIPE_MAX_COUNT=Number(e.WIZ_MAX);
@@ -9691,12 +10844,10 @@ c.FLEX_DECISION=String(e.WIZ_FLEX)==="1";
 // 界面上只有一个"灵活资金决策"总开关，保存时同步两个子项，避免 config 里旧的 false 把总开关顶掉
 c.FLEX_GAS_POOLING=c.FLEX_DECISION;
 c.FLEX_FUND_AGGREGATION=c.FLEX_DECISION;
-c.UPDATE_TOKEN=String(e.WIZ_UPDATE_TOKEN||"").trim();
 // v1.7.1: 自动更新开关与 token 解绑 —— 公开仓库没有 token 也照样能检查更新
 c.AUTO_UPDATE=String(e.WIZ_AUTO_UPDATE)==="1";
-c.DAILY_ENTRY_LIMIT=Math.max(0,Math.floor(Number(e.WIZ_DAILY_LIMIT||0)));
-c.WEB_AUTO_SYNC=String(e.WIZ_WEB_SYNC)==="1";             // 网页合约自动同步，默认关
-c.WEB_SYNC_ALLOW_FUNDS_KEYS=String(e.WIZ_WEB_FUNDS)==="1"; // 资金字段写回，默认关
+c.WEB_AUTO_SYNC=String(e.WIZ_WEB_SYNC)==="1";
+c.WEB_SYNC_ALLOW_FUNDS_KEYS=String(e.WIZ_WEB_FUNDS)==="1";
 // FTS 自动买卖: 开关默认关；阈值只在用户填了才写入(不设默认值)
 c.TRADE_BUY_ENABLED=String(e.WIZ_BUY_ON)==="1";
 if(String(e.WIZ_BUY_MAX_PRICE||"").trim()!=="")c.TRADE_BUY_MAX_PRICE=Number(e.WIZ_BUY_MAX_PRICE);else delete c.TRADE_BUY_MAX_PRICE;
@@ -9705,42 +10856,55 @@ c.TRADE_SELL_ENABLED=String(e.WIZ_SELL_ON)==="1";
 c.TRADE_SELL_MODE=String(e.WIZ_SELL_MODE||"fixed");
 if(String(e.WIZ_SELL_PRICE||"").trim()!=="")c.TRADE_SELL_PRICE=Number(e.WIZ_SELL_PRICE);else delete c.TRADE_SELL_PRICE;
 if(String(e.WIZ_SELL_AMOUNT||"").trim()!=="")c.TRADE_SELL_AMOUNT=Number(e.WIZ_SELL_AMOUNT);else delete c.TRADE_SELL_AMOUNT;
-// 授权额度: 按U数写 APPROVE_USD(删 APPROVE_ROUNDS)；按场数反之
-if(String(e.WIZ_APPROVE_MODE)==="usd"){
-  // v1.7.1: 0 = 全部余额已废弃；向导与引擎都回落到"按场数 1"
+// 授权额度 v1.11.0: infinite(默认, 有无限给无限) / webpage(跟随官网) / rounds / usd(旧版有限额度)
+const am=["infinite","webpage","rounds","usd"].indexOf(String(e.WIZ_APPROVE_MODE||"").toLowerCase())>=0?String(e.WIZ_APPROVE_MODE).toLowerCase():"infinite";
+c.APPROVE_MODE=am;
+c.FSTAR_APPROVE_WEB_ROUNDS=wizInt(e.WIZ_FSTAR_WEB_ROUNDS,10,1,100);
+if(am==="rounds"){c.APPROVE_ROUNDS=wizInt(e.WIZ_APPROVE_ROUNDS,1,1,100);delete c.APPROVE_USD;}
+else if(am==="usd"){
   const u=Number(String(e.WIZ_APPROVE_USD||"1").trim()||1);
-  if(u>0){c.APPROVE_USD=u;delete c.APPROVE_ROUNDS;}else{c.APPROVE_ROUNDS=1;delete c.APPROVE_USD;}
-}
-else{c.APPROVE_ROUNDS=Math.max(1,Math.floor(Number(e.WIZ_APPROVE_ROUNDS||1)));delete c.APPROVE_USD;}
-// ---- v1.9.0 追加: 浏览器自动化 / 扩展 / 验证码兜底 / FStar 子币 ----
-// 布尔写 true/false，数字写 number，字符串原样；只写这些新键，旧字段与未知字段保留
+  c.APPROVE_USD=(Number.isFinite(u)&&u>0&&u<1e21)?u:1;delete c.APPROVE_ROUNDS;
+}else{delete c.APPROVE_USD;delete c.APPROVE_ROUNDS;}
+// 每日场次 v1.11.0: ENABLED=false 才是不限；ENABLED=true 时数值 0 合法(就是 0 场)
+c.DAILY_ENTRY_LIMIT_ENABLED=String(e.WIZ_DAILY_LIMIT_ON)==="1";
+c.DAILY_ENTRY_LIMIT=wizInt(e.WIZ_DAILY_LIMIT,0,0,1000000);
+c.FSTAR_DAILY_ENTRY_LIMIT_ENABLED=String(e.WIZ_FSTAR_DAILY_LIMIT_ON)==="1";
+c.FSTAR_DAILY_ENTRY_LIMIT=wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT,0,0,1000000);
+// 浏览器 / 扩展
 c.BROWSER_AUTO=String(e.WIZ_BROWSER_AUTO)==="1";
 c.BROWSER_AUTO_INSTALL=String(e.WIZ_BROWSER_AUTO_INSTALL)==="1";
 c.BROWSER_HEADLESS=String(e.WIZ_BROWSER_HEADLESS)==="1";
 c.BROWSER_PATH=String(e.WIZ_BROWSER_PATH||"").trim();
 c.BROWSER_PROXY=String(e.WIZ_BROWSER_PROXY||"").trim();
 c.BROWSER_ENV_VARY=String(e.WIZ_BROWSER_ENV_VARY)==="1";
-const wizInt=(v,d,lo,hi)=>{const n=Math.floor(Number(v));if(!Number.isFinite(n))return d;if(n<lo)return lo;if(n>hi)return hi;return n;};
 c.BROWSER_STAGGER_MS=wizInt(e.WIZ_BROWSER_STAGGER_MS,1200,0,30000);
 c.EXTENSION_MODE=["auto","on","off"].indexOf(String(e.WIZ_EXTENSION_MODE))>=0?String(e.WIZ_EXTENSION_MODE):"auto";
 c.EXTENSION_DIR=String(e.WIZ_EXTENSION_DIR||"").trim();
-c.CAPTCHA_MODE=["manual","local-command","external","disabled"].indexOf(String(e.WIZ_CAPTCHA_MODE))>=0?String(e.WIZ_CAPTCHA_MODE):"manual";
+// 验证码 v1.11.0: 只有一个开关 CAPTCHA_AUTO_SOLVE；清掉旧的手动/命令/外部字段
+c.CAPTCHA_AUTO_SOLVE=String(e.WIZ_CAPTCHA_AUTO)==="1";
 c.CAPTCHA_MAX_ATTEMPTS=wizInt(e.WIZ_CAPTCHA_MAX_ATTEMPTS,3,1,10);
 c.CAPTCHA_PAUSE_MS=wizInt(e.WIZ_CAPTCHA_PAUSE_MS,300000,1000,Number.MAX_SAFE_INTEGER);
-c.CAPTCHA_COMMAND=String(e.WIZ_CAPTCHA_COMMAND||"").trim();
+for(const k of ["CAPTCHA_MODE","CAPTCHA_COMMAND","CAPTCHA_EXTERNAL_URL","CAPTCHA_EXTERNAL_KEY_ENV","CAPTCHA_MANUAL_TIMEOUT_MS","CAPTCHA_API_KEY"])delete c[k];
+// 网站 v1.11.0: 只存 GAME_URL(主域名或域名下任意网页)；市场页跟随同源；子母币合约/许可 API 启动时自动探测
+const gameUrl=String(e.WIZ_GAME_URL||"").trim()||"https://fatris.fans/dapp/game";
+c.GAME_URL=gameUrl;
+let origin="https://fatris.fans";
+try{origin=new URL(gameUrl).origin;}catch(x){}
+c.MARKET_URL=origin==="https://fatris.fans"?"https://fatris.fans/dapp/market":origin+"/dapp/market";
+c.SITE_DISCOVERY=String(e.WIZ_SITE_DISCOVERY)==="1";
+// FStar 子币: 只保留开关/房间/每日上限；队列/API/门户由站点自动探测，清掉旧的手填字段
 c.FSTAR_ENABLED=String(e.WIZ_FSTAR_ENABLED)==="1";
-// FSTAR_ROOMS 与 ROOMS 一样存成数字数组；load 时 node 的 put 会转成逗号字符串
 c.FSTAR_ROOMS=String(e.WIZ_FSTAR_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>=0&&n<=5);
-c.FSTAR_DAILY_ENTRY_LIMIT=wizInt(e.WIZ_FSTAR_DAILY_ENTRY_LIMIT,0,0,Number.MAX_SAFE_INTEGER);
-c.FSTAR_QUEUE_ADDR=String(e.WIZ_FSTAR_QUEUE_ADDR||"").trim();
-c.FSTAR_API_BASE=String(e.WIZ_FSTAR_API_BASE||"").trim();
+delete c.FSTAR_QUEUE_ADDR;delete c.FSTAR_API_BASE;delete c.FSTAR_GAME_URL;
+// Token 不写明文: 保存后经 wadmin set-update-token 用 secret.key 加密为 UPDATE_TOKEN_ENC
+delete c.UPDATE_TOKEN;
 const tmp="config.json.tmp";
 fs.writeFileSync(tmp,JSON.stringify(c,null,2)+"\n");
 try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch(e){} } }
 '@
     $null = Invoke-NodeJs 'cfg-write' $code
     $rc = $Script:LastNodeExit
-    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_UPDATE_TOKEN','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT','WIZ_BROWSER_AUTO','WIZ_BROWSER_AUTO_INSTALL','WIZ_BROWSER_HEADLESS','WIZ_BROWSER_PATH','WIZ_BROWSER_PROXY','WIZ_BROWSER_ENV_VARY','WIZ_BROWSER_STAGGER_MS','WIZ_EXTENSION_MODE','WIZ_EXTENSION_DIR','WIZ_CAPTCHA_MODE','WIZ_CAPTCHA_MAX_ATTEMPTS','WIZ_CAPTCHA_PAUSE_MS','WIZ_CAPTCHA_COMMAND','WIZ_FSTAR_ENABLED','WIZ_FSTAR_ROOMS','WIZ_FSTAR_DAILY_ENTRY_LIMIT','WIZ_FSTAR_QUEUE_ADDR','WIZ_FSTAR_API_BASE') {
+    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_FSTAR_WEB_ROUNDS','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT_ON','WIZ_DAILY_LIMIT','WIZ_FSTAR_DAILY_LIMIT_ON','WIZ_FSTAR_DAILY_ENTRY_LIMIT','WIZ_BROWSER_AUTO','WIZ_BROWSER_AUTO_INSTALL','WIZ_BROWSER_HEADLESS','WIZ_BROWSER_PATH','WIZ_BROWSER_PROXY','WIZ_BROWSER_ENV_VARY','WIZ_BROWSER_STAGGER_MS','WIZ_EXTENSION_MODE','WIZ_EXTENSION_DIR','WIZ_CAPTCHA_AUTO','WIZ_CAPTCHA_MAX_ATTEMPTS','WIZ_CAPTCHA_PAUSE_MS','WIZ_FSTAR_ENABLED','WIZ_FSTAR_ROOMS','WIZ_GAME_URL','WIZ_SITE_DISCOVERY') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     if ($rc -ne 0) { Write-WarnMsg "写入 config.json 失败"; Start-Sleep -Seconds 1; return $false }
@@ -9748,25 +10912,44 @@ try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { tr
     # 所以每次重写都必须重新收紧一次，否则之前设的 ACL 就白做了
     Set-FileAcl 'config.json'
 
-    # 老版本会在每个账号里存 SNIPE_MIN/MAX/DELAY，会覆盖全局设置 -> 提示统一
-    $chk = 'try{const d=JSON.parse(require("fs").readFileSync("wallets.json","utf8"));console.log(d.wallets.filter(w=>w.SNIPE_MIN_COUNT!==undefined||w.SNIPE_MAX_COUNT!==undefined||w.SNIPE_DELAY_MS!==undefined).length)}catch(e){console.log(0)}'
-    $ov = Invoke-NodeJs 'cfg-ovr' $chk
-    if ("$ov" -match '^\d+$' -and [int]$ov -gt 0) {
+    # ---- Token 加密保存/清除 (经 wadmin；成功后清掉内存里的明文) ----
+    if ($Script:WizTokenAction -eq 'set') {
+        $tout = Invoke-Core @('wadmin','set-update-token') $Script:WizUpdateToken
+        if ($Script:LastNodeExit -eq 0) {
+            $Script:WizTokenConfigured = '1'; $Script:WizLegacyUpdateToken = $Script:WizUpdateToken
+            Write-Ok "GitHub Token 已自动加密保存(secret.key，配置里不留明文)"
+        } else {
+            Write-WarnMsg "Token 加密保存失败(检查 secret.key / 目录权限)，Token 未写入"
+        }
+        Set-FileAcl 'secret.key'
+    } elseif ($Script:WizTokenAction -eq 'clear') {
+        $tout = Invoke-Core @('wadmin','set-update-token') ''
+        if ($Script:LastNodeExit -eq 0) { $Script:WizTokenConfigured = '0'; $Script:WizLegacyUpdateToken = ''; Write-Ok "已清除 GitHub Token" }
+        else { Write-WarnMsg "清除 Token 失败" }
+    } elseif ($Script:WizTokenConfigured -eq '1' -and $Script:WizLegacyUpdateToken) {
+        # 旧版 config 里是明文 UPDATE_TOKEN(或旧加密值)：重新写一遍，迁移为 UPDATE_TOKEN_ENC
+        $tout = Invoke-Core @('wadmin','set-update-token') $Script:WizLegacyUpdateToken
+        if ($Script:LastNodeExit -eq 0) { Write-Ok "GitHub Token 已迁移为自动加密保存(不再明文)" }
+        else { Write-WarnMsg "GitHub Token 加密迁移失败(检查 secret.key / 目录权限)" }
+        Set-FileAcl 'secret.key'
+    }
+    $Script:WizTokenAction = 'keep'; $Script:WizUpdateToken = ''
+
+    # 老版本会在每个账号里存 SNIPE_MIN/MAX/DELAY，会覆盖全局设置 -> 提示统一(经 wadmin 处理加密文件)
+    $ovOut = Invoke-Core @('wadmin','legacy-snipe-count')
+    $ov = "$(@($ovOut | ForEach-Object { "$_" }) | Select-Object -Last 1)".Trim()
+    if ($ov -match '^\d+$' -and [int]$ov -gt 0) {
         Write-Host ""
         Write-WarnMsg "有 $ov 个账号带独立抢位设置，会覆盖上面的全局值"
         $a = Read-Menu "    改为统一使用全局设置? (Y/n)"
         if ($a -notmatch '^[Nn]') {
-            $strip = @'
-const fs=require("fs");
-const d=JSON.parse(fs.readFileSync("wallets.json","utf8"));
-d.wallets.forEach(w=>{delete w.SNIPE_MIN_COUNT;delete w.SNIPE_MAX_COUNT;delete w.SNIPE_DELAY_MS;});
-const tmp="wallets.json.tmp";
-fs.writeFileSync(tmp,JSON.stringify(d,null,2),{mode:0o600});
-try { fs.renameSync(tmp,"wallets.json"); } finally { if (fs.existsSync(tmp)) { try { fs.unlinkSync(tmp); } catch(e){} } }
-'@
-            $null = Invoke-NodeJs 'wallet-strip' $strip
-            Set-FileAcl 'wallets.json'   # 同上: rename 会把 ACL 重置成目录继承
-            Write-Ok "已统一为全局设置"
+            $null = Invoke-Core @('wadmin','legacy-snipe-clear')
+            if ($Script:LastNodeExit -eq 0) {
+                Set-FileAcl 'wallets.json'
+                Write-Ok "已统一为全局设置"
+            } else {
+                Write-WarnMsg "清除账号独立设置失败"
+            }
         } else {
             Write-Host "    保留账号独立设置(全局值对这些账号不生效)"
         }
@@ -9774,53 +10957,149 @@ try { fs.renameSync(tmp,"wallets.json"); } finally { if (fs.existsSync(tmp)) { t
     return $true
 }
 
-function Invoke-Wizard {
-    Load-Wiz
+function Show-MainMenu {
+    Write-Host "  -- 设置分类 ----------------------------------------"
+    Write-Host "    [1] 账号管理      查看 / 添加 / 删除账号、单账号场次限制"
+    Write-Host "    [2] 入场与房间    V9 房间 / 抢位区间 / 延迟 / 每日场次限制"
+    Write-Host "    [3] 子币 FStar    FStar 开关 / 房间 / 每日上限"
+    Write-Host "    [4] 资金与授权    授权额度 / 灵活资金 / 最低 BNB"
+    Write-Host "    [5] 市场与领取    FTS 自动买卖 / 领取间隔 / 中奖处理 / 组矿机"
+    Write-Host "    [6] 网站与自动化  网站地址与探测 / 网页同步 / 浏览器·扩展 / 验证码 / 自动更新·Token"
+    Write-Host "    [7] 手续费 / Gas"
+    Write-Host "    [8] 恢复默认值"
+    Write-Host "    [9] 保存并退出"
+    Write-Host "    [0] 不保存退出"
+    Write-Host "  ----------------------------------------------------"
+}
+
+function Show-MenuEntry {
     while ($true) {
         Show-WizHeader
-        Write-Host "      [1] 参与房间          [2] 抢位人数区间"
-        Write-Host "      [3] 抢单延迟          [4] 手续费 / Gas"
-        Write-Host "      [5] 领取返利间隔      [6] 最低 BNB 余额"
-        Write-Host "      [7] 账号管理          [8] 恢复默认值"
-        Write-Host "      [9] 中奖处理/组矿机   [10] 自动更新开关 / Token"
-        Write-Host "      [11] 灵活资金决策     [12] 保存并退出"
-        Write-Host "      [13] FTS自动买入      [14] FTS自动卖出"
-        Write-Host "      [15] 授权额度       [16] 网页合约同步"
-        Write-Host "      [17] 每日场次限制"
-        Write-Host "      [18] 浏览器自动化     [19] 验证码兜底"
-        Write-Host "      [20] 子币 / FStar（星辰计划）"
-        Write-Host "      [0] 不保存退出"
-        Write-Host "  ----------------------------------------------------"
+        Write-Host "    ---- 入场与房间 (V9 母币) ----"
+        Write-Host "      [1] 参与房间       : $(Get-RoomsText)"
+        Write-Host "      [2] 抢位人数区间   : $($Script:WizMin) ~ $($Script:WizMax) 人"
+        Write-Host "      [3] 抢单延迟       : $($Script:WizDelay) ms"
+        Write-Host "      [4] 每日场次限制   : $(Get-DailyText)"
+        Write-Host "      [0] 返回"
         $ch = Read-Menu "    请选择"
         switch ($ch) {
             '1' { Edit-Rooms }
             '2' { Edit-Range }
             '3' { Edit-Delay }
-            '4' { Edit-Gas }
-            '5' { Edit-Claim }
-            '6' { Edit-Bnb }
-            '7' { Show-Accounts }
+            '4' { Edit-Daily }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuFstar {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 子币 FStar（星辰计划） ----"
+        Write-Host "      与 V9 母币同一份脚本同时参与，共用浏览器/环境/验证码/抢位/领取/灵活资金。"
+        Write-Host "      子币网站、队列合约与许可 API 由 [6] 网站地址自动探测，不需要也不能手填。"
+        Write-Host "      [1] FStar 同时入场 : $(Get-OnOff $Script:WizFstarEnabled)"
+        Write-Host "      [2] FStar 房间     : $($Script:WizFstarRooms)（0/1/2: 门票 3/10/30 FTS）"
+        Write-Host "      [3] FStar 每日场次 : $(Get-FstarDailyText)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { $Script:WizFstarEnabled = Ask-Bool "启用 FStar 子币同时入场?" $Script:WizFstarEnabled }
+            '2' { Edit-FstarRooms }
+            '3' { Edit-FstarDaily }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuFunds {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 资金与授权 ----"
+        Write-Host "      [1] 授权额度     : $(Get-ApproveText)"
+        Write-Host "      [2] 灵活资金决策 : $(Get-FlexText)"
+        Write-Host "      [3] 最低 BNB     : $($Script:WizBnb)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Edit-Approve }
+            '2' { Edit-Flex }
+            '3' { Edit-Bnb }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuMarket {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 市场与领取 ----"
+        Write-Host "      [1] FTS 自动买入 : $(Get-BuyText)"
+        Write-Host "      [2] FTS 自动卖出 : $(Get-SellText)"
+        Write-Host "      [3] 领取间隔     : $($Script:WizClaim) 秒（退款/空投/中奖额度/FStar 领取）"
+        Write-Host "      [4] 中奖处理     : $(Get-ClaimWinText)"
+        Write-Host "      [5] 组矿机       : $(Get-MinerText)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Edit-Buy }
+            '2' { Edit-Sell }
+            '3' { Edit-Claim }
+            '4' { Edit-ClaimWin }
+            '5' { Edit-Miner }
+            '0' { return }
+        }
+    }
+}
+
+function Show-MenuSite {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 网站与自动化 ----"
+        Write-Host "      [1] 网站地址与探测 : $(Get-SiteText)"
+        Write-Host "      [2] 网页合约同步   : $(Get-WebText)"
+        Write-Host "      [3] 浏览器 / 扩展  : $(Get-BrowserText) · 扩展 $(Get-ExtensionText)"
+        Write-Host "      [4] 验证码自动识别 : $(Get-CaptchaText)"
+        Write-Host "      [5] 自动更新/Token : $(Get-UpdateText)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Edit-Site }
+            '2' { Edit-WebSync }
+            '3' { Edit-Browser }
+            '4' { Edit-Captcha }
+            '5' { Edit-Update }
+            '0' { return }
+        }
+    }
+}
+
+function Invoke-Wizard {
+    Load-Wiz
+    while ($true) {
+        Show-WizHeader
+        Show-MainMenu
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Show-Accounts }
+            '2' { Show-MenuEntry }
+            '3' { Show-MenuFstar }
+            '4' { Show-MenuFunds }
+            '5' { Show-MenuMarket }
+            '6' { Show-MenuSite }
+            '7' { Edit-Gas }
             '8' { Reset-Defaults }
-            '9' { Edit-Miner }
-            '10' { Edit-Update }
-            '11' { Edit-Flex }
-            '13' { Edit-Buy }
-            '14' { Edit-Sell }
-            '15' { Edit-Approve }
-            '16' { Edit-WebSync }
-            '17' { Edit-Daily }
-            '18' { Edit-Browser }
-            '19' { Edit-Captcha }
-            '20' { Edit-Fstar }
-            '12' { if (Save-Wiz) { return $true } }
+            '9' { if (Save-Wiz) { return $true } }
             '0' { Write-Host ""; Write-Host "  已退出，未做任何修改"; return $false }
         }
     }
 }
 
+
+
 # ---- 进入引导页 ----
 if ($DoInit -or $DoWizard -or (-not (Test-Path -LiteralPath 'wallets.json'))) {
-    Write-Step "[3/5] 配置向导..."
+    Write-Step "[3/8] 配置向导..."
     if ([Console]::IsInputRedirected -and $env:FTS_ALLOW_PIPE_INIT -ne '1') {
         Write-Die "配置向导需要交互式终端。请在 PowerShell 窗口里直接执行: powershell -ExecutionPolicy Bypass -File autofts.ps1 --init"
     }
@@ -9828,8 +11107,10 @@ if ($DoInit -or $DoWizard -or (-not (Test-Path -LiteralPath 'wallets.json'))) {
         Write-Host ""
         Write-Ok "配置已保存到 config.json（账号在 wallets.json）"
         Write-Host "  当前设置: 房间=$(Get-RoomsText) 抢位=$($Script:WizMin)~$($Script:WizMax) 延迟=$($Script:WizDelay)ms 手续费=$(Get-GasText)"
-        # 自动加密: 设了 FTS_WALLET_PASSWORD 就加密，没设就跳过(不阻断)
+        # 自动加密: 明文 wallets.json 自动加密(v2, secret.key)；旧版密码加密需设一次 FTS_WALLET_PASSWORD 迁移
         & $Script:NodeExe core.js autoencrypt
+        Set-FileAcl 'secret.key'
+        Set-FileAcl 'wallets.json'
         Write-Host ""
         Write-Host "下一步建议(按顺序):"
         Write-Host "  powershell -ExecutionPolicy Bypass -File autofts.ps1 --selftest   # 只读体检，一分钱不花"
@@ -9839,34 +11120,22 @@ if ($DoInit -or $DoWizard -or (-not (Test-Path -LiteralPath 'wallets.json'))) {
     exit 0
 }
 
-$vcode = @'
-const fs=require("fs");
-let d;
-try{d=JSON.parse(fs.readFileSync("wallets.json","utf8"))}
-catch(e){console.error("wallets.json 不是合法的 JSON: "+e.message);process.exit(1)}
-// 加密钱包没有明文 wallets 字段: 交给 core.js 用 FTS_WALLET_PASSWORD 解密后再校验
-if(d&&d.encrypted===true){
-  if(!process.env.FTS_WALLET_PASSWORD){console.error("wallets.json 已加密，但未设置 FTS_WALLET_PASSWORD，引擎将无法解密");process.exit(1)}
-  console.log("钱包已加密，账号校验交由引擎解密后进行");process.exit(0)
-}
-if(!d||!Array.isArray(d.wallets)||d.wallets.length===0){console.error("wallets.json 中没有账号");process.exit(1)}
-console.log("已加载 "+d.wallets.length+" 个账号配置");
-'@
-$vout = Invoke-NodeJs 'wallet-check' $vcode
-foreach ($l in $vout) { Write-Host "$l" }
-if ($Script:LastNodeExit -ne 0) { Write-Die "wallets.json 无效/无账号，请执行 --init；加密钱包请设置 FTS_WALLET_PASSWORD" }
+$wcheck = & $Script:NodeExe core.js wadmin check 2>&1
+$wrc = $LASTEXITCODE
+foreach ($l in $wcheck) { Write-Host "$l" }
+if ($wrc -ne 0) { Write-Die "wallets.json 无效/无账号，请执行 --init（旧版密码加密的 wallets.json 可设一次 FTS_WALLET_PASSWORD 启动自动迁移，或在向导里清空重录）" }
 
 # ============================================================
 if ($Mode -eq 'selftest') {
-    Write-Step "[4/5] 启动准备..."
-    Write-Step "[5/5] 运行自检 (模式: selftest)..."
+    Write-Step "[4/8] 启动准备..."
+    Write-Step "[5/8] 运行自检 (模式: selftest)..."
     Write-Host "--------------------------------------------------------"
     & $Script:NodeExe core.js selftest
     exit $LASTEXITCODE
 }
 
-Write-Step "[4/5] 启动准备..."
-Write-Step "[5/5] 启动引擎 (模式: $Mode)..."
+Write-Step "[4/8] 启动准备..."
+Write-Step "[5/8] 启动引擎 (模式: $Mode)..."
 Write-Host "--------------------------------------------------------"
 
 # 清掉上一轮遗留的停止标志
