@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 发行一致性检查（v1.9.0）
+ * 发行一致性检查（v1.10.0）
  *
  * 保证"源代码、发行版、README"三者对得上：
  *   - VERSION / README / RELEASE_NOTES / core.js 的版本号一致
@@ -16,7 +16,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const ROOT = path.dirname(__dirname);
-const VER = '1.9.0';
+const VER = '1.10.0';
 
 let bad = 0;
 function check(name, cond, detail) {
@@ -35,6 +35,10 @@ const core = read('src/core.js');
 check('core.js 回落版本为 ' + VER, core.includes("|| '" + VER + "'"));
 check('core.js 默认队列为 V9', core.includes("'0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E', 'QUEUE_ADDR'"));
 check('core.js 含 V9/FStar 许可引擎接线', core.includes("V9ENGINE.acquirePermit") && core.includes("profile: 'fstar'"));
+check('core.js 的 V9 QUEUE_ABI 含 4 参数 enterQueueWithPermit(含 referrer)', core.includes('function enterQueueWithPermit(uint8 room, address referrer, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)'));
+check('core.js 含 V9 官方每日场次上限(UTC+8)判断', core.includes('v9DailyLimitReached') && core.includes('st.dailyLimitReached'));
+check('core.js 区分永久业务拒绝与可重试失败(不重复申请许可)', core.includes('PERMANENT_TX_REVERT_RE') && core.includes('business-permanent'));
+check('V9/FStar 模拟链端到端门禁文件存在', exists('test/v9-sim-e2e.js') && exists('test/sim/mock-chain.js'));
 const v9src = read('src/v9.js');
 check('src/v9.js 存在且含 V9+FStar 许可 API', v9src.includes('/api/fstar-permit') && v9src.includes('entry-permit'));
 check('core.js 不再有 2.2-v8 引擎版本号', !core.includes("'2.2-v8'"));
@@ -86,7 +90,7 @@ check('已移除 CHILD_* 占位设置', !Object.keys(cfg).some(k => k.startsWith
 console.log('\n--- 发行版产物 ---');
 const assets = [
   'autofts.sh', 'autofts.ps1', 'update.sh', 'update.ps1', 'update.js',
-  'autofts-extension-1.9.0.crx', 'autofts-extension-1.9.0.zip',
+  'autofts-extension-1.10.0.crx', 'autofts-extension-1.10.0.zip',
   'extension-id.txt', 'extension-id.json', 'extension-public-key.pem'
 ];
 for (const a of assets) check('dist/' + a + ' 存在', exists('dist/' + a));
@@ -126,8 +130,8 @@ check('Release 正文统一用 RELEASE_NOTES.md', wf.includes('--notes-file RELE
 check('同版本可覆盖附件', wf.includes('--clobber'));
 check('用 build.py 生成校验和', wf.includes('python3 build/build.py'));
 check('发版前校验扩展产物', wf.includes('node build/build-extension.mjs --verify'));
-check('发版前跑统一回归入口（含 v9-engine.test.mjs）', wf.includes('node test/run-all.js'));
-check('Release 附件含扩展 CRX/ZIP 与 ID 元数据', wf.includes('autofts-extension-1.9.0.crx') && wf.includes('autofts-extension-1.9.0.zip') && wf.includes('extension-id.json'));
+check('发版前跑统一回归入口（含 v9-engine.test.mjs 与 v9-sim-e2e.js）', wf.includes('node test/run-all.js') && read('test/run-all.js').includes('v9-sim-e2e.js'));
+check('Release 附件含扩展 CRX/ZIP 与 ID 元数据', wf.includes('autofts-extension-1.10.0.crx') && wf.includes('autofts-extension-1.10.0.zip') && wf.includes('extension-id.json'));
 
 console.log('');
 if (bad === 0) { console.log('✅ 全部通过: 源代码 / 发行版 / README 完全对齐到 v' + VER); process.exit(0); }

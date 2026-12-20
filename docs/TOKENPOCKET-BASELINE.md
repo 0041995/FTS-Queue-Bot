@@ -1,6 +1,6 @@
-# TokenPocket 基线记录（原仓库 v1.9.0 版）
+# TokenPocket 基线记录（原仓库 v1.10.0 版）
 
-记录日期：2026-12-19。目标：说明 FTS-Queue-Bot v1.9.0 对「官方前端如何用钱包签名、本脚本如何签名」了解什么、不了解什么。
+记录日期：2026-12-19。目标：说明 FTS-Queue-Bot v1.10.0 对「官方前端如何用钱包签名、本脚本如何签名」了解什么、不了解什么。
 
 **最重要的一句话：本脚本不使用 TokenPocket，也不通过 `window.ethereum` 或浏览器钱包签名；它用本地 `wallets.json` 里的私钥在 Node 中做 EIP-191 `personal_sign` 等价的本地签名。** 因此本仓库不需要安装 TokenPocket，也没有 TokenPocket 适配器。下面关于官方前端的 TP 行为仅用于核对「官方挑战消息是怎么被签的」这一兼容性前提，**没有采集真实 TokenPocket 原生 App/扩展的行为**。
 
@@ -19,7 +19,7 @@
 | 与许可链关系 | TP 只负责连接 / 登录签名；许可申请与入场交易由 dapp 代码通过普通 HTTP 与合约写入完成，不依赖 TP 私有许可 API | 线上 bundle `fC` / `Pn` 片段；静态核对 |
 | FStar 登录 | FStar 官方门户 `/fstar/` 使用同类 `personal_sign` 登录（`/api/fstar-permit/challenge → /session`）；前端同样用连接器签名 | 官方 `/fstar/` bundle `index-B80kZMwM.js`（1,113,381 B，sha256 `6b4aaf0cfdb4ca987aeb00c9535fdadd10349d6538fc2eda67c9a00a951bd2ef`）；静态核对 |
 
-**结论**：在正常流程下，登录签名是对官方 `/challenge` 返回的 `message` 做 EIP-191 `personal_sign`。官方前端使用的是浏览器钱包 / TokenPocket 的 `personal_sign`；本脚本使用本地私钥做同样的 EIP-191 签名，这是可以互换的密码学操作。**但「真实 TokenPocket 会怎么处理该请求、是否与本地签名端到端等价」没有在真实 TP 上验证。**
+**结论**：在正常流程下，登录签名是对官方 `/challenge` 返回的 `message` 做 EIP-191 `personal_sign`。官方前端使用的是浏览器钱包 / TokenPocket 的 `personal_sign`；本脚本使用本地私钥做同样的 EIP-191 签名，这是可以互换的密码学操作。**但「真实 TokenPocket 会怎么处理该请求、是否与本地签名端到端等价」没有在真实 TP 上验证。**（本地 EIP-191 签名本身已被真实生产 `/session` 接受，2026-12-20 实测。）
 
 ## 2. 官方前端里 TokenPocket 的 EIP-1193 约定（作为背景，非原生实测）
 
@@ -60,4 +60,4 @@ EIP-1193 本身并不规定 `personal_sign` 的参数顺序；本脚本不调用
 
 - 用本脚本**不需要 TokenPocket**；钱包私钥保存在本地 `wallets.json`（可选 `FTS_WALLET_PASSWORD` 加密）。请用专用小额钱包。
 - 如果你平时在官网用 TP 手动玩，本脚本的本地签名与 TP 的 `personal_sign` 目标一致（都是官方挑战消息的 EIP-191 签名），但本交付没有在真实 TP 上做端到端对照验证；不要据此宣称与 TP 原生行为完全一致。
-- 只要官方挑战消息格式不变，本地签名应被官方 `/session` 接受（本地 mock 已验证该流程；真实生产 POST 未验证，见 [UNVERIFIED.md](UNVERIFIED.md)）。若官方引入额外签名规范或自定义钱包接口，脚本会停止该次许可申请并记录错误，不会伪造签名。
+- 只要官方挑战消息格式不变，本地签名应被官方 `/session` 接受——**2026-12-20 已用一次性随机钱包实测：本地 EIP-191 签名被真实生产 V9 与 FStar `/session` 接受并换取 token，随后 `/permit` 成功签发许可（未上链）**，见 [TEST-REPORT.md](TEST-REPORT.md) 第 4.1 节与 [UNVERIFIED.md](UNVERIFIED.md)。真实 TokenPocket 原生行为仍未采集。若官方引入额外签名规范或自定义钱包接口，脚本会停止该次许可申请并记录错误，不会伪造签名。

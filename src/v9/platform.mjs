@@ -87,7 +87,8 @@ export function findChromeExecutable({ platform = detectPlatform(), env = proces
 export function defaultExtensionDir({ cwd = process.cwd(), moduleDir = null } = {}) {
   const candidates = [];
   if (moduleDir) candidates.push(path.resolve(moduleDir, '..', '..', 'extension'));
-  candidates.push(path.join(cwd, 'extension'), path.join(cwd, 'dist', 'extension'));
+  // 优先 dist/extension：带公钥 key 的构建产物的固定扩展 ID；源码 extension/ 不含 key 仅作兜底
+  candidates.push(path.join(cwd, 'dist', 'extension'), path.join(cwd, 'extension'));
   for (const dir of candidates) {
     try {
       if (fs.existsSync(path.join(dir, 'manifest.json'))) return dir;

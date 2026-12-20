@@ -86,11 +86,42 @@ const SITE_QUEUE_ABI = [
   'function currentRound(uint8 room) view returns (uint256)',
   'function roomCount() view returns (uint8)',
   'function referrerOfV2(address) view returns (address)',
-  'function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
+  // v1.10.0: 官网 V9 bundle 的 enterQueueWithPermit 是 4 参数(含 referrer)；此前测试抄成了 FStar 的 3 参数版本，
+  // 导致 core 的 V9 ABI 缺失 referrer，真实入场在 ethers 编码阶段就抛错。此处逐字对齐官网 ABI 字符串。
+  'function enterQueueWithPermit(uint8 room, address referrer, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
   'function expectedRound(uint8 room) view returns (uint256)'
 ];
 for (const sig of SITE_QUEUE_ABI) {
   check('QUEUE_ABI 含官网签名: ' + sig.slice(9, 46) + '…', abiBlock.includes(sig));
+}
+// 运行时编码校验(纯本地，不联网): 用 core.js 里真实的 QUEUE_ABI 文本构造 ethers Interface，
+// 按官网 args:[room, referrer, permitTuple, signature] 编码必须成功且 selector = 0xb4772649；
+// FStar 保持 3 参数 selector = 0xbc588157。两者不同，不能混用。
+{
+  const ethers = require('ethers');
+  const sigs = [...abiBlock.matchAll(/'(function [^']+)'/g)].map(m => m[1]);
+  const v9Iface = new ethers.Interface(sigs);
+  const V9_SEL = '0xb4772649', FSTAR_SEL = '0xbc588157';
+  let enc = null, encErr = null;
+  try {
+    enc = v9Iface.encodeFunctionData('enterQueueWithPermit', [
+      0, '0x0000000000000000000000000000000000000001',
+      { player: '0x0000000000000000000000000000000000000002', room: 0, round: 930n, expiry: 1797729489n, nonce: 0n },
+      '0x1234'
+    ]);
+  } catch (e) { encErr = e; }
+  check('QUEUE_ABI 可用官网 4 参数编码 V9 enterQueueWithPermit (selector 0xb4772649)',
+    !encErr && typeof enc === 'string' && enc.slice(0, 10) === V9_SEL, encErr ? String(encErr.message).slice(0, 120) : (enc && enc.slice(0, 10)));
+  const fstarBlock = core.slice(core.indexOf('const FSTAR_QUEUE_ABI = ['), core.indexOf('];', core.indexOf('const FSTAR_QUEUE_ABI = [')));
+  const fstarSigs = [...fstarBlock.matchAll(/'(function [^']+)'/g)].map(m => m[1]);
+  const fstarIface = new ethers.Interface(fstarSigs);
+  check('FSTAR_QUEUE_ABI 的 enterQueueWithPermit 是 3 参数 (selector 0xbc588157，无 referrer)',
+    fstarIface.getFunction('enterQueueWithPermit').selector === FSTAR_SEL);
+  check('V9 与 FStar 的 enterQueueWithPermit selector 不同(未混用 ABI)', V9_SEL !== FSTAR_SEL);
+  check('源码发送 V9 入场时实参为 4 个 [room, referrer, permitTuple, signature]',
+    /method: 'enterQueueWithPermit',\s*args: \[\s*room,\s*inst\.referrer,\s*\[v9permit\.permit\.player/.test(core));
+  check('源码发送 FStar 入场时实参为 3 个 [room, permitTuple, signature]',
+    /method: 'enterQueueWithPermit',\s*args: \[\s*room,\s*\[permit\.permit\.player/.test(core));
 }
 // roomConfigs 官网是 JSON-ABI 形式，这里按字段序核对人读 ABI 字符串
 check('roomConfigs 九字段与官网输出一致',
@@ -104,6 +135,8 @@ check('V9 入场先调用 V9ENGINE.acquirePermit(profile=v9)', /V9ENGINE\.acquir
 check('FStar 入场调用 V9ENGINE.acquirePermit(profile=fstar)', /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile: 'fstar'/.test(core));
 check('入口只发送 enterQueueWithPermit（不再发送无许可 enterQueue）', (core.match(/method: 'enterQueueWithPermit'/g) || []).length >= 2 && !/method: 'enterQueue'/.test(core));
 check('V9 风险熔断读 circuitTripped 并 fail-closed', core.includes('circuitTripped()') && core.includes('按熔断处理'));
+check('V9 每日场次上限按官网公式(UTC+8 日界 todayRoundsDay===floor((now+8h)/86400) && todayRounds>=dailyRoundLimit)',
+  core.includes('v9DailyLimitReached') && core.includes('(nowSec + 8 * 3600) / 86400') && core.includes('st.dailyLimitReached'));
 check('FStar 有独立风控/每日额度/每轮 1 席检查', core.includes('isCircuitTripped(\'fstar\')') && core.includes('FSTAR_DAILY_ENTRY_LIMIT') && core.includes('getUserRoundStatus'));
 const fstarAbiBlock = core.slice(core.indexOf('const FSTAR_QUEUE_ABI = ['), core.indexOf('];', core.indexOf('const FSTAR_QUEUE_ABI = [')));
 check('FSTAR_QUEUE_ABI 含官方 enterQueueWithPermit 三参数(无 referrer)', fstarAbiBlock.includes('function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)'));

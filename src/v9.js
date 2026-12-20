@@ -306,7 +306,7 @@ function findChromeExecutable({ platform = detectPlatform(), env = process.env, 
 function defaultExtensionDir({ cwd = process.cwd(), moduleDir = null } = {}) {
   const candidates = [];
   if (moduleDir) candidates.push(import_node_path.default.resolve(moduleDir, "..", "..", "extension"));
-  candidates.push(import_node_path.default.join(cwd, "extension"), import_node_path.default.join(cwd, "dist", "extension"));
+  candidates.push(import_node_path.default.join(cwd, "dist", "extension"), import_node_path.default.join(cwd, "extension"));
   for (const dir of candidates) {
     try {
       if (import_node_fs2.default.existsSync(import_node_path.default.join(dir, "manifest.json"))) return dir;
@@ -2859,7 +2859,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.9.0"),
+    version: String(raw.version || "1.10.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -2933,7 +2933,7 @@ function extensionDirFor() {
   const configured = ctx.browser.extensionDir;
   const candidates = [];
   if (configured) candidates.push(import_node_path6.default.resolve(ctx.root, configured));
-  candidates.push(import_node_path6.default.join(ctx.root, "extension"), import_node_path6.default.join(ctx.root, "dist", "extension"));
+  candidates.push(import_node_path6.default.join(ctx.root, "dist", "extension"), import_node_path6.default.join(ctx.root, "extension"));
   const def = defaultExtensionDir({ cwd: ctx.root });
   if (def) candidates.push(def);
   for (const dir of candidates) {

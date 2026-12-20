@@ -61,7 +61,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : 'manual';
   const out = {
     root,
-    version: String(raw.version || '1.9.0'),
+    version: String(raw.version || '1.10.0'),
     gameUrl: String(raw.gameUrl || 'https://fatris.fans/dapp/game'),
     permitApiBase: String(raw.permitApiBase || 'https://fatris.fans/api/entry-permit').replace(/\/+$/, ''),
     fstarGameUrl: String(raw.fstarGameUrl || 'https://fatris.fans/fstar/'),
@@ -135,7 +135,9 @@ function extensionDirFor() {
   const configured = ctx.browser.extensionDir;
   const candidates = [];
   if (configured) candidates.push(path.resolve(ctx.root, configured));
-  candidates.push(path.join(ctx.root, 'extension'), path.join(ctx.root, 'dist', 'extension'));
+  // v1.10.0: 优先 dist/extension（构建时已注入公钥 key，得到固定扩展 ID ngpbbjlfpnheagpianioeohabfhgheld）；
+  // 源码目录 extension/ 故意不含 key，加载后 ID 会由路径派生，只作 dist 缺失时的兜底。
+  candidates.push(path.join(ctx.root, 'dist', 'extension'), path.join(ctx.root, 'extension'));
   const def = defaultExtensionDir({ cwd: ctx.root });
   if (def) candidates.push(def);
   for (const dir of candidates) {

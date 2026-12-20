@@ -787,7 +787,8 @@ function Edit-Browser {
         Write-Host "      [9] 扩展目录         : $ed（留空=自动）"
         Write-Host "      [0] 返回"
         Write-Host "      说明: [5] 的代理地址/账号密码只显示“直连/已配置（隐藏）”，输入不回显，也不写进摘要；"
-        Write-Host "            Termux 下浏览器自动化强制关闭（不下载也不启动浏览器）；扩展 auto 不可用时降级到纯 CDP。"
+        Write-Host "            Termux 下强制无头 Chromium、扩展强制禁用(pkg install chromium 自动补装，失败不阻塞，改用 Node 最小请求头)；"
+        Write-Host "            扩展 auto 不可用时降级到纯 CDP；浏览器不可用时改用 Node 最小请求头(content-type/authorization)，不绕过官方校验。"
         $ch = Read-Menu "    请选择"
         switch ($ch) {
             '1' { $Script:WizBrowserAuto = Ask-Bool "启用自动浏览器?" $Script:WizBrowserAuto }

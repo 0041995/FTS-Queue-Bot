@@ -1056,7 +1056,8 @@ wiz_edit_browser() {
     echo "      [9] 扩展目录         : ${WIZ_EXTENSION_DIR:-自动}（留空=自动）"
     echo "      [0] 返回"
     echo "      说明: [5] 的代理地址/账号密码只显示“直连/已配置（隐藏）”，输入不回显，也不写进摘要；"
-    echo "            Termux 下浏览器自动化强制关闭（不下载也不启动浏览器）；扩展 auto 不可用时降级到纯 CDP。"
+    echo "            Termux 下强制无头 Chromium、扩展强制禁用(pkg install chromium 自动补装，失败不阻塞，改用 Node 最小请求头)；"
+    echo "            扩展 auto 不可用时降级到纯 CDP；浏览器不可用时改用 Node 最小请求头(content-type/authorization)，不绕过官方校验。"
     read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
     case "$ch" in
       1) wiz_ask_bool "启用自动浏览器?" "$WIZ_BROWSER_AUTO"; WIZ_BROWSER_AUTO="$REPLY" ;;

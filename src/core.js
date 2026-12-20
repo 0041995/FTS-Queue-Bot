@@ -36,8 +36,8 @@ const MODE = process.argv[2] || 'run';
 const DRY_RUN = MODE === 'dry-run';
 const SELFTEST = MODE === 'selftest';
 // v1.7.1: 引擎日志版本与发行包版本统一，不再出现两套互不相同的版本号。
-// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.9.0。
-const APP_VERSION = process.env.FTS_APP_VERSION || '1.9.0';
+// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.10.0。
+const APP_VERSION = process.env.FTS_APP_VERSION || '1.10.0';
 const VERSION = APP_VERSION;
 // 提示文案里的启动命令: Windows 上应显示 .ps1 的写法
 const LAUNCH = process.env.FTS_LAUNCHER === 'ps1'
@@ -730,8 +730,12 @@ const QUEUE_ABI = [
   'function roomConfigs(uint8 room) view returns (uint256 ticketPrice, uint256 maxCapacity, uint256 winnerCount, uint256 loserAirdropUsd, uint256 quotaThreshold, bool enabled, uint16 dailyRoundLimit, uint16 todayRounds, uint32 todayRoundsDay)',
   'function enterQueue(uint8 room, address referrer)',
   // v1.9.0: V9 入场必须使用官方许可；round 绑定当前链上 expectedRound(room)。
+  // v1.10.0 修复: V9 的 enterQueueWithPermit 有 4 个参数(room, referrer, permit, signature)，
+  // 与官网 bundle index-BPuZa_S7.js 的 ABI 和实际调用 args:[room,referrer,permitObj,sig] 一致；
+  // 此前误用了 FStar 的 3 参数签名，ethers 编码 4 个实参会直接抛错，真实 V9 入场永远发不出去。
+  // FStar 队列没有 referrer 参数，见下方 FSTAR_QUEUE_ABI。
   'function expectedRound(uint8 room) view returns (uint256)',
-  'function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
+  'function enterQueueWithPermit(uint8 room, address referrer, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)',
   'function claimRefundAndAirdrop(uint8 room, uint256 roundIndex)',
   'function claimRefundOnly(uint8 room, uint256 roundIndex)',
   'function claimWin(uint8 room, uint256 roundId, uint256 minFtsOut)',
@@ -1866,9 +1870,14 @@ function startGapFixer(inst) {
 }
 
 // ---------------- 统一交易发送 ----------------
+// v1.10.0: 永久性业务拒绝(同一轮次内不会再成功) —— 已入场/已满/官方每日上限/已领过/不在轮次/非中奖者等。
+// 命中后 snipeWithState 不再删除 acted 标记：避免已入场的轮次每个区块都重新申请一次许可(POST /permit)
+// 并反复发注定 revert 的 estimateGas。许可本身的问题(过期/round 变化/签名)不在此列，仍允许下一块重试。
+const PERMANENT_TX_REVERT_RE = /already joined|already in queue|already entered|already joined round|full|capacity|daily round limit|already claimed|not in round|not refunding|not winner|window|已经|已满/i;
 async function sendTx(inst, opt) {
   const release = await inst.mutex.acquire();
   inst.inflight = (inst.inflight || 0) + 1;
+  inst.lastTxFailure = null;
   try {
     // 跨 attempt 保留的 nonce: 第一次读出来就锁定。
     // 不锁的话: attempt 1 广播超时(交易其实可能已进 mempool)后 inst.nonce 仍是 null，
@@ -1898,6 +1907,14 @@ async function sendTx(inst, opt) {
           if (gasLimit < est) gasLimit = est;
           if (gasLimit > BigInt(CFG.GAS_LIMIT_CAP)) gasLimit = BigInt(CFG.GAS_LIMIT_CAP);
         } catch (e) {
+          // v1.10.0: DRY_RUN 演练不真正发送前置交易(如 USDT 授权)，因此真实链上状态里授权仍为 0，
+          // estimateGas 必然因 "insufficient allowance" 等业务原因失败。演练的目的是把流程走完给人看，
+          // 这里仍然打印 [DRY-RUN] 将发送并把预检原因附上，而不是把这次演练当成失败跳过。
+          if (DRY_RUN && !isNetworkErr(e)) {
+            const rv = `${decodeRevert(e) || ''} ${rpcDetail(e)}`.replace(/\s+/g, ' ').trim().slice(0, 140);
+            info(inst.address, `[DRY-RUN] 将发送 ${opt.label}: to=${opt.contract.target} fn=${opt.method}(${opt.args.map(String).join(',')}) gas=未估算(演练未发前置交易，预检未通过: ${rv || '未知'}，属正常)`);
+            return true;
+          }
           // 业务 revert(人数已满/已入场/不在轮次) 很常见，直接放弃这一轮；
           // 但节点抖动导致的 estimateGas 失败不该白白浪费抢单窗口，重试一次
           const c = e.code || '';
@@ -1908,10 +1925,12 @@ async function sendTx(inst, opt) {
           }
           // 业务状态(precheck revert)不是故障: 已入场/已满/今日场次用完/已领取等，降级为提醒
           const rv = `${decodeRevert(e) || ''} ${rpcDetail(e)}`;
-          if (/already joined|full|capacity|daily round limit|already claimed|not in round|not refunding|not winner|window|已经|已满/i.test(rv)) {
+          if (PERMANENT_TX_REVERT_RE.test(rv)) {
+            inst.lastTxFailure = 'business-permanent';
             warnOnce(inst.address, `${opt.label} 预检未通过(业务状态，正常): ${formatError(e).slice(0, 140)}`, 60000);
             return false;
           }
+          inst.lastTxFailure = 'precheck';
           errOnce(inst.address, `${opt.label} 预检失败(不会上链): ${formatError(e)}`, 15000);
           return false;
         }
@@ -1988,6 +2007,9 @@ async function sendTx(inst, opt) {
           return false;
         }
         if (c === 'CALL_EXCEPTION') {
+          const rv = `${decodeRevert(e) || ''} ${rpcDetail(e)}`;
+          if (PERMANENT_TX_REVERT_RE.test(rv)) inst.lastTxFailure = 'business-permanent';
+          else inst.lastTxFailure = 'reverted';
           err(inst.address, `${opt.label} 合约调用失败(revert): ${formatError(e)}`);
           inst.nonce = null;
           return false;
@@ -2015,6 +2037,8 @@ async function sendTx(inst, opt) {
             return false;
           }
           if (/execution reverted/i.test(detail)) {
+            if (PERMANENT_TX_REVERT_RE.test(detail)) inst.lastTxFailure = 'business-permanent';
+            else inst.lastTxFailure = 'reverted';
             err(inst.address, `${opt.label} 合约调用失败(revert): ${detail.slice(0, 160)}`);
             inst.nonce = null;
             return false;
@@ -2072,12 +2096,22 @@ mgr.onRotate(bindSelftest);
 const sharedCache = { height: -1, at: 0, rooms: null };
 // 票价/容量/开关这类配置几乎不变，缓存 60s；否则每个块都要为每个房间多打一次 RPC
 const roomCfgCache = new Map();
-async function getRoomCfg(room) {
+async function getRoomCfg(room, fresh = false) {
   const c = roomCfgCache.get(room);
-  if (c && Date.now() - c.at < 60000) return c.cfg;
+  if (!fresh && c && Date.now() - c.at < 60000) return c.cfg;
   const cfg = await mgr.rpc(p => queueOf(p).roomConfigs(room)).catch(() => null);
   if (cfg) roomCfgCache.set(room, { at: Date.now(), cfg });
-  return cfg;
+  return cfg || (c ? c.cfg : null);   // fresh 刷新失败时退回旧缓存(仅用于只读字段)
+}
+// v1.10.0: 官方 V9 每日场次上限（与官网前端同一公式，日界按 UTC+8）：
+//   dailyRoundLimit > 0 && todayRoundsDay === floor((nowSec + 8*3600) / 86400) && todayRounds >= dailyRoundLimit
+// 达到上限后再入场必然被合约 revert "daily round limit"，提前跳过可省下一次许可申请和一笔注定失败的 gas。
+function v9DailyLimitReached(cfg, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!cfg) return false;
+  const limit = Number(cfg.dailyRoundLimit) || 0;
+  if (limit <= 0) return false;
+  const day = Math.floor((nowSec + 8 * 3600) / 86400);
+  return Number(cfg.todayRoundsDay) === day && Number(cfg.todayRounds) >= limit;
 }
 async function getSharedState(height) {
   if (sharedCache.rooms && sharedCache.height === height && Date.now() - sharedCache.at < 3000) return sharedCache.rooms;
@@ -2088,7 +2122,7 @@ async function getSharedState(height) {
       // roundInfo(expectedRound) 才是本轮入场人数/状态/开始时间；expected=0 说明尚无开放轮次。
       const rId = Number(await mgr.rpc(p => queueOf(p).expectedRound(room)));
       if (rId === 0) return null;
-      const [info2, cfg] = await Promise.all([
+      const [info2, cfg0] = await Promise.all([
         mgr.rpc(p => queueOf(p).roundInfo(room, rId)).catch(() => null),
         getRoomCfg(room)
       ]);
@@ -2096,13 +2130,26 @@ async function getSharedState(height) {
         warnOnce('SYS', `房间${room} expectedRound=${rId} 的 roundInfo 返回空，本轮跳过该房间`, 30000);
         return null;
       }
+      const count = Number(info2.count);
+      // 进入抢位区间后，roomConfigs 里 todayRounds/dailyRoundLimit 是动态字段：
+      // 不能拿 60s 的旧缓存做 "今日是否已满" 的判断。窗口内最多每 3 秒刷新一次配置。
+      let cfg = cfg0;
+      if (count >= CFG.SNIPE_MIN_COUNT && count < CFG.SNIPE_MAX_COUNT) {
+        const c = roomCfgCache.get(room);
+        if (!c || Date.now() - c.at > 3000) cfg = (await getRoomCfg(room, true)) || cfg0;
+      }
+      const nowSec = Math.floor(Date.now() / 1000);
       return [room, {
         rId,
-        count: Number(info2.count),
+        count,
         state: Number(info2.state),
         startTime: Number(info2.startTime),
         enabled: cfg ? cfg.enabled !== false : true,
-        ticketPrice: cfg ? cfg.ticketPrice : null
+        ticketPrice: cfg ? cfg.ticketPrice : null,
+        dailyLimit: cfg ? Number(cfg.dailyRoundLimit) || 0 : 0,
+        todayRounds: cfg ? Number(cfg.todayRounds) || 0 : 0,
+        todayRoundsDay: cfg ? Number(cfg.todayRoundsDay) || 0 : 0,
+        dailyLimitReached: v9DailyLimitReached(cfg, nowSec)
       }];
     } catch (e) {
       warnOnce('SYS', `读取房间${room} 状态失败: ${formatError(e).slice(0, 140)}`, 30000);
@@ -2354,6 +2401,11 @@ async function snipeWithState(inst, rooms, fstarRooms = null) {
       const key = `${room}:${st.rId}`;
       if (inst.acted.has(key)) continue;
       if (!st.enabled) { warnOnce(inst.address, `${roomLabel(room, st.ticketPrice)} 已停用，跳过`, 300000); continue; }
+      // v1.10.0: 官方 V9 每日场次上限已满(UTC+8 日界)：不再申请许可，也不发必然 revert 的交易
+      if (st.dailyLimitReached) {
+        warnOnce(inst.address, `[${roomLabel(room, st.ticketPrice)}] V9 官方每日场次已用完(${st.todayRounds}/${st.dailyLimit})，跳过本轮，次日(UTC+8)自动重置`, 300000);
+        continue;
+      }
       // 注意不能用 !st.ticketPrice 判断: 0n 在 JS 里是 falsy，票价真为 0 时会被误判成"读不到票价"
       if (st.ticketPrice === null || st.ticketPrice === undefined) {
         errOnce(inst.address, `[房间${room}] 读不到票价(roomConfigs 返回空)，跳过本轮。排查: 该房间是否已在链上配置`, 300000);
@@ -2408,7 +2460,10 @@ async function snipeWithState(inst, rooms, fstarRooms = null) {
         ]
       });
       if (okTx) recordEntry(inst);       // 确认上链成功才计场次
-      else inst.acted.delete(key);       // 失败允许重试
+      else if (inst.lastTxFailure === 'business-permanent') {
+        // v1.10.0: 链上业务规则明确拒绝(已入场/已满/每日上限等) —— 保留 acted，本轮不再重复申请许可
+        info(inst.address, `[${tag}] V9 入场被链上业务规则拒绝，本轮不再重试(不重复申请许可)`);
+      } else inst.acted.delete(key);     // 其他失败(许可/网络/超时)允许下一块重试
     }
     // v1.9.0: 子币 FStar（星辰计划）在同一账号/同一脚本/同一受管浏览器中联动入场。
     // 它使用自己的房间、FTS 门票、FStar 许可 API 与 FStar 风控；失败不阻塞母币 V9。
@@ -2541,7 +2596,9 @@ async function snipeFStarWithState(inst, rooms) {
       ]
     });
     if (okTx) recordFStarEntry(inst);
-    else inst.fstarActed.delete(key);
+    else if (inst.lastTxFailure === 'business-permanent') {
+      info(inst.address, `[${tag}] FStar 入场被链上业务规则拒绝，本轮不再重试(不重复申请许可)`);
+    } else inst.fstarActed.delete(key);
   }
 }
 

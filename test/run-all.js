@@ -30,7 +30,8 @@ const SUITE = [
   ['dep-install.js', []],
   ['release-consistency.js', []],
   ['perf-guards.js', []],
-  ['v9-engine.test.mjs', []]
+  ['v9-engine.test.mjs', []],
+  ['v9-sim-e2e.js', []]
 ];
 
 let failed = [];
@@ -38,7 +39,8 @@ for (const [file, args] of SUITE) {
   const label = 'test/' + file + (args.length ? ' ' + args.join(' ') : '');
   process.stdout.write('▶ ' + label.padEnd(42));
   const r = spawnSync(process.execPath, [path.join(ROOT, 'test', file), ...args], {
-    cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 120000
+    cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8',
+    timeout: file === 'v9-sim-e2e.js' ? 420000 : 120000
   });
   if (r.status === 0) {
     console.log('PASS');

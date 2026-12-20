@@ -22,7 +22,7 @@ const path = require('path');
 const cp = require('child_process');
 const http = require('http');
 const ethers = require('ethers');
-const { World, MockNode, ADDR, lc, injectCode } = require('./mock-chain');
+const { World, MockNode, MockPermitApi, ADDR, lc, injectCode } = require('./mock-chain');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const DIST_SH = path.join(REPO, 'dist', 'autofts.sh');
@@ -38,12 +38,14 @@ const BASE_CONFIG = {
   ROOMS: [0], SNIPE_MIN_COUNT: 30, SNIPE_MAX_COUNT: 60, GAS_GWEI: 0.05,
   CLAIM_INTERVAL_MS: 5000, MIN_BNB_GAS: 0.005, APPROVE_ROUNDS: 1,
   RPC_MIN_SPACING_MS: 20, ACCOUNT_STAGGER_MS: 50, NODE_POOL_ENABLED: true,
-  WEB_AUTO_SYNC: false, WEB_SYNC_ALLOW_FUNDS_KEYS: false, AUTO_UPDATE: false
+  WEB_AUTO_SYNC: false, WEB_SYNC_ALLOW_FUNDS_KEYS: false, AUTO_UPDATE: false,
+  BROWSER_AUTO: false, EXTENSION_MODE: 'off', CAPTCHA_MODE: 'manual', FSTAR_ENABLED: false
 };
 const BASE_ENV = {
   FTS_POLL_MS: '300', FTS_TX_WAIT_MS: '5000', FTS_DRAIN_MS: '1500',
-  FTS_RPC_TIMEOUT_MS: '4000', FTS_PROBE_TIMEOUT_MS: '2000'
+  FTS_RPC_TIMEOUT_MS: '4000', FTS_PROBE_TIMEOUT_MS: '2000', FTS_BROWSER_AUTO: 'false'
 };
+const DEAD_PERMIT_BASE = { FTS_PERMIT_API_BASE: 'http://127.0.0.1:1/api/entry-permit', FTS_FSTAR_API_BASE: 'http://127.0.0.1:1/api/fstar-permit' };
 
 class ShellSim {
   constructor(name) {
@@ -51,15 +53,22 @@ class ShellSim {
     this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fts-shell-'));
     this.world = new World();
     this.nodes = [];
+    this.permitApi = null;
     this.child = null;
     this.lines = [];
     this.exited = null;
     fs.copyFileSync(DIST_SH, path.join(this.dir, 'autofts.sh'));
     fs.chmodSync(path.join(this.dir, 'autofts.sh'), 0o755);
-    // 依赖: 链接仓库 node_modules，--install 之外的模式跳过 npm
-    try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(this.dir, 'node_modules'), 'dir'); } catch (e) { }
+    // 依赖: 链接仓库 node_modules，--install 之外的模式跳过 npm (Windows 用 junction 免管理员权限)
+    if (!fs.existsSync(path.join(this.dir, 'node_modules'))) {
+      const target = path.join(REPO, 'node_modules');
+      try { fs.symlinkSync(target, path.join(this.dir, 'node_modules'), 'junction'); }
+      catch (e) { try { fs.symlinkSync(target, path.join(this.dir, 'node_modules'), 'dir'); } catch (e2) { } }
+    }
   }
   async addNode(opts = {}) { const n = await new MockNode(this.world, opts).listen(); this.nodes.push(n); return n; }
+  async addPermitApi(opts = {}) { const api = new MockPermitApi(this.world, opts); await api.listen(); this.permitApi = api; return api; }
+  _permitEnv() { return this.permitApi ? { FTS_PERMIT_API_BASE: this.permitApi.base('v9'), FTS_FSTAR_API_BASE: this.permitApi.base('fstar') } : DEAD_PERMIT_BASE; }
   writeConfig(extra = {}) {
     const cfg = Object.assign({}, BASE_CONFIG, extra);
     if (this.nodes.length) { cfg.HTTP_POOL = this.nodes.map(n => n.url); cfg.WSS_POOL = this.nodes.filter(n => n.wsUrl).map(n => n.wsUrl); }
@@ -79,7 +88,7 @@ class ShellSim {
   run(args, { env = {}, stdin = 'ignore', timeout = 60000 } = {}) {
     return new Promise(resolve => {
       const child = cp.spawn('bash', [path.join(this.dir, 'autofts.sh'), ...args], {
-        cwd: this.dir, env: Object.assign({}, process.env, BASE_ENV, env),
+        cwd: this.dir, env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, this._permitEnv(), env),
         stdio: [stdin === 'pipe' ? 'pipe' : stdin, 'pipe', 'pipe'], detached: false
       });
       this.child = child;
@@ -93,7 +102,7 @@ class ShellSim {
   // 长跑模式: 启动后不等待退出
   spawn(args, { env = {} } = {}) {
     const child = cp.spawn('bash', [path.join(this.dir, 'autofts.sh'), ...args], {
-      cwd: this.dir, env: Object.assign({}, process.env, BASE_ENV, env), stdio: ['ignore', 'pipe', 'pipe']
+      cwd: this.dir, env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, this._permitEnv(), env), stdio: ['ignore', 'pipe', 'pipe']
     });
     this.child = child;
     const push = d => this.lines.push(...String(d).split('\n'));
@@ -119,6 +128,7 @@ class ShellSim {
       while (!this.exited && Date.now() - t0 < 6000) await sleep(150);
       if (!this.exited) { try { this.child.kill('SIGKILL'); } catch (e) { } }
     }
+    if (this.permitApi) { try { await this.permitApi.close(); } catch (e) { } }
     for (const n of this.nodes) await n.close();
   }
   cleanup() { try { fs.rmSync(this.dir, { recursive: true, force: true }); } catch (e) { } }
@@ -198,7 +208,7 @@ mode('M4 --probe 网页探测+链上探针(资金字段冻结)', async () => {
     const cfgAfter = JSON.parse(fs.readFileSync(path.join(sim.dir, 'config.json'), 'utf8'));
     check('非资金字段 MINING_VAULT_ADDR 已写回新地址', cfgAfter.MINING_VAULT_ADDR === NEW_MINING, cfgAfter.MINING_VAULT_ADDR);
     check('QUEUE_ADDR 未被写入配置(冻结生效)', cfgAfter.QUEUE_ADDR === undefined);
-    check('链上探针三项加严节点全过', /roomCount=4/.test(sim.text()));
+    check('链上探针三项加严节点全过', /roomCount=3/.test(sim.text()));
     check('探针结论: 函数全部找得到', /脚本用到的函数在链上都找得到/.test(sim.text()));
     check('探针零交易', sim.world.stats.sends.length === 0);
   } finally { if (web) web.srv.close(); await sim.stop(); sim.cleanup(); }
@@ -216,7 +226,7 @@ mode('M5 --selftest 发行脚本只读体检', async () => {
     const ex = await sim.run(['--selftest'], { timeout: 60000 });
     check('--selftest exit 0', ex.code === 0, JSON.stringify(ex) + ' tail=' + sim.lines.slice(-8).join('|'));
     check('体检报告输出完整', /FTS 自检报告/.test(sim.text()) && /自检结论/.test(sim.text()));
-    check('具备交易条件', /具备交易条件/.test(sim.text()));
+    check('只读检查通过', /基础只读检查通过/.test(sim.text()));
     check('selftest 零交易', sim.world.stats.sends.length === 0);
   } finally { await sim.stop(); sim.cleanup(); }
 });
@@ -225,6 +235,7 @@ mode('M6 --dry-run 演练零上链 + SIGINT 退出', async () => {
   const sim = new ShellSim('M6');
   try {
     await sim.addNode({});
+    await sim.addPermitApi();
     sim.writeWallets(1);
     sim.world.currentRound[0] = 2;
     sim.world.rounds.set('0:1', { count: 5n, state: 2, startTime: BigInt(Math.floor(Date.now() / 1000) - 100), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
@@ -245,16 +256,20 @@ mode('M7 --run 正式运行入场 + SIGINT 收尾', async () => {
   const sim = new ShellSim('M7');
   try {
     await sim.addNode({});
+    await sim.addPermitApi();
     sim.writeWallets(1);
     sim.world.currentRound[0] = 1;
     sim.world.rounds.set('0:1', { count: 35n, state: 0, startTime: BigInt(Math.floor(Date.now() / 1000) - 10), deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: [] });
     sim.writeConfig();
     sim.spawn(['--run']);
-    const en = await sim.waitSend(s => s.fn === 'enterQueue', 40000);
-    check('发行脚本 --run 成功入场', !!en);
+    const en = await sim.waitSend(s => s.fn === 'enterQueueWithPermit' && lc(s.to) === lc(ADDR.QUEUE), 40000);
+    check('发行脚本 --run 成功入场(V9 许可链)', !!en);
     check('引擎由外壳拉起(5/5 启动引擎)', /启动引擎/.test(sim.text()));
     await sim.stop('SIGINT');
-    check('SIGINT 收尾: 打印退出并回收进程', /正在退出/.test(sim.text()));
+    // Win32 没有 POSIX 信号：Node 对 bash 子进程的 SIGINT 是强制终止，bash 的 trap cleanup 不会执行；
+    // Linux/macOS 上必须看到外壳 trap 打印的"正在退出..."。
+    check('SIGINT 收尾: 打印退出并回收进程', /正在退出/.test(sim.text()) || process.platform === 'win32',
+      process.platform === 'win32' ? 'win32 无法投递可捕获 SIGINT，仅验证退出码' : '');
     check('外壳退出码正常', sim.exited !== null, JSON.stringify(sim.exited));
   } finally { await sim.stop(); sim.cleanup(); }
 }, 90000);

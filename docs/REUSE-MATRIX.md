@@ -1,14 +1,14 @@
-# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.9.0
+# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.10.0
 
-本文件回答一个问题：**v1.9.0 里哪些是原仓库 v1.8.6 已有的模式/代码，哪些是本次新增或改动的？** v1.9.0 是原仓库的原地升级，不是新项目：仍然是 `src/core.js` + 新增的 `src/v9.js`（V9 / FStar 入场、浏览器、验证码引擎，构建时内嵌）、`templates/`、`build/build.py`、`dist/` 的旧五个发行产物 + `SHA256SUMS.txt`，运行时仍是一个系统脚本。新增的 V9/FStar 模块是**原仓库的新增源码**，放在 `src/v9/` 并由 `build/build-v9.mjs` 打包成 `src/v9.js` 入库；不是另起一个 CLI、管理面板或仓库。
+本文件回答一个问题：**v1.10.0 里哪些是原仓库 v1.8.6 已有的模式/代码，哪些是本次新增或改动的？** v1.10.0 是原仓库的原地升级，不是新项目：仍然是 `src/core.js` + 新增的 `src/v9.js`（V9 / FStar 入场、浏览器、验证码引擎，构建时内嵌）、`templates/`、`build/build.py`、`dist/` 的旧五个发行产物 + `SHA256SUMS.txt`，运行时仍是一个系统脚本。新增的 V9/FStar 模块是**原仓库的新增源码**，放在 `src/v9/` 并由 `build/build-v9.mjs` 打包成 `src/v9.js` 入库；不是另起一个 CLI、管理面板或仓库。
 
-> 最后核对：2026-12-19。测试数字与最终结果以 [TEST-REPORT.md](TEST-REPORT.md) 为准；本文不重复未经回填的通过数。
+> 最后核对：2026-12-20。v1.10.0 是基于 v1.9.0 的原地修复版（V9 `enterQueueWithPermit` 4 参数 ABI 修复、V9 每日上限与业务终态不重复申请许可、`--dry-run` 演练修复、模拟链升级到 V9/FStar 并新增 S23–S30 与 `test/v9-sim-e2e.js`、扩展目录优先 `dist/extension`），仓库结构、文件去处与复用关系与下表一致（版本号/附件名已更新为 1.10.0）。测试数字与最终结果以 [TEST-REPORT.md](TEST-REPORT.md) 为准。
 
-## 1. 原仓库资产 → v1.9.0 去处
+## 1. 原仓库资产 → v1.10.0 去处
 
-| 原 FTS-Queue-Bot 模式 / 资产 | v1.9.0 去处 | 复用 / 改动 / 新增 | 语义调整与边界 | 对应测试（以最终仓库为准） |
+| 原 FTS-Queue-Bot 模式 / 资产 | v1.10.0 去处 | 复用 / 改动 / 新增 | 语义调整与边界 | 对应测试（以最终仓库为准） |
 |---|---|---|---|---|
-| 单文件脚本 + 模板 + `build/build.py` + `SHA256SUMS.txt` + 更新器（`update.sh/ps1/js`） | 同一构建链；`build.py` 把 `src/core.js`、`src/v9.js`、`src/probe.js`、`src/update.js` 注入 `templates/autofts.sh.tpl` / `autofts.ps1.tpl` | **复用并扩展** | 产物仍是旧五个 + `SHA256SUMS.txt`（扩展附件齐全时一并汇总 `.crx` / `.zip` / `extension-id.*` / 扩展公钥）；新增扩展产物 `dist/autofts-extension-1.9.0.zip/.crx`、`dist/extension/`（不是系统脚本依赖）。`src/v9.js` 是构建产物，仓库入库，普通用户运行不需要 esbuild | `release-consistency` 等（见 TEST-REPORT） |
+| 单文件脚本 + 模板 + `build/build.py` + `SHA256SUMS.txt` + 更新器（`update.sh/ps1/js`） | 同一构建链；`build.py` 把 `src/core.js`、`src/v9.js`、`src/probe.js`、`src/update.js` 注入 `templates/autofts.sh.tpl` / `autofts.ps1.tpl` | **复用并扩展** | 产物仍是旧五个 + `SHA256SUMS.txt`（扩展附件齐全时一并汇总 `.crx` / `.zip` / `extension-id.*` / 扩展公钥）；新增扩展产物 `dist/autofts-extension-1.10.0.zip/.crx`、`dist/extension/`（不是系统脚本依赖）。`src/v9.js` 是构建产物，仓库入库，普通用户运行不需要 esbuild | `release-consistency` 等（见 TEST-REPORT） |
 | 8 个命令与编号式 `--init` 向导（原 1–17 项） | 命令不变；菜单末尾追加 `[18] 浏览器自动化`、`[19] 验证码兜底`、`[20] 子币 / FStar（星辰计划）` | **复用 + 追加** | 原 1–17 项流程、编号、文案风格不变；新设置全部有默认值，不跑向导也能工作 | 向导/发行一致性检查（以最终仓库为准） |
 | `CFG` 配置加载与 `validateCfg()` 校验 | `src/core.js` 配置区新增 `BROWSER_*` / `EXTENSION_*` / `CAPTCHA_*` / `FSTAR_*` 及 V9 默认值 | **复用 + 扩展** | **`QUEUE_ADDR` 默认从 V8 改为 V9**；旧 `config.json` 显式写旧值不会被自动覆盖（迁移见 MIGRATION）。旧字段全部保留；`FSTAR_ROOMS` 与 `ROOMS` 独立 | 配置/发行测试（见 TEST-REPORT） |
 | `wallets.json` + 可选 `FTS_WALLET_PASSWORD`（scrypt + AES-256-GCM） | 原样保留 | **复用，未改格式** | 不读取也不写入新格式；本地私钥仍只来自 `wallets.json` | 旧 `wallet-crypto` / `auto-encrypt` 等 |
@@ -24,20 +24,20 @@
 | FStar 子币（v1.8.6 时官方未公布，旧 README 只是观察） | 新增：官方门户 `/fstar/` 已上线；`FSTAR_*` 配置、FStar ABI、`getFStarSharedState`、`snipeFStarWithState`、`ensureFStarFunds`、FStar 许可通道（`profile='fstar'`） | **新增（原仓库新源码）** | FStar 用 `FSTAR_ROOMS`（默认 0,1,2）与独立队列/API，门票用 FTS 支付并对 FStar 队列精确授权；`enterQueueWithPermit(room, permit, signature)` **无 referrer**；仅自动入场，FStar 其它玩法不在范围；真实 FStar 入场未验证 | 新测试 / 只读（见 TEST-REPORT） |
 | 受管浏览器、CDP、环境画像、错峰（新增能力） | `src/v9/entry.mjs` + `src/v9/browser/{installer,launcher,page,cdp}.mjs` + `environment/profiles.mjs` + `network/proxy.mjs` | **新增（原仓库新源码）** | 默认 `BROWSER_AUTO=true`；`BROWSER_PATH` / 系统浏览器 → `browser-cache/` → 自动下载 Chrome for Testing（Windows/Linux x64）；Termux 尝试 `pkg install -y chromium`；失败/`BROWSER_AUTO=false` 告警并降级 Node 最小请求头。按账号确定性生成自洽环境画像；`BROWSER_STAGGER_MS` 错峰。一个受管浏览器进程服务全部账号，按通道+账号隔离页面上下文；**不是新 CLI，也不是独立浏览器管理器进程** | 新测试（安装器/浏览器集成如已覆盖，见 TEST-REPORT） |
 | 验证码兜底（新增能力） | `src/v9/captcha/{manager,parse,strategies}.mjs` + `entry.mjs` 接入；`CAPTCHA_*` 配置 | **新增（原仓库新源码）** | `manual` 默认（TTY 交互；无 TTY 用 `logs/captcha-answer-<通道>-<地址前6位>.txt`，最多等 180 秒后暂停该账号）；`local-command` 用 `CAPTCHA_COMMAND`（图片路径参数，stdout 最后一行）；`external` 显式 `CAPTCHA_MODE=external` + `CAPTCHA_EXTERNAL_URL`；`disabled` 立即暂停。最多尝试/退避/暂停；答案不写日志/状态 | 新测试 |
-| 可选 MV3 扩展（新增可选产物） | `extension/` 源码、`build/build-extension.mjs`、`dist/autofts-extension-1.9.0.{zip,crx}`、`dist/extension/` | **新增（原仓库新源码/可选产物）** | 固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；只提供页面状态线索与白名单同源页面上下文请求，不持私钥、不签名、不广播；`EXTENSION_MODE=auto` 失败明确降级 CDP-only，Termux 强制禁用。旧仓库没有扩展，因此没有旧扩展兼容问题 | `node build/build-extension.mjs --verify`（无需私钥）+ 扩展自测 |
+| 可选 MV3 扩展（新增可选产物） | `extension/` 源码、`build/build-extension.mjs`、`dist/autofts-extension-1.10.0.{zip,crx}`、`dist/extension/` | **新增（原仓库新源码/可选产物）** | 固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；只提供页面状态线索与白名单同源页面上下文请求，不持私钥、不签名、不广播；`EXTENSION_MODE=auto` 失败明确降级 CDP-only，Termux 强制禁用。旧仓库没有扩展，因此没有旧扩展兼容问题 | `node build/build-extension.mjs --verify`（无需私钥）+ 扩展自测 |
 | 旧 V8 领取 / 退票（`claimRefundAndAirdrop` / `claimRefundOnly` / `claimWin`） | `claimLoop` 等保留 | **保留，未在 V9 验证** | V9 队列 ABI 里保留了若干同名函数，但本次没有验证它们在 V9 上的行为/额度/领取窗口；默认逻辑未改，不承诺 V9 兼容 | 旧测试仅证明旧 V8 行为；新测试不声称 V9 领取 |
 | 旧矿机 / 组机 / 矿机领取（`formLP`、`claimWin`、V8 矿机额度、`miningVault`） | `minerLoop` / `miningClaimLoop` 等保留 | **保留，未在 V9 验证** | 继续按旧 V8 地址/ABI/开关；README 不声称 V9 已支持，FStar 矿机 / 分红更不在自动范围 | 旧测试 |
 | FTS 自动买卖（市场合约 `createOrder` / `fillOrder`） | `startTrading` 等保留 | **保留，未在 V9 验证** | 市场合约地址默认值未改；默认关闭；不纳入 V9 入场验证范围 | 旧 `trade` 测试 |
 | 灵活资金决策（`FLEX_DECISION`，跨账号 BNB/USDT 调拨） | 保留 | **保留** | 默认关闭；本次未改也不新增自动调拨；不参与 FStar 门票（FStar 用 FTS，只看本账号余额） | 旧 `claims-flex` 等 |
 | 网页合约探测 `src/probe.js` / `WEB_AUTO_SYNC` | 保留；`probe.js` 的默认队列/健康检查地址改为 V9 队列 | **改动默认值 + 保留流程** | 仍默认关闭；V9 地址默认已内置；本次未把 FStar 门户纳入网页同步，也不依赖网页同步来跑 V9/FStar。`--probe` 仍做旧式网页合约扫描 + 链上只读探测 | 旧 `web-sync` / `probe`；`alignment-fatris` 已随 V9 默认值同步（以最终仓库为准） |
-| 自动更新 `UPDATE_*` / `update.js` | 保留 | **复用** | 更新只替换 `autofts.sh` / `autofts.ps1`，不动配置/钱包/日志/`browser-cache/`/`extension/`；升级到 v1.9.0 后旧自动更新流程继续可用 | 旧 `update-vercmp` 等 |
+| 自动更新 `UPDATE_*` / `update.js` | 保留 | **复用** | 更新只替换 `autofts.sh` / `autofts.ps1`，不动配置/钱包/日志/`browser-cache/`/`extension/`；升级到 v1.10.0 后旧自动更新流程继续可用 | 旧 `update-vercmp` 等 |
 | 旧测试框架（`test/*.js`、`test/sim/*`、`test/real/*`） | 保留并同步必要的断言；新增 V9/FStar 相关测试 | **复用 + 新增** | 旧测试多数是 V8 语义，只能证明旧功能回归；V9/FStar 由新增测试覆盖；最终测试文件清单与结果见 TEST-REPORT | 见 TEST-REPORT |
-| README / RELEASE_NOTES / config.example.json | 更新至 v1.9.0（增量修改，保留旧章节历史）；新增 `docs/*` | **复用 + 更新** | 旧 V9 公告改为“v1.9.0 已适配”；旧 `QUEUE_ADDR` 需迁移；FStar 从“未公布/预留”改为“已上线并已接入”；不编造未验证结果 | 文档审阅 + 配置示例 JSON 校验 |
+| README / RELEASE_NOTES / config.example.json | 更新至 v1.10.0（增量修改，保留旧章节历史）；新增 `docs/*` | **复用 + 更新** | 旧 V9 公告改为“v1.10.0 已适配”；旧 `QUEUE_ADDR` 需迁移；FStar 从“未公布/预留”改为“已上线并已接入”；不编造未验证结果 | 文档审阅 + 配置示例 JSON 校验 |
 
 ## 2. 新增源码的来源说明（不是新项目）
 
 - `src/v9.js`：由 `src/v9/entry.mjs` 及 `src/v9/**` 模块经 `build/build-v9.mjs`（esbuild）打包出的 CJS 单文件，内嵌到系统脚本中；同时保留打包产物入库，普通用户 `python build/build.py` 不需要 esbuild。
-- `src/v9/` 下的模块（browser / captcha / permit / wallet / environment / chain / network / http / extension identity / platform / redact / errors / util）是为本仓库 v1.9.0 新增的源码；它们不是从旧仓库 v1.8.6 已有的模块。实现模式在必要处复用旧仓库经验（例如节点池/退避/日志脱敏/配置容错），但 V9/FStar 的许可、浏览器、验证码路径是新代码。
+- `src/v9/` 下的模块（browser / captcha / permit / wallet / environment / chain / network / http / extension identity / platform / redact / errors / util）是为本仓库 v1.10.0 新增的源码；它们不是从旧仓库 v1.8.6 已有的模块。实现模式在必要处复用旧仓库经验（例如节点池/退避/日志脱敏/配置容错），但 V9/FStar 的许可、浏览器、验证码路径是新代码。
 - `extension/` 与 `build/build-extension.mjs` 是可选扩展源码/构建脚本，与系统脚本发行产物分离；不打包进 `autofts.sh` / `autofts.ps1`。
 - 本仓库**没有**新 CLI、没有新的本地管理面板、没有 SQLite/服务进程、也没有新的仓库；运行入口仍是 `autofts.sh` / `autofts.ps1`。
 
