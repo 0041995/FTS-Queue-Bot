@@ -136,12 +136,20 @@
 - **真实 Termux 设备未运行**；**Windows PowerShell 5.1 交互向导未实测**（5.1 仅 Parser 校验 errors=0；M11 与 `update.ps1` 端到端在 pwsh 7.7.1 上通过）。
 - **旧版 v1 密码加密 `wallets.json` 的真实旧文件未取得**：用同格式夹具验证迁移（S21）。
 - **真实官网页面上的 `SITE_DISCOVERY` 全链路未复测**：用本地仿站与单元测试验证（v1.10.0 曾对真实 bundle 做过只读核对）。
-- **真实私有仓库 Release 的 v1.10.0 → v1.11.0 `--update` 未在发布前执行**：发布前无法预跑；更新器逻辑用 `update-mock.js` 的 mock GitHub API 端到端覆盖，v1.10.0→v1.11.0 发布后可按 README 复核。旧脚本（≤ v1.9.0）仍建议手动覆盖一次。
+- **真实私有仓库 Release 的 v1.10.0 → v1.11.0 `--update`**：发布前无法预跑；发布后已实测通过（见第 7 节）。旧脚本（≤ v1.9.0）仍建议手动覆盖一次。
 - **真实受管浏览器 / 扩展加载未在 v1.11.0 重跑**（相关代码本次未改，仅版本号与许可登录重试日志变化）；v1.10.0 记录见下方历史报告。
 - **`test/real/bench.js` / `test/real/stress-real.js`** 为 v1.8.6 时期的 V8 基准/压测脚本，本次未运行、不作为 v1.11.0 证据。
 - 未做 `npm audit` / SBOM。
 
-## 7. 复核建议
+## 7. 发布后真实升级与 CI 验证（2026-12-21）
+
+- **GitHub Actions**（tag `v1.11.0` → run #41，ubuntu-latest）：全部步骤 success —— 校验 VERSION/tag、校验已入库 1.11.0 扩展产物、`build.py`、bash / PowerShell 语法、`node --check`、**回归测试（全部 22 项）**、`sha256sum -c`、发布 Release（`gh release create v1.11.0`，11 个附件）。
+- **Release v1.11.0 附件**（API 核对，`state=uploaded`，GitHub digest 与 `dist/` 一致）：`autofts.sh` 561,295 B `4d184af1…e148`、`autofts.ps1` 586,625 B `df782288…b112`、`update.js` 13,002 B `b3fde3d8…2151`、`update.sh` 10,566 B `8bc4f4c2…a170`、`update.ps1` 10,853 B `97ff325f…ef7a`、`autofts-extension-1.11.0.crx` 38,681 B `dd10f5ce…1c5f`、`autofts-extension-1.11.0.zip` 38,088 B `5ad69b0e…ab15`、`SHA256SUMS.txt` 832 B、`extension-id.txt`、`extension-id.json`、`extension-public-key.pem`。
+- **真实升级验证**（临时目录，Token 由本机 git credential 提供，不打印 / 不落库）：
+  - v1.10.0 的 `autofts.sh`（`git show v1.10.0:dist/autofts.sh`）+ 明文 `UPDATE_TOKEN` → `bash autofts.sh --update`：内嵌的 v1.10.0 更新器从真实私有仓库 Release 下载 → `UPDATED 1.11.0 autofts.sh`，落盘 sha256 `4d184af1…e148` 与 `dist/autofts.sh` 一致（首次执行因本机到 GitHub 网络慢超过 150 秒被中止，重试用时 52 秒成功）。
+  - v1.11.0 的 `update.js` + `--apply --current=1.10.0 --asset=autofts.ps1` → `UPDATED 1.11.0 autofts.ps1`，落盘 sha256 `df782288…b112` 与 `dist/autofts.ps1` 一致；`--check --current=1.11.0` → `UP_TO_DATE 1.11.0`。
+
+## 8. 复核建议
 
 若修改代码后重建：`node build/build-v9.mjs`（改了 `src/v9/**` 时）→ `node build/build-extension.mjs`（改了 `extension/**` 或版本号时，需要本地签名私钥 `build/extension-key.pem`；随后删除旧版本扩展附件）→ `python build/build.py` → `node build/build-extension.mjs --verify` → `node test/run-all.js`（22 项，含较慢的 `v9-sim-e2e.js` 与 `update-mock.js`）→ `cd dist && sha256sum -c SHA256SUMS.txt` → `node test/sim/scenarios.js`（37 场景约 4 分钟）→ `node test/sim/modes.js`（11 模式约 2 分钟），并更新本报告中的哈希与数字。
 

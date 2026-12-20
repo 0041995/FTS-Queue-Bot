@@ -1,6 +1,6 @@
 # 未验证项 / 推断项清单（v1.11.0）
 
-最后更新：2026-12-21（Asia/Shanghai）。本表把「直接验证过」「只读静态核对」「推断」「未验证」分开，避免把没有执行过的能力当成事实。它适用于原仓库 FTS-Queue-Bot **v1.11.0**（基于 v1.10.0）以及 v1.10.0 的 V9 / FStar 入场升级。**v1.11.0 本轮没有发送任何真实链上交易，也没有对真实生产接口做新的 POST 探测**（v1.10.0 记录的真实生产许可 POST / 真实受管浏览器结果保留在下方作为历史记录）；v1.11.0 的新功能全部在本地模拟链 / 单元 / 发行脚本模式测试中验证。
+最后更新：2026-12-21（Asia/Shanghai）。本表把「直接验证过」「只读静态核对」「推断」「未验证」分开，避免把没有执行过的能力当成事实。它适用于原仓库 FTS-Queue-Bot **v1.11.0**（基于 v1.10.0）以及 v1.10.0 的 V9 / FStar 入场升级。**v1.11.0 本轮没有发送任何真实链上交易，也没有对真实生产接口做新的 POST 探测**（v1.10.0 记录的真实生产许可 POST / 真实受管浏览器结果保留在下方作为历史记录）；v1.11.0 的新功能全部在本地模拟链 / 单元 / 发行脚本模式测试中验证；发布后另对真实私有仓库 Release 做过一次 v1.10.0 → v1.11.0 的真实 `--update` 升级验证（见 V14）。
 
 > v1.11.0 的新增未验证项见下面「0. v1.11.0 新增未验证项」；v1.10.0 的完整清单（#1–#36）保留在后面，其中与 v1.11.0 已变化的部分（验证码策略、授权策略、每日场次语义、FStar 领取范围）以第 0 节为准。
 
@@ -21,7 +21,7 @@
 | V11 | **PowerShell 版新向导与 `wadmin` 调用** | 本地测试（M11 在 pwsh 7.7.1 上管道跑通 22 项；`update-mock.js` 用 pwsh 跑 `update.ps1`；PowerShell 5.1 仅 Parser 语法校验 errors=0） | Windows 11 自带的是 PowerShell 5.1，本机另有 pwsh 7；**5.1 交互终端下的向导与编码/中文显示未实测** | 若 5.1 下出现异常，可改用 `autofts.sh`（Git Bash/WSL）或安装 PowerShell 7 |
 | V12 | **`wadmin` 子命令（add/del/clear/limit/detect-referrer/set-update-token…）与“添加账号写入失败 / 推荐人检测异常”修复** | 本地测试（S36、S37、M10、M11） | 覆盖重复地址 exit 2、私钥地址不匹配 exit 3、格式错误 exit 4、EIP-55 规范化、推荐人三级解析（V9 链上 → FStar adapter → 官网绑定 API）；`1.txt` 里的具体账号没有在真实链上/真实绑定 API 复测 | 若仍异常，向导会显示 node 给出的具体原因；`node core.js wadmin detect-referrer <地址>` 可单独查看解析结果 |
 | V13 | **灵活资金 FTS 凑单（`FLEX_DONOR_KEEP_FTS` / `ftsToken.transfer`）** | 模拟链（S33）+ `claims-flex.js` | 模拟链验证 B 账号转 3 FTS 给 A 并完成 FStar 入场；真实 FTS 代币 `transfer` 与 FStar 入场扣款未在真实链上验证 | 默认关闭；转出保留额可按需调大（默认 0） |
-| V14 | **v1.10.0 旧脚本用自身 `--update` 升级到 v1.11.0（私有仓库）** | 逻辑/实现：`update-mock.js` 用 v1.11.0 的 `update.js` / `update.sh` / `update.ps1` 在 mock GitHub API 上端到端验证（27 项）；v1.10.0 内嵌更新器已在 2026-12-20 对真实 Release 实测过同一下载路径（Bearer + API asset 回退） | 本轮**没有**用 v1.10.0 脚本对真实 v1.11.0 Release 做一次真实 `--update`（Release 尚未发布时无法预跑；发布后可按 v1.10.0 的 `UP_TO_DATE`→`UPDATED` 逻辑复核） | 若 `--update` 失败，可手动下载 `autofts.sh` / `autofts.ps1` 覆盖；`FTS_UPDATE_TOKEN` / 明文 `UPDATE_TOKEN` 对旧更新器仍有效 |
+| V14 | **v1.10.0 旧脚本用自身 `--update` 升级到 v1.11.0（私有仓库）** | **已验证（真实私有仓库 Release，2026-12-21 发布后）** + mock 端到端 | 发布后实测：v1.10.0 的 `autofts.sh`（`git show v1.10.0:dist/autofts.sh`，sha256 `6e848b1b…6dc8`）在临时目录 + `config.json` 明文 `UPDATE_TOKEN` 执行 `bash autofts.sh --update` → 内嵌旧更新器从真实 v1.11.0 Release 下载并替换，输出 `UPDATED 1.11.0 autofts.sh`，落盘 561,295 B、sha256 `4d184af1…e148` 与 `dist/autofts.sh` 一致（首次执行因网络慢 >150 秒被中止，重试 52 秒成功）；v1.11.0 的 `update.js --apply --current=1.10.0 --asset=autofts.ps1` → `UPDATED 1.11.0 autofts.ps1`（`df782288…b112`），`--check --current=1.11.0` → `UP_TO_DATE 1.11.0`；Token 未打印/未落库 | 旧脚本（≤ v1.9.0，内嵌旧更新器）仍需手动覆盖一次；真实下载偶尔慢（可重试）；`update-mock.js` 27 项覆盖 Token 解密/下载回退/校验和/pwsh |
 | V15 | **设置向导重排（7 大分类）在人机交互终端下的体验** | 自动化管道测试 M10（bash 24 项）/ M11（pwsh 22 项） | 管道输入覆盖了菜单导航与各项保存；真实终端里方向/清屏/滚动等交互未人工逐项点验 | 若有菜单显示问题可反馈；配置项全部可用 `config.json` 手工编辑 |
 | V16 | **`docs/RELEASE_NOTES.md` / README 中未验证描述之外的真实运行效果**（如真实官方的响应码变化、限流/风控、真实浏览器扩展加载在 v1.11.0 的复测） | 未验证 | v1.11.0 未重复 v1.10.0 的真实受管浏览器 / 扩展加载测试（代码未改浏览器/扩展部分，仅版本号与客户端登录重试日志变化） | 见下方 v1.10.0 清单 #23–#25、#34 |
 

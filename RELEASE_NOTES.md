@@ -129,6 +129,7 @@
 - `node --test test/v9-engine.test.mjs`：**13/13 通过**；扩展自身测试 `node --test extension/test/*.test.mjs`：**37/37 通过**；`node test/update-mock.js`：**27/27 通过**。
 - 单元测试：`alignment-fatris.js` 105 项、`node-and-install.js` 78 项、`approve-guard.js` 47 个 ✅、`claims-flex.js` 36 项、`daily-limit.js` 21 项、`dep-install.js` 18 项、`auto-encrypt.js` 12 项、`wallet-crypto.js` 20 个 ✅、`web-sync.js` 9 个 ✅、`rate-limits.js` 8 个 ✅、`safety-guards.js` 23 个 ✅、`update-vercmp.js` 24 个 ✅ 等全部通过（本轮修掉了 `rate-limits.js` 暴露的 `validateCfg` 对缺省字段误报问题，改回“缺字段静默补默认值”）。
 - 构建：`node build/build-v9.mjs`（`src/v9.js` 148.6 KB）、`node build/build-extension.mjs`（v1.11.0，固定 ID；zip 38,088 B、crx 38,681 B）、`python build/build.py`（`autofts.sh` 561,295 B sha256 `4d184af1…e148`；`autofts.ps1` 586,625 B `df782288…b112`；`update.js` 13,002 B `b3fde3d8…2151`；`SHA256SUMS.txt` 10 条）、`node build/build-extension.mjs --verify`、`bash -n`、`node --check`、PowerShell Parser（`autofts.ps1` / `update.ps1` errors=0）、`sha256sum -c SHA256SUMS.txt` 10/10 OK：**全部通过**。
+- 发布后（tag `v1.11.0`，2026-12-21）：GitHub Actions run #41 全部步骤 success（含 22 项回归）；Release v1.11.0 的 11 个附件 state=uploaded 且 digest 与 `dist/` 一致；**真实升级验证**：v1.10.0 脚本 `bash autofts.sh --update`（内嵌旧更新器 + 明文 `UPDATE_TOKEN`）→ `UPDATED 1.11.0 autofts.sh`（`4d184af1…`），v1.11.0 `update.js` → `UPDATED 1.11.0 autofts.ps1`（`df782288…`），`--check --current=1.11.0` → `UP_TO_DATE 1.11.0`（详见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md) 第 7 节）。
 - 最终数字与哈希见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)。
 
 ## 16. 未验证项（不要当成通过）
