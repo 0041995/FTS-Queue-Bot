@@ -83,6 +83,7 @@ const mkRevert = (msg) => ({
       withTimeout: (p) => p,
       rebroadcastSameNonce: async () => recovery,   // 字符串 hash 或 null
       ok: () => { }, err: () => { }, warnOnce: () => { },
+      recordTxGas: () => { },   // v1.12.0: 确认成功后记录 gas 统计(桩)
       CFG: { TX_WAIT_MS: 1000 }
     }).confirmTxInBackground;
     return { fn, state };
@@ -132,6 +133,7 @@ const mkRevert = (msg) => ({
     };
     return {
       mgr: { rpc: async (fn) => fn(pStub) },
+      readConsensus: async (fn) => fn(pStub),   // v1.12.0: 关键读走双节点交叉核验，桩直接单次执行
       usdtOf: () => ({
         balanceOf: async (addr) => {
           const a = reg.get(String(addr).toLowerCase());

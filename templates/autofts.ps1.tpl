@@ -133,12 +133,13 @@ function Show-Usage {
     Write-Host @'
 用法: powershell -ExecutionPolicy Bypass -File autofts.ps1 [模式]
 
-模式(共 8 个):
+模式(共 9 个):
   --install    仅安装/修复依赖(自动依次尝试多个国内镜像，禁用官方源)，装完退出
   --probe      先探测网页合约，再链上只读探测: 验证合约地址/函数在不在(不需要私钥)
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
+  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -265,6 +266,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     elseif ($a -eq '--install')  { $Mode = 'install' }
     elseif ($a -eq '--selftest') { $Mode = 'selftest' }
     elseif ($a -eq '--dry-run')  { $Mode = 'dry-run' }
+    elseif ($a -eq '--sweep')    { $Mode = 'sweep' }
     elseif ($a -eq '--run')      { $Mode = 'run' }
     elseif ($a -eq '--init')     { $DoInit = $true }
     elseif ($a -eq '--update')   { $Mode = 'update' }
@@ -1968,6 +1970,13 @@ foreach ($l in $wcheck) { Write-Host "$l" }
 if ($wrc -ne 0) { Write-Die "wallets.json 无效/无账号，请执行 --init（旧版密码加密的 wallets.json 可设一次 FTS_WALLET_PASSWORD 启动自动迁移，或在向导里清空重录）" }
 
 # ============================================================
+if ($Mode -eq 'sweep') {
+    Write-Step "[5/8] 运行日终归集 (模式: sweep)..."
+    Write-Host "--------------------------------------------------------"
+    & $Script:NodeExe core.js sweep
+    exit $LASTEXITCODE
+}
+
 if ($Mode -eq 'selftest') {
     Write-Step "[4/8] 启动准备..."
     Write-Step "[5/8] 运行自检 (模式: selftest)..."

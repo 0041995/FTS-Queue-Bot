@@ -6,7 +6,7 @@
  *   node build/build-extension.mjs --verify   verify existing dist artifacts (needs no private key)
  *
  * Inputs:
- *   VERSION                                  single source of truth for the version (e.g. 1.11.0)
+ *   VERSION                                  single source of truth for the version (e.g. 1.12.0)
  *   extension/**                             extension source (manifest.json has NO key on purpose)
  *   build/extension-key.pem                  persistent RSA signing key (LOCAL ONLY, never committed/distributed)
  *   build/extension-id.lock.json             pinned extension ID / public key hash (committed)

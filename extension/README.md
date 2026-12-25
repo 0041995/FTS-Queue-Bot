@@ -1,4 +1,4 @@
-# Fatris Page Bridge（可选 MV3 扩展，v1.11.0）
+# Fatris Page Bridge（可选 MV3 扩展，v1.12.0）
 
 Fatris 三端自动化项目的可选浏览器扩展。它只做两件事，且只在
 `https://fatris.fans/*`、`http://127.0.0.1/*`、`http://localhost/*` 上生效：
@@ -16,7 +16,7 @@ Fatris 三端自动化项目的可选浏览器扩展。它只做两件事，且�
 
 | 文件 | 作用 |
 | --- | --- |
-| `manifest.json` | MV3 清单，`version: "1.11.0"`，`background.type: "module"`，最小权限 `["storage"]`。**`key` 字段按约定留空（省略）**，由构建脚本注入稳定 RSA 公钥导出的 base64 SPKI `key` 后得到固定 ID。 |
+| `manifest.json` | MV3 清单，`version: "1.12.0"`，`background.type: "module"`，最小权限 `["storage"]`。**`key` 字段按约定留空（省略）**，由构建脚本注入稳定 RSA 公钥导出的 base64 SPKI `key` 后得到固定 ID。 |
 | `page-bridge.js` | `world: "MAIN"`、`run_at: "document_start"`。不访问 `chrome.*`、不直接 `fetch`；校验白名单后经 `window.postMessage` 把请求交给 content，并用随机 id 关联响应。暴露冻结的 `window.__fatrisExt`。 |
 | `content.js` | 默认 `world: "ISOLATED"`、`run_at: "document_start"`。消息桥（`event.source === window` + `data.source` 校验）→ 同源 `fetch`；`MutationObserver` + 1s 轮询 + 生命周期事件做状态探测；写 dataset / 广播状态 / `chrome.runtime.sendMessage` 通知 background。 |
 | `background.js` | module service worker。只处理 `FATRIS_PAGE_STATE` 与 `GET_STATUS`：白名单清洗后写 `chrome.storage.session`，更新 action badge；无网络请求、无弹窗 UI。 |
@@ -37,7 +37,7 @@ Fatris 三端自动化项目的可选浏览器扩展。它只做两件事，且�
 需要 Chromium ≥ 111（manifest `world` 字段）；页面需刷新后扩展才会注入。
 
 ```js
-window.__fatrisExt.version // "1.11.0"
+window.__fatrisExt.version // "1.12.0"
 window.__fatrisExt.request(path, options?) // -> Promise<{ status, ok, body }>
 window.__fatrisExt.getState()               // -> state 对象（同步，非 Promise）
 ```
@@ -182,7 +182,7 @@ content 最近一次 `window.postMessage({source:'fatris-ext:state', state})` �
   - 更新 action badge（无 popup）：`captcha.detected` → `CAP` 琥珀；否则 `ready.entryButton` → `GO` 绿；否则 `ready.walletButton || ready.connectButton` → `WAL` 蓝；否则空。
   - 返回 `{ok:true}`；`state` 非对象/数组时返回 `{ok:false,error:'INVALID_STATE'}` 且不写存储、不改 badge。
   - 仅接受 `sender.id === chrome.runtime.id`（或直接调用时 sender / `sender.id` 缺省）；其它 sender 与未知消息类型忽略。
-- `{ type: 'GET_STATUS' }` → `{ ok:true, version:'1.11.0', status }`。`status` 为从 `chrome.storage.session` 读出并再次清洗的公开状态（无记录时为 `null`）。
+- `{ type: 'GET_STATUS' }` → `{ ok:true, version:'1.12.0', status }`。`status` 为从 `chrome.storage.session` 读出并再次清洗的公开状态（无记录时为 `null`）。
 - 生命周期：`onInstalled` 时清空 badge。
 - background **不发起任何网络请求**，不做签名/广播/密钥/代理/profile 操作。
 
@@ -222,7 +222,7 @@ node --check extension/content.js
 node --check extension/background.js
 node --check extension/src/protocol.js
 node --check extension/scripts/generate-icons.mjs
-node -e "const m=JSON.parse(require('fs').readFileSync('extension/manifest.json','utf8')); if(m.version!=='1.11.0') process.exit(1); console.log(m.version)"
+node -e "const m=JSON.parse(require('fs').readFileSync('extension/manifest.json','utf8')); if(m.version!=='1.12.0') process.exit(1); console.log(m.version)"
 
 node --test extension/test/protocol.test.mjs extension/test/background.test.mjs extension/test/manifest.test.mjs
 node extension/scripts/generate-icons.mjs   # 可选：重新生成图标
@@ -231,7 +231,7 @@ node extension/scripts/generate-icons.mjs   # 可选：重新生成图标
 单测覆盖：白名单精确匹配/各类绕过拒绝、headers 白名单、`buildFetchInit` 不泄漏浏览器头、UTF-8 边界、清洗器剥离敏感字段/夹取数值、
 background 的存储仅含白名单键与 badge 优先级、manifest 权限/脚本 world/版本/无 key、PNG 签名/CRC/IHDR/解压长度。
 
-## 构建固定 ID 的 1.11.0 产物（`build-extension.mjs`）
+## 构建固定 ID 的 1.12.0 产物（`build-extension.mjs`）
 
 构建脚本独立于系统脚本（不 import `src/core.js`，也不依赖 fatris-tri 目录），只依赖 Node 20+ 与 `fflate@0.8.2`：
 
@@ -242,9 +242,9 @@ node build/build-extension.mjs            # 需要本地签名私钥 build/exten
 node build/build-extension.mjs --verify   # 只校验已生成的 dist 产物，不需要私钥
 ```
 
-构建读取根目录 `VERSION`（当前 `1.11.0`），校验源 `manifest.json` 版本与之一致，复制运行时文件到 `dist/extension/`
+构建读取根目录 `VERSION`（当前 `1.12.0`），校验源 `manifest.json` 版本与之一致，复制运行时文件到 `dist/extension/`
 （不含 `test/`、`scripts/`、任何 `.pem`/私钥/钱包文件），注入 RSA 公钥 `key`，并以固定时间戳生成确定性的
-`dist/autofts-extension-1.11.0.zip` 和 CRX3 `dist/autofts-extension-1.11.0.crx`；同时写出
+`dist/autofts-extension-1.12.0.zip` 和 CRX3 `dist/autofts-extension-1.12.0.crx`；同时写出
 `dist/extension-id.txt`、`dist/extension-id.json`、`dist/extension-public-key.pem`。
 固定扩展 ID 为 `ngpbbjlfpnheagpianioeohabfhgheld`，由 `build/extension-id.lock.json` 锁定；换钥会导致构建失败。
 
@@ -268,7 +268,7 @@ node build/build-extension.mjs --verify   # 只校验已生成的 dist 产物，
 4. **没有重试、没有自动 token 刷新、没有验证码识别/求解、没有点击/填表动作**：这些属于系统脚本侧；`request` 仅做白名单传输。
 5. **不校验响应 `Content-Type`**：响应一律作为文本解析，非 JSON 时以原始字符串返回；调用方需根据 `status/ok/body` 自行判断。
 6. **ID 固定依赖构建注入**：本目录的 `manifest.json` 没有 `key`（空 key 会被 Chrome 判无效），因此直接“加载已解压扩展”得到的 ID 由本机路径派生、不固定；
-   运行 `node build/build-extension.mjs` 写入公钥 `key` 后 ID 才固定（见下文“构建固定 ID 的 1.11.0 产物”）。扩展中从未包含私钥。建议在目标 Chromium ≥ 111/Chrome 版本上重新加载验证一次；
+   运行 `node build/build-extension.mjs` 写入公钥 `key` 后 ID 才固定（见下文“构建固定 ID 的 1.12.0 产物”）。扩展中从未包含私钥。建议在目标 Chromium ≥ 111/Chrome 版本上重新加载验证一次；
    本交付在无头 Edge 157（Chromium 内核）上完成过加载实测，品牌版 Chrome 157 在本环境拒绝命令行 `--load-extension`，未直接在 Chrome 中加载实测。
 7. **`getState()` 的短暂兜底**：在 content 首次发布前（极短窗口）或 content 被禁用时会返回 `available:false` 的兜底对象；需要区分“尚未就绪”与“可用”时检查 `available`。
 8. `chrome.storage.session` 只在本次浏览器会话/扩展生命周期内有效，不是持久化配置；无状态时 `GET_STATUS.status` 为 `null`。

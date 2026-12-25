@@ -125,6 +125,11 @@ def main():
     with open(updater_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(updater)
 
+    # ---- v1.12.0: README 随发行版一起发布（Release 附件含 README.md，并纳入 SHA256SUMS）----
+    readme_src = read_text(os.path.join(ROOT, 'README.md'))
+    with open(os.path.join(DIST_DIR, 'README.md'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write(readme_src)
+
     # ---- 占位符必须全部替换干净（含附属文件）----
     for path in (sh_path, ps_path, update_sh_path, update_ps_path, updater_path):
         with open(path, encoding="utf-8-sig") as f:
@@ -133,7 +138,7 @@ def main():
 
     # ---- v1.9.0: 统一生成 SHA256SUMS.txt（旧 5 个产物 + 可选扩展附件）----
     # 扩展产物由 build/build-extension.mjs 生成并入库；这里只把它们纳入同一份校验清单。
-    summed = ["autofts.sh", "autofts.ps1", "update.sh", "update.ps1", "update.js"]
+    summed = ["autofts.sh", "autofts.ps1", "update.sh", "update.ps1", "update.js", "README.md"]
     ext_assets = [
         "autofts-extension-%s.crx" % version,
         "autofts-extension-%s.zip" % version,

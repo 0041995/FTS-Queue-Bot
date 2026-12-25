@@ -176,6 +176,9 @@ const CODE = {
   [lc(ADDR.FSTAR_ADAPTER)]: fakeCode(IF.adapter)
 };
 
+// v1.12.0: expectedRound(uint8) 的 selector（staleState 夹具按它识别调用）
+const EXPECTED_ROUND_SEL = IF.v9queue.getFunction('expectedRound').selector;
+
 // ---------- 许可签名口径（模拟后端签名者 ↔ 模拟链上合约校验） ----------
 // 生产上是后端 ENTRY_VERIFIER 对许可摘要签名、链上合约/验证合约校验；仿真里用同一套
 // solidityPackedKeccak256 + EIP-191 personal_sign，世界内的随机私钥作为签名者。
@@ -869,7 +872,7 @@ class World {
         }
       }
     } catch (e) { }
-    this.stats.sends.push(Object.assign({ hash, from: lc(from), to: lc(tx.to), fn: fnName, args, value: tx.value.toString(), height: this.height }, extra));
+    this.stats.sends.push(Object.assign({ hash, from: lc(from), to: lc(tx.to), fn: fnName, args, value: tx.value.toString(), height: this.height, gasPrice: (tx.gasPrice || 0n).toString(), gasLimit: tx.gasLimit ? tx.gasLimit.toString() : null }, extra));
     this.stats.bySelector[fnName] = (this.stats.bySelector[fnName] || 0) + 1;
     this.txs.set(hash, {
       from, to: tx.to, fn: fnName,
@@ -905,8 +908,10 @@ class World {
 const CAPTCHA_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
 class MockPermitApi {
-  constructor(world, { captcha = null, raceSessions = 0, expireSessionOnPermit = 0, permitDelayMs = 0 } = {}) {
+  constructor(world, { captcha = null, raceSessions = 0, expireSessionOnPermit = 0, permitDelayMs = 0, rejectWallet = null } = {}) {
     this.world = world;
+    // v1.12.0: 合成夹具 —— 这些钱包在 /permit 一律收到应用层 JSON 403(用于验证“多干净代理仍被拒 → 钱包受限”归因; 非 fatris 已验证错误码)
+    this.rejectWallets = new Set(Array.from(rejectWallet || [], (x) => String(x).toLowerCase()));
     // captcha 配置: null=不需要验证码；{ answer:'ABCD', mode:'always'|'after', after:N }
     this.captcha = captcha;
     // v1.11.0 并发/故障注入:
@@ -1081,6 +1086,7 @@ class MockPermitApi {
       const round = channel === 'fstar' ? (this.world.fstarCurrentRound[room] || 0) : (this.world.currentRound[room] || 0);
       const rd = round > 0 ? (channel === 'fstar' ? this.world.fstarRound(room, round) : this.world.round(room, round)) : null;
       if (!rd) return json(404, { error: 'not_found', message: '当前没有开放轮次' });
+      if (this.rejectWallets.has(sess.wallet)) { this.stats.walletRejected = (this.stats.walletRejected || 0) + 1; return json(403, { error: 'WALLET_REJECTED', message: '钱包已被限制(合成夹具, 非 fatris 已验证错误码)' }); }
 
       // 验证码闸门（可选）：mode=always 每次都要；mode=after 在签发 N 张后开始要求
       const needCaptcha = this.captcha && (this.captcha.mode === 'always' || (this.captcha.mode === 'after' && this.stats.permits >= Number(this.captcha.after || 0)));
@@ -1194,12 +1200,14 @@ function makeDispatcher(world, node) {
       case 'eth_chainId': return { result: '0x38' };
       case 'net_version': return { result: '56' };
       case 'eth_syncing': return { result: false };
-      case 'eth_blockNumber': return { result: hex(world.height) };
+      case 'eth_blockNumber': return { result: hex(node.profile === 'staleState' ? Math.max(0, world.height - 5) : world.height) };
       case 'eth_gasPrice': return { result: hex(parseUnits('1', 'gwei')) };
       case 'eth_maxPriorityFeePerGas': return { result: hex(parseUnits('0.5', 'gwei')) };
       case 'eth_getBlockByNumber': {
-        const num = params[0] === 'latest' || params[0] === 'pending' ? world.height : parseInt(params[0], 16);
-        if (num > world.height) return { result: null };
+        // v1.12.0: staleState 节点 —— 块高/读取整体滞后 5 个块(模拟“状态读取滞后/陈旧”的静默失败)
+        const curH = node.profile === 'staleState' ? Math.max(0, world.height - 5) : world.height;
+        const num = params[0] === 'latest' || params[0] === 'pending' ? curH : parseInt(params[0], 16);
+        if (num > curH) return { result: null };
         return {
           result: {
             hash: id('blk' + num), parentHash: id('blk' + (num - 1)), number: hex(num),
@@ -1231,6 +1239,11 @@ function makeDispatcher(world, node) {
           if (node.failCalls.has(lc(to) + ':' + (data || '').slice(0, 10))) {
             return err(-32603, node.failCalls.get(lc(to) + ':' + (data || '').slice(0, 10)));
           }
+          if (node.profile === 'staleState' && lc(to || '') === lc(ADDR.QUEUE) && String(data || '').startsWith(EXPECTED_ROUND_SEL)) {
+            const room = Number(BigInt('0x' + String(data).slice(10, 74)));
+            const cur = Number(world.currentRound[room]) || 0;
+            return { result: coder.encode(['uint256'], [BigInt(Math.max(0, cur - 1))]) };
+          }
           const sim = world.simulate(to, data || '0x', from || ADDR.ZERO, value ? BigInt(value) : 0n, false);
           if (!sim.ok) return sim.data ? err(3, 'execution reverted: ' + sim.reason, sim.data) : err(3, 'execution reverted: ' + sim.reason);
           return { result: sim.result };
@@ -1250,6 +1263,8 @@ function makeDispatcher(world, node) {
         node.stats.inflight++; node.stats.peakInflight = Math.max(node.stats.peakInflight, node.stats.inflight);
         try {
           if (node.dropSends) return err(-32000, 'transaction underpriced');
+          // v1.12.0 静默失败夹具: silentDrop = 返回看似正常的 txHash 但根本不广播(链上无回执, nonce 不推进)
+          if (node.profile === 'silentDrop') { node.stats.silentDropped = (node.stats.silentDropped || 0) + 1; try { return { result: Transaction.from(params[0]).hash }; } catch (e) { return err(-32000, 'invalid raw tx: ' + e.message); } }
           const hash = world.sendRaw(params[0], node.stats);
           return { result: hash };
         } catch (e) {
@@ -1258,10 +1273,14 @@ function makeDispatcher(world, node) {
         } finally { node.stats.inflight--; }
       }
       case 'eth_getTransactionReceipt': {
+        // v1.12.0 静默失败夹具: silentHiddenReceipt = 交易已真实上链但本节点查不到回执(tx.wait 超时;
+        // 必须换节点按 txHash 核验, 绝不能重发)
+        if (node.profile === 'silentHiddenReceipt') return { result: null };
         const r = world.receipt(params[0]);
         return { result: r || null };
       }
       case 'eth_getTransactionByHash': {
+        if (node.profile === 'silentHiddenReceipt') return { result: null };
         const t = world.txs.get(params[0]);
         if (!t || !t.receipt) return { result: null };
         return { result: { hash: params[0], blockNumber: t.receipt.blockNumber, blockHash: t.receipt.blockHash, from: t.receipt.from, to: t.receipt.to, gas: hex(300000), gasPrice: hex(parseUnits('0.05', 'gwei')), input: '0x', nonce: '0x0', transactionIndex: '0x0', value: '0x0', type: '0x0', v: '0x0', r: '0x1', s: '0x2' } };
@@ -1370,10 +1389,65 @@ class MockNode {
   }
 }
 
+// ---------- v1.12.0: 模拟 HTTP 代理（多代理调度/封禁归因 e2e 用） ----------
+// mode: forward(正向转发, 绝对 URI 请求) | nginx403(nginx 裸 403 HTML) | app403(应用层 JSON 403) | blackhole(永不响应)
+class MockProxy {
+  constructor({ name = 'proxy', mode = 'forward' } = {}) {
+    this.name = name;
+    this.mode = mode;
+    this.server = null;
+    this.url = null;
+    this.stats = { requests: 0, forwarded: 0, blocked: 0 };
+  }
+  setMode(m) { this.mode = m; }
+  async listen() {
+    this.server = http.createServer((req, res) => {
+      this.stats.requests++;
+      if (this.mode === 'nginx403') {
+        this.stats.blocked++;
+        res.writeHead(403, { 'Content-Type': 'text/html' });
+        res.end('<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>');
+        return;
+      }
+      if (this.mode === 'app403') {
+        this.stats.blocked++;
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'ACCESS_DENIED', message: '应用层拒绝(测试夹具)' }));
+        return;
+      }
+      if (this.mode === 'blackhole') return;
+      let target;
+      try { target = new URL(req.url); } catch (e) { res.writeHead(400); res.end('bad request'); return; }
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        const headers = Object.assign({}, req.headers);
+        delete headers['proxy-connection'];
+        const up = http.request({ host: target.hostname, port: target.port || 80, method: req.method, path: target.pathname + target.search, headers }, (ur) => {
+          this.stats.forwarded++;
+          res.writeHead(ur.statusCode || 502, ur.headers);
+          ur.pipe(res);
+        });
+        up.on('error', () => { res.writeHead(502, { 'Content-Type': 'text/plain' }); res.end('bad gateway'); });
+        up.end(body);
+      });
+    });
+    await new Promise((r) => this.server.listen(0, '127.0.0.1', r));
+    this.url = 'http://127.0.0.1:' + this.server.address().port;
+    return this;
+  }
+  async close() {
+    try { this.server && this.server.closeAllConnections && this.server.closeAllConnections(); } catch (e) { }
+    if (this.server) await new Promise((r) => { const t = setTimeout(r, 1500); try { this.server.close(() => { clearTimeout(t); r(); }); } catch (e) { clearTimeout(t); r(); } });
+    this.server = null;
+  }
+}
+
 // 动态注入合约代码(网页同步场景: 让"新地址"也能通过 getCode 校验)
 function injectCode(addr, code) { CODE[lc(addr)] = code || '0x608060'; }
 
 module.exports = {
-  World, MockNode, MockPermitApi, MockSite, ADDR, IF, coder, revertData, lc, hex, injectCode, CODE,
+  World, MockNode, MockPermitApi, MockSite, MockProxy, ADDR, IF, coder, revertData, lc, hex, injectCode, CODE,
   permitDigest, permitKey, dayKeyCn
 };

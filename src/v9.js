@@ -153,12 +153,14 @@ var init_headers = __esm({
 // src/v9/entry.mjs
 var entry_exports = {};
 __export(entry_exports, {
+  OPS: () => ops_exports,
   _test: () => _test,
   acquirePermit: () => acquirePermit,
   close: () => close,
   configure: () => configure,
   default: () => entry_default,
-  getStatus: () => getStatus
+  getStatus: () => getStatus,
+  ops: () => ops
 });
 module.exports = __toCommonJS(entry_exports);
 var import_node_fs7 = __toESM(require("node:fs"), 1);
@@ -3128,6 +3130,1899 @@ async function ensureManagedBrowser({
   }
 }
 
+// src/v9/ops/index.mjs
+var ops_exports = {};
+__export(ops_exports, {
+  AffinityScheduler: () => AffinityScheduler,
+  BanAttributor: () => BanAttributor,
+  CAPACITY_POLICIES: () => CAPACITY_POLICIES,
+  DEFAULT_NATIVE_GAS_LIMIT: () => DEFAULT_NATIVE_GAS_LIMIT,
+  DEFAULT_PROXY_BAN_COOLDOWN_MS: () => DEFAULT_PROXY_BAN_COOLDOWN_MS,
+  DEFAULT_PROXY_CAPACITY: () => DEFAULT_PROXY_CAPACITY,
+  DEFAULT_PROXY_COOLDOWN_MS: () => DEFAULT_PROXY_COOLDOWN_MS,
+  DEFAULT_PROXY_WINDOW_MS: () => DEFAULT_PROXY_WINDOW_MS,
+  DEFAULT_SWEEP_TOKENS: () => DEFAULT_SWEEP_TOKENS,
+  DEFAULT_TOKEN_GAS_LIMIT: () => DEFAULT_TOKEN_GAS_LIMIT,
+  GWEI: () => GWEI,
+  GasLedger: () => GasLedger,
+  OUTCOME: () => OUTCOME,
+  PROXY_TYPES: () => PROXY_TYPES,
+  PendingTxRegistry: () => PendingTxRegistry,
+  ProxyPool: () => ProxyPool,
+  SILENT_KINDS: () => SILENT_KINDS,
+  SilentFailureTracker: () => SilentFailureTracker,
+  clampGasPrice: () => clampGasPrice,
+  classifyPermitError: () => classifyPermitError,
+  classifyPermitOutcome: () => classifyPermitOutcome,
+  classifyRpcOutcome: () => classifyRpcOutcome,
+  computeEip1559Fees: () => computeEip1559Fees,
+  computeGasLimit: () => computeGasLimit,
+  computeLegacyGasPrice: () => computeLegacyGasPrice,
+  createProxyFetch: () => createProxyFetch,
+  crossCheckRead: () => crossCheckRead,
+  dayKeyCn: () => dayKeyCn,
+  defaultEqual: () => defaultEqual,
+  describeVerdict: () => describeVerdict,
+  evaluateCapacity: () => evaluateCapacity,
+  evaluateGasAlert: () => evaluateGasAlert,
+  formatCapacityAlert: () => formatCapacityAlert,
+  fromWei: () => fromWei,
+  httpConnectTunnel: () => httpConnectTunnel,
+  maskProxyRaw: () => maskProxyRaw,
+  normalizeCapacityPolicy: () => normalizeCapacityPolicy,
+  normalizeProxyEntry: () => normalizeProxyEntry,
+  normalizeReceipt: () => normalizeReceipt,
+  normalizeRpcNode: () => normalizeRpcNode,
+  parseProxyEndpoint: () => parseProxyEndpoint,
+  planNativeStep: () => planNativeStep,
+  planWalletSweep: () => planWalletSweep,
+  proxyIdFor: () => proxyIdFor,
+  reconcilePendingTx: () => reconcilePendingTx,
+  requestViaProxy: () => requestViaProxy,
+  runWalletSweep: () => runWalletSweep,
+  socks5Connect: () => socks5Connect,
+  sweepSafety: () => sweepSafety,
+  toWei: () => toWei,
+  txGasWei: () => txGasWei,
+  verdictKey: () => verdictKey,
+  verifyReceipt: () => verifyReceipt,
+  verifyTransaction: () => verifyTransaction
+});
+
+// src/v9/ops/proxy-pool.mjs
+var import_node_crypto4 = __toESM(require("node:crypto"), 1);
+var DEFAULT_PROXY_CAPACITY = 6;
+var DEFAULT_PROXY_WINDOW_MS = 10 * 60 * 1e3;
+var DEFAULT_PROXY_COOLDOWN_MS = 5 * 60 * 1e3;
+var DEFAULT_PROXY_BAN_COOLDOWN_MS = 60 * 60 * 1e3;
+var PROXY_TYPES = Object.freeze(["residential", "datacenter", "mobile", "unknown"]);
+function maskProxyRaw(raw) {
+  const s = String(raw || "").trim();
+  try {
+    const u = new URL(s);
+    const host = u.hostname + (u.port ? ":" + u.port : "");
+    return `${u.protocol}//${u.username || u.password ? "***@" : ""}${host}`;
+  } catch {
+    return s.replace(/\/\/[^/@]*@/, "//***@").slice(0, 80);
+  }
+}
+function normalizeType(t) {
+  const s = String(t || "").trim().toLowerCase();
+  if (s === "residential" || s === "res" || s === "住宅") return "residential";
+  if (s === "datacenter" || s === "dc" || s === "idc" || s === "机房") return "datacenter";
+  if (s === "mobile" || s === "mobile4g" || s === "移动") return "mobile";
+  return "unknown";
+}
+function proxyIdFor(rawUrl) {
+  let parsed;
+  try {
+    parsed = parseProxyUrl(String(rawUrl));
+  } catch {
+    return null;
+  }
+  return "px_" + import_node_crypto4.default.createHash("sha256").update(`${parsed.protocol}|${parsed.host}|${parsed.port}`).digest("hex").slice(0, 10);
+}
+function normalizeProxyEntry(entry) {
+  if (entry === null || entry === void 0) return null;
+  const isObj = typeof entry === "object";
+  const raw = isObj ? entry.url || entry.proxy || entry.server : entry;
+  if (!raw || !String(raw).trim()) return null;
+  let p;
+  try {
+    p = parseProxyUrl(String(raw).trim());
+  } catch (e) {
+    return { error: e.code || "PROXY_URL_INVALID", label: maskProxyRaw(raw), type: isObj ? normalizeType(entry.type) : "unknown", region: null };
+  }
+  const type = normalizeType(isObj ? entry.type : "");
+  const regionRaw = isObj ? entry.region || entry.geo || "" : "";
+  const region = String(regionRaw || "").trim().toLowerCase() || null;
+  const rpcNodes = isObj && Array.isArray(entry.rpcNodes) ? entry.rpcNodes.map(String).filter(Boolean) : null;
+  return {
+    id: proxyIdFor(raw),
+    url: String(raw).trim(),
+    protocol: p.protocol,
+    host: p.host,
+    port: p.port,
+    username: p.username,
+    password: p.password,
+    hasCredentials: p.hasCredentials,
+    label: `${p.protocol}://${p.host}:${p.port}`,
+    type,
+    region,
+    rpcNodes,
+    name: isObj && entry.name ? String(entry.name).slice(0, 40) : null
+  };
+}
+var ProxyPool = class {
+  /**
+   * @param {object} opts
+   * @param {number} [opts.capacity=6]   per-proxy safe permit capacity in one sliding window (C)
+   * @param {number} [opts.windowMs]     sliding window length
+   * @param {number} [opts.cooldownMs]   cooldown after CAPTCHA / failure threshold
+   * @param {number} [opts.banCooldownMs] cooldown after an IP-ban verdict
+   * @param {number} [opts.maxFailures=3] consecutive transport failures before auto cooldown
+   * @param {Function} [opts.now]
+   */
+  constructor({
+    capacity = DEFAULT_PROXY_CAPACITY,
+    windowMs = DEFAULT_PROXY_WINDOW_MS,
+    cooldownMs = DEFAULT_PROXY_COOLDOWN_MS,
+    banCooldownMs = DEFAULT_PROXY_BAN_COOLDOWN_MS,
+    maxFailures = 3,
+    now = () => Date.now()
+  } = {}) {
+    this.capacity = Math.max(1, Math.floor(Number(capacity) || DEFAULT_PROXY_CAPACITY));
+    this.windowMs = Math.max(1e3, Number(windowMs) || DEFAULT_PROXY_WINDOW_MS);
+    this.cooldownMs = Math.max(0, Number(cooldownMs) || 0);
+    this.banCooldownMs = Math.max(0, Number(banCooldownMs) || 0);
+    this.maxFailures = Math.max(1, Math.floor(Number(maxFailures) || 3));
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.proxies = /* @__PURE__ */ new Map();
+    this.invalid = [];
+  }
+  add(entry) {
+    const norm = normalizeProxyEntry(entry);
+    if (!norm) return null;
+    if (norm.error) {
+      this.invalid.push({ label: norm.label, error: norm.error });
+      return null;
+    }
+    const existing = this.proxies.get(norm.id);
+    if (existing) {
+      existing.type = norm.type;
+      existing.region = norm.region;
+      existing.label = norm.label;
+      existing.rpcNodes = norm.rpcNodes;
+      existing.name = norm.name;
+      return existing;
+    }
+    const state = {
+      ...norm,
+      addedAt: this.now(),
+      failures: 0,
+      successes: 0,
+      latencyMs: 0,
+      windowPermits: [],
+      captchaEvents: [],
+      cooldownUntil: 0,
+      banned: false,
+      bannedAt: 0,
+      banReason: null,
+      captchaCount: 0,
+      permitCount: 0,
+      lastError: null
+    };
+    this.proxies.set(norm.id, state);
+    return state;
+  }
+  addMany(entries) {
+    for (const e of entries || []) this.add(e);
+    return this;
+  }
+  get(id) {
+    return this.proxies.get(id) || null;
+  }
+  has(id) {
+    return this.proxies.has(id);
+  }
+  list() {
+    return [...this.proxies.values()];
+  }
+  get size() {
+    return this.proxies.size;
+  }
+  _prune(p, now) {
+    if (p.windowPermits.length && now - p.windowPermits[0] >= this.windowMs) {
+      p.windowPermits = p.windowPermits.filter((t) => now - t < this.windowMs);
+    }
+    if (p.captchaEvents.length && now - p.captchaEvents[0] >= this.windowMs) {
+      p.captchaEvents = p.captchaEvents.filter((t) => now - t < this.windowMs);
+    }
+  }
+  permitsInWindow(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return 0;
+    this._prune(p, now);
+    return p.windowPermits.length;
+  }
+  remaining(id, now = this.now()) {
+    return Math.max(0, this.capacity - this.permitsInWindow(id, now));
+  }
+  /** usable = not banned, cooldown over, and window still has permit capacity. */
+  isUsable(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return false;
+    if (p.banned) return false;
+    if (p.cooldownUntil > now) return false;
+    return this.permitsInWindow(id, now) < this.capacity;
+  }
+  /** Usable and not at capacity (alias used by callers that check "can accept permits"). */
+  canAccept(id, now = this.now()) {
+    return this.isUsable(id, now);
+  }
+  usableIds(now = this.now()) {
+    return this.list().filter((p) => this.isUsable(p.id, now)).map((p) => p.id);
+  }
+  /** Reserve one permit slot in this proxy's sliding window. False = must queue/rotate. */
+  tryAcquirePermit(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return false;
+    if (p.banned) return false;
+    if (p.cooldownUntil > now) return false;
+    this._prune(p, now);
+    if (p.windowPermits.length >= this.capacity) return false;
+    p.windowPermits.push(now);
+    p.permitCount++;
+    return true;
+  }
+  onSuccess(id, { latencyMs = null } = {}) {
+    const p = this.get(id);
+    if (!p) return;
+    p.successes++;
+    p.failures = 0;
+    p.lastError = null;
+    if (latencyMs !== null && Number.isFinite(Number(latencyMs))) {
+      p.latencyMs = Math.round(p.latencyMs ? p.latencyMs * 0.7 + Number(latencyMs) * 0.3 : Number(latencyMs));
+    }
+  }
+  onFailure(id, kind = "failure") {
+    const p = this.get(id);
+    if (!p) return null;
+    p.failures++;
+    p.lastError = String(kind).slice(0, 120);
+    if (p.failures >= this.maxFailures) {
+      p.cooldownUntil = Math.max(p.cooldownUntil, this.now() + this.cooldownMs);
+    }
+    return p.cooldownUntil;
+  }
+  /** CAPTCHA_REQUIRED is an IP-level rate signal → cool the proxy down, never the wallet. */
+  onCaptcha(id, { cooldownMs = this.cooldownMs } = {}) {
+    const p = this.get(id);
+    if (!p) return 0;
+    const now = this.now();
+    p.captchaEvents.push(now);
+    p.captchaCount++;
+    p.cooldownUntil = Math.max(p.cooldownUntil, now + Math.max(0, Number(cooldownMs) || 0));
+    return p.cooldownUntil;
+  }
+  markCooldown(id, ms = this.cooldownMs) {
+    const p = this.get(id);
+    if (!p) return 0;
+    p.cooldownUntil = Math.max(p.cooldownUntil, this.now() + Math.max(0, Number(ms) || 0));
+    return p.cooldownUntil;
+  }
+  markBanned(id, reason = "ip-ban") {
+    const p = this.get(id);
+    if (!p) return null;
+    const now = this.now();
+    p.banned = true;
+    p.bannedAt = now;
+    p.banReason = String(reason || "ip-ban").slice(0, 200);
+    p.cooldownUntil = Math.max(p.cooldownUntil, now + this.banCooldownMs);
+    return p;
+  }
+  unban(id) {
+    const p = this.get(id);
+    if (!p) return null;
+    p.banned = false;
+    p.bannedAt = 0;
+    p.banReason = null;
+    p.cooldownUntil = 0;
+    p.failures = 0;
+    return p;
+  }
+  /** Credential-free snapshot for logs / UI / alerts. */
+  snapshot(now = this.now()) {
+    const proxies = this.list().map((p) => {
+      this._prune(p, now);
+      return {
+        id: p.id,
+        label: p.label,
+        type: p.type,
+        region: p.region,
+        usable: this.isUsable(p.id, now),
+        banned: p.banned,
+        banReason: p.banReason,
+        bannedAt: p.bannedAt || null,
+        cooldownUntil: p.cooldownUntil > now ? p.cooldownUntil : 0,
+        inWindow: p.windowPermits.length,
+        remaining: Math.max(0, this.capacity - p.windowPermits.length),
+        latencyMs: p.latencyMs,
+        failures: p.failures,
+        successes: p.successes,
+        captchaCount: p.captchaCount,
+        permitCount: p.permitCount
+      };
+    });
+    return {
+      capacity: this.capacity,
+      windowMs: this.windowMs,
+      total: proxies.length,
+      usable: proxies.filter((x) => x.usable).length,
+      banned: proxies.filter((x) => x.banned).length,
+      proxies,
+      invalid: this.invalid.slice()
+    };
+  }
+};
+
+// src/v9/ops/capacity.mjs
+var CAPACITY_POLICIES = Object.freeze(["warn", "throttle", "block"]);
+function normalizeCapacityPolicy(policy) {
+  const s = String(policy || "").trim().toLowerCase();
+  return CAPACITY_POLICIES.includes(s) ? s : "warn";
+}
+function countUsableProxies(proxies) {
+  if (proxies === null || proxies === void 0) return 0;
+  if (typeof proxies === "number") return Math.max(0, Math.floor(proxies));
+  if (!Array.isArray(proxies)) return 0;
+  return proxies.filter((p) => p === true || p && p.usable !== false && p.usable !== 0 && !p.banned).length;
+}
+function evaluateCapacity({ wallets = 0, proxies = [], capacity = 6, policy = "warn", windowDemand = 0 } = {}) {
+  const C = Math.max(1, Math.floor(Number(capacity) || 6));
+  const P = countUsableProxies(proxies);
+  const W = Math.max(0, Math.floor(Number(wallets) || 0));
+  const demand = Math.max(0, Math.ceil(Number(windowDemand) || 0));
+  const pol = normalizeCapacityPolicy(policy);
+  const totalCapacity = P * C;
+  const neededProxies = W > 0 ? Math.ceil(W / C) : 0;
+  const neededForDemand = demand > 0 ? Math.ceil(demand / C) : 0;
+  const gapProxies = Math.max(0, neededProxies - P);
+  const gapSlots = Math.max(0, W - totalCapacity);
+  const demandGap = Math.max(0, demand - totalCapacity);
+  const insufficient = gapSlots > 0 || demandGap > 0;
+  let severity = "ok";
+  if (insufficient) {
+    if (P === 0) severity = "critical";
+    else if (gapSlots >= W || gapProxies >= Math.max(1, Math.ceil(neededProxies / 2)) || demandGap >= Math.max(1, C)) severity = "high";
+    else severity = "medium";
+  }
+  let action = "none";
+  if (insufficient) action = pol === "block" ? "block" : pol === "throttle" ? "throttle" : "warn";
+  const suggestAddProxies = Math.max(gapProxies, demandGap > 0 ? neededForDemand - P : 0);
+  const activeLimit = Math.min(W, totalCapacity);
+  const queued = Math.max(0, W - activeLimit);
+  const suggestReduceWallets = gapSlots;
+  let message;
+  if (!insufficient) {
+    message = `资源充足: 可用代理 P=${P}, 活跃钱包 W=${W}, 每代理安全容量 C=${C} -> 承载 ${totalCapacity} >= ${W}`;
+  } else {
+    const risk = action === "throttle" ? `已按策略自动排队节流: 仅放行 ${activeLimit} 个钱包, 其余 ${queued} 个排队等待, 不会在同一 IP 超额发证` : action === "block" ? "按策略阻止启动，等待确认 (CAPACITY_ACK=true 可确认继续)" : `继续运行将导致排队/冷却/CAPTCHA 风险上升 (调度器仍按每代理容量 C 排队, 不会在同一 IP 超额发证)`;
+    message = `资源不足: 可用代理 P=${P}, 活跃钱包 W=${W}, 每代理安全容量 C=${C} -> 承载上限 ${totalCapacity} < 需求 ${Math.max(W, demand)}; 缺口 ${Math.max(gapSlots, demandGap)} 个发证位(需再补 ${suggestAddProxies} 个代理 或 减少 ${suggestReduceWallets} 个钱包); ${risk}`;
+  }
+  return {
+    insufficient,
+    severity,
+    policy: pol,
+    action,
+    P,
+    W,
+    C,
+    windowDemand: demand,
+    totalCapacity,
+    neededProxies,
+    neededForDemand,
+    gapProxies,
+    gapSlots,
+    demandGap,
+    suggestAddProxies,
+    suggestReduceWallets,
+    activeLimit,
+    queued,
+    message
+  };
+}
+function formatCapacityAlert(ev) {
+  return `[ALERT][CAPACITY] ${ev.message}`;
+}
+
+// src/v9/ops/attribution.mjs
+var OUTCOME = Object.freeze({
+  SUCCESS: "success",
+  NGINX_403: "nginx403",
+  CAPTCHA_REQUIRED: "captcha_required",
+  CAPTCHA_FAILED: "captcha_failed",
+  APP_ERROR: "app_error",
+  WALLET_REJECTED: "wallet_rejected",
+  REVERT_WALLET: "revert_wallet",
+  NETWORK: "network",
+  TRANSIENT: "transient"
+});
+var CAPTCHA_KINDS = /* @__PURE__ */ new Set([OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED]);
+var WALLET_EVIDENCE_KINDS = /* @__PURE__ */ new Set([OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED, OUTCOME.REVERT_WALLET]);
+var IP_FAIL_KINDS = /* @__PURE__ */ new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
+var CAPTCHA_ERR_CODES = /* @__PURE__ */ new Set([
+  "CAPTCHA_REQUIRED",
+  "CAPTCHA_FAILED",
+  "CAPTCHA_PAUSED",
+  "CAPTCHA_STRATEGY_DISABLED",
+  "CAPTCHA_SOLVER_UNAVAILABLE",
+  "MANUAL_UNAVAILABLE",
+  "CAPTCHA_MAX_ATTEMPTS"
+]);
+var TRANSIENT_ERR_CODES = /* @__PURE__ */ new Set(["PERMIT_NETWORK_ERROR", "PAGE_FETCH_FAILED", "PROXY_NETWORK_ERROR", "PROXY_UNAVAILABLE", "TIMEOUT"]);
+function classifyPermitOutcome({ status = 0, body = null, errorCode = null, networkError = false } = {}) {
+  if (networkError) return { kind: OUTCOME.NETWORK, status: 0, code: null };
+  const bodyIsObject = body !== null && typeof body === "object" && !Array.isArray(body);
+  const code = errorCode || (bodyIsObject && typeof body.error === "string" ? body.error : null);
+  if (status >= 200 && status < 300) return { kind: OUTCOME.SUCCESS, status, code: null };
+  const isHtml = typeof body === "string" && /<html|<!doctype|<body|<title|nginx/i.test(body);
+  if (status === 403 && (!bodyIsObject || isHtml) && !code) return { kind: OUTCOME.NGINX_403, status, code: null };
+  if (code === "CAPTCHA_REQUIRED") return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
+  if (code === "CAPTCHA_FAILED") return { kind: OUTCOME.CAPTCHA_FAILED, status, code };
+  if (status >= 500) return { kind: OUTCOME.TRANSIENT, status, code };
+  if (status === 403 && code && /CAPTCHA/i.test(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
+  return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+}
+function classifyPermitError(err2) {
+  if (!err2) return { kind: OUTCOME.NETWORK, status: 0, code: null };
+  const code = String(err2.code || "");
+  const status = Number(err2.status || 0);
+  if (CAPTCHA_ERR_CODES.has(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status: status || 403, code };
+  if (TRANSIENT_ERR_CODES.has(code) || err2.code === "NETWORK_ERROR") return { kind: OUTCOME.NETWORK, status, code: code || null };
+  if (/^HTTP_5\d\d$/.test(code) || status >= 500) return { kind: OUTCOME.TRANSIENT, status, code: code || null };
+  if (status === 403 && /^HTTP_\d+$/.test(code)) return { kind: OUTCOME.NGINX_403, status, code: "HTTP_403" };
+  if (status === 403) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+  if (status === 401 || status === 400 || status === 404 || status === 409 || status === 429) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+  if (/^PERMIT_|^SESSION_|^CHALLENGE_|^SIGN|^WALLET_|^PAGE_|^ROOM_|^PERMIT_/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
+  return { kind: OUTCOME.NETWORK, status, code: code || null };
+}
+function uniq(arr) {
+  return [...new Set(arr)];
+}
+function lc(s) {
+  return String(s || "").toLowerCase();
+}
+var BanAttributor = class {
+  constructor({
+    windowMs = 15 * 60 * 1e3,
+    minWalletsForIpBan = 2,
+    minProxiesForWalletBan = 2,
+    maxEvents = 4e3,
+    now = () => Date.now()
+  } = {}) {
+    this.windowMs = Math.max(1e3, Number(windowMs) || 15 * 60 * 1e3);
+    this.minWalletsForIpBan = Math.max(2, Math.floor(Number(minWalletsForIpBan) || 2));
+    this.minProxiesForWalletBan = Math.max(2, Math.floor(Number(minProxiesForWalletBan) || 2));
+    this.maxEvents = Math.max(100, Math.floor(Number(maxEvents) || 4e3));
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.events = [];
+    this.evaluations = 0;
+  }
+  record(evt = {}) {
+    const e = {
+      ts: Number.isFinite(Number(evt.ts)) ? Number(evt.ts) : this.now(),
+      wallet: lc(evt.wallet),
+      proxyId: evt.proxyId ? String(evt.proxyId) : null,
+      channel: evt.channel ? String(evt.channel) : "v9",
+      kind: String(evt.kind || OUTCOME.NETWORK),
+      code: evt.code ? String(evt.code).slice(0, 80) : null,
+      status: Number(evt.status) || 0,
+      detail: evt.detail ? String(evt.detail).slice(0, 300) : null
+    };
+    this.events.push(e);
+    if (this.events.length > this.maxEvents) this.events.splice(0, this.events.length - this.maxEvents);
+    return e;
+  }
+  /** Events newer than `now - windowMs` (and never in the future beyond a small skew). */
+  recent(now = this.now(), windowMs = this.windowMs) {
+    return this.events.filter((e) => now - e.ts <= windowMs && e.ts <= now + 5e3);
+  }
+  /**
+   * Run all attribution rules over the recent evidence window.
+   * Returns { chained: [...], ipBans: [...], walletBans: [...], captchaCooldowns: [...], verdicts: [...] }
+   */
+  evaluate({ now = this.now(), windowMs = this.windowMs } = {}) {
+    this.evaluations++;
+    const evs = this.recent(now, windowMs);
+    const ipBans = [];
+    const walletBans = [];
+    const captchaCooldowns = [];
+    const verdicts = [];
+    const seenIp = /* @__PURE__ */ new Set();
+    const byProxy = /* @__PURE__ */ new Map();
+    for (const e of evs) {
+      if (!e.proxyId) continue;
+      if (!byProxy.has(e.proxyId)) byProxy.set(e.proxyId, []);
+      byProxy.get(e.proxyId).push(e);
+    }
+    for (const [proxyId, list] of byProxy) {
+      const nginx = list.filter((e) => e.kind === OUTCOME.NGINX_403);
+      if (nginx.length) {
+        const v = {
+          scope: "ip",
+          proxyId,
+          reason: "nginx403",
+          confidence: "high",
+          wallets: uniq(nginx.map((e) => e.wallet).filter(Boolean)),
+          evidence: nginx.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind, status: e.status, code: e.code })),
+          decidedAt: now
+        };
+        ipBans.push(v);
+        verdicts.push(v);
+        seenIp.add(proxyId);
+      }
+    }
+    for (const [proxyId, list] of byProxy) {
+      if (seenIp.has(proxyId)) continue;
+      const bad = list.filter((e) => IP_FAIL_KINDS.has(e.kind) && e.wallet);
+      const badWallets = uniq(bad.map((e) => e.wallet));
+      if (badWallets.length < this.minWalletsForIpBan) continue;
+      const recovered = badWallets.some((w) => {
+        const firstBad = Math.min(...bad.filter((e) => e.wallet === w).map((e) => e.ts));
+        return evs.some((e) => e.wallet === w && e.kind === OUTCOME.SUCCESS && e.proxyId && e.proxyId !== proxyId && e.ts >= firstBad);
+      });
+      if (!recovered) continue;
+      const v = {
+        scope: "ip",
+        proxyId,
+        reason: "multi-wallet-failure+recovery-on-clean-proxy",
+        confidence: "high",
+        wallets: badWallets,
+        evidence: bad.slice(0, 8).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind, status: e.status, code: e.code })),
+        decidedAt: now
+      };
+      ipBans.push(v);
+      verdicts.push(v);
+      seenIp.add(proxyId);
+    }
+    const proxiesWithSuccess = /* @__PURE__ */ new Map();
+    for (const e of evs) {
+      if (e.kind !== OUTCOME.SUCCESS || !e.proxyId || !e.wallet) continue;
+      if (!proxiesWithSuccess.has(e.proxyId)) proxiesWithSuccess.set(e.proxyId, /* @__PURE__ */ new Set());
+      proxiesWithSuccess.get(e.proxyId).add(e.wallet);
+    }
+    const byWallet = /* @__PURE__ */ new Map();
+    for (const e of evs) {
+      if (!e.wallet) continue;
+      if (!byWallet.has(e.wallet)) byWallet.set(e.wallet, []);
+      byWallet.get(e.wallet).push(e);
+    }
+    for (const [wallet, list] of byWallet) {
+      const failEvs = list.filter((e) => WALLET_EVIDENCE_KINDS.has(e.kind) && e.proxyId && !seenIp.has(e.proxyId));
+      if (!failEvs.length) continue;
+      const firstFail = Math.min(...failEvs.map((e) => e.ts));
+      if (list.some((e) => e.kind === OUTCOME.SUCCESS && e.ts >= firstFail)) continue;
+      const cleanProxies = uniq(failEvs.filter((e) => {
+        const winners = proxiesWithSuccess.get(e.proxyId);
+        return winners && [...winners].some((w) => w !== wallet);
+      }).map((e) => e.proxyId));
+      if (cleanProxies.length < this.minProxiesForWalletBan) continue;
+      const v = {
+        scope: "wallet",
+        wallet,
+        reason: "rejected-on-multiple-clean-proxies-others-ok",
+        confidence: "high",
+        proxies: cleanProxies,
+        evidence: failEvs.filter((e) => cleanProxies.includes(e.proxyId)).slice(0, 8).map((e) => ({ ts: e.ts, proxyId: e.proxyId, kind: e.kind, status: e.status, code: e.code })),
+        decidedAt: now
+      };
+      walletBans.push(v);
+      verdicts.push(v);
+    }
+    for (const [proxyId, list] of byProxy) {
+      const caps = list.filter((e) => CAPTCHA_KINDS.has(e.kind));
+      if (!caps.length) continue;
+      captchaCooldowns.push({
+        scope: "captcha",
+        proxyId,
+        action: "cooldown_proxy",
+        wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
+        count: caps.length,
+        evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
+        decidedAt: now
+      });
+    }
+    const verdictKeys = verdicts.map(verdictKey);
+    return { now, windowMs, ipBans, walletBans, captchaCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
+  }
+};
+function verdictKey(v) {
+  if (!v) return "";
+  if (v.scope === "ip") return `ip|${v.proxyId}|${v.reason}`;
+  if (v.scope === "wallet") return `wallet|${v.wallet}|${v.reason}`;
+  if (v.scope === "captcha") return `captcha|${v.proxyId}`;
+  return `${v.scope}|${v.reason || ""}`;
+}
+function describeVerdict(v) {
+  if (!v) return "";
+  if (v.scope === "ip") return `IP 封禁/限频 代理=${v.proxyId} 原因=${v.reason} 置信度=${v.confidence} 涉及钱包=${(v.wallets || []).length} 证据=${JSON.stringify(v.evidence || [])}`;
+  if (v.scope === "wallet") return `钱包受限 钱包=${String(v.wallet).slice(0, 10)}… 原因=${v.reason} 置信度=${v.confidence} 干净代理=${(v.proxies || []).join(",")} 证据=${JSON.stringify(v.evidence || [])}`;
+  return JSON.stringify(v);
+}
+
+// src/v9/ops/affinity.mjs
+var lc2 = (s) => String(s || "").toLowerCase();
+function normalizeRpcNode(node, regionMap = {}) {
+  if (!node) return null;
+  if (typeof node === "string") return { url: node, region: regionMap[node] || null, latencyMs: Number.POSITIVE_INFINITY };
+  const url = String(node.url || "");
+  if (!url) return null;
+  const region = node.region !== void 0 && node.region !== null && node.region !== "" ? String(node.region).trim().toLowerCase() : regionMap[url] ? String(regionMap[url]).trim().toLowerCase() : null;
+  const lat = Number(node.latencyMs ?? node.latency);
+  return { url, region, latencyMs: Number.isFinite(lat) && lat >= 0 ? lat : Number.POSITIVE_INFINITY };
+}
+var AffinityScheduler = class {
+  /**
+   * @param {object} opts
+   * @param {import('./proxy-pool.mjs').ProxyPool} opts.pool
+   * @param {Array} [opts.rpcNodes]  [{url, region?, latencyMs?}] or url strings
+   * @param {object} [opts.regionRpcMap]  url -> region
+   * @param {Function} [opts.now]
+   */
+  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now() } = {}) {
+    if (!pool) throw new Error("AffinityScheduler 需要 ProxyPool");
+    this.pool = pool;
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.regionRpcMap = regionRpcMap || {};
+    this.nodes = rpcNodes.map((n) => normalizeRpcNode(n, this.regionRpcMap)).filter(Boolean);
+    this.bindings = /* @__PURE__ */ new Map();
+    this.stats = { binds: 0, rebinds: 0, releases: 0, rpcAssignments: 0, rpcUnmatched: 0 };
+  }
+  setRpcNodes(nodes) {
+    this.nodes = (nodes || []).map((n) => normalizeRpcNode(n, this.regionRpcMap)).filter(Boolean);
+    return this;
+  }
+  /** Update latency measurements for a node (e.g. from node pool probes). */
+  updateNodeLatency(url, latencyMs) {
+    const n = this.nodes.find((x) => x.url === url);
+    if (n && Number.isFinite(Number(latencyMs))) n.latencyMs = Number(latencyMs);
+  }
+  proxyOf(wallet) {
+    const b = this.bindings.get(lc2(wallet));
+    return b ? b.proxyId : null;
+  }
+  binding(wallet) {
+    return this.bindings.get(lc2(wallet)) || null;
+  }
+  _candidates(exclude = []) {
+    const ex = new Set((exclude || []).map(String));
+    const boundCount = /* @__PURE__ */ new Map();
+    for (const b of this.bindings.values()) boundCount.set(b.proxyId, (boundCount.get(b.proxyId) || 0) + 1);
+    return this.pool.list().filter((p) => this.pool.isUsable(p.id) && !ex.has(p.id)).sort((a, b) => {
+      const ra = this.pool.remaining(a.id), rb = this.pool.remaining(b.id);
+      if (rb !== ra) return rb - ra;
+      const ba = boundCount.get(a.id) || 0, bb = boundCount.get(b.id) || 0;
+      if (ba !== bb) return ba - bb;
+      if ((a.latencyMs || 0) !== (b.latencyMs || 0)) return (a.latencyMs || 0) - (b.latencyMs || 0);
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+  }
+  /**
+   * Bind (or return the sticky binding of) a wallet to a usable proxy.
+   * Returns proxyId or null when no usable proxy has capacity (caller must queue).
+   */
+  bindWallet(wallet, { exclude = [] } = {}) {
+    const w = lc2(wallet);
+    const cur = this.bindings.get(w);
+    if (cur && this.pool.isUsable(cur.proxyId) && !(exclude || []).map(String).includes(cur.proxyId)) {
+      return cur.proxyId;
+    }
+    if (cur) this.bindings.delete(w);
+    const cands = this._candidates(exclude);
+    if (!cands.length) return null;
+    const chosen = cands[0];
+    this.bindings.set(w, { proxyId: chosen.id, boundAt: this.now(), boundCount: 1 });
+    this.stats.binds++;
+    return chosen.id;
+  }
+  /** Drop the current binding and pick a new proxy (excluding the given ones). */
+  rebindWallet(wallet, { exclude = [] } = {}) {
+    const w = lc2(wallet);
+    const prev = this.bindings.get(w);
+    this.bindings.delete(w);
+    const next = this.bindWallet(w, { exclude });
+    if (next) this.stats.rebinds++;
+    return next;
+  }
+  releaseWallet(wallet) {
+    if (this.bindings.delete(lc2(wallet))) this.stats.releases++;
+  }
+  walletsOnProxy(proxyId) {
+    const out = [];
+    for (const [w, b] of this.bindings) if (b.proxyId === proxyId) out.push(w);
+    return out;
+  }
+  /**
+   * Pick the RPC node for a proxy: same-region first (lowest latency), region-neutral nodes allowed,
+   * nodes explicitly labelled with a DIFFERENT region are never used. Banned proxies get no RPC.
+   */
+  rpcFor(proxyId) {
+    const proxy = this.pool.get(proxyId);
+    if (!proxy || proxy.banned) return null;
+    let cands = this.nodes.filter((n) => n.region === null || proxy.region === null || n.region === proxy.region);
+    if (proxy.rpcNodes && proxy.rpcNodes.length) {
+      cands = cands.filter((n) => proxy.rpcNodes.includes(n.url));
+    }
+    if (!cands.length) {
+      this.stats.rpcUnmatched++;
+      return null;
+    }
+    if (proxy.region) {
+      const sameRegion = cands.filter((n) => n.region === proxy.region);
+      if (sameRegion.length) cands = sameRegion;
+    }
+    let best = null;
+    for (const n of cands) {
+      if (!best || n.latencyMs < best.latencyMs || n.latencyMs === best.latencyMs && n.url < best.url) best = n;
+    }
+    this.stats.rpcAssignments++;
+    return best;
+  }
+  /** Complete context for a wallet: proxy egress + matched RPC node (null when not configured). */
+  walletContext(wallet, opts = {}) {
+    const proxyId = this.bindWallet(wallet, opts);
+    if (!proxyId) return { wallet: lc2(wallet), proxyId: null, proxyLabel: null, proxyType: null, proxyRegion: null, rpc: null };
+    const p = this.pool.get(proxyId);
+    return {
+      wallet: lc2(wallet),
+      proxyId,
+      proxyLabel: p.label,
+      proxyType: p.type,
+      proxyRegion: p.region,
+      rpc: this.rpcFor(proxyId)
+    };
+  }
+  snapshot() {
+    return {
+      bindings: [...this.bindings.entries()].map(([wallet, b]) => ({ wallet, proxyId: b.proxyId, boundAt: b.boundAt })),
+      stats: { ...this.stats },
+      nodes: this.nodes.map((n) => ({ url: n.url, region: n.region, latencyMs: Number.isFinite(n.latencyMs) ? n.latencyMs : null }))
+    };
+  }
+};
+
+// src/v9/ops/silent-failure.mjs
+var SILENT_KINDS = Object.freeze({
+  OK: "ok",
+  EMPTY_RESULT: "empty-result",
+  MALFORMED_RESULT: "malformed-result",
+  RATE_LIMIT_AS_SUCCESS: "rate-limit-as-success",
+  RECEIPT_MISSING: "receipt-missing",
+  RECEIPT_STATUS_ZERO: "receipt-status-zero",
+  NONCE_NOT_ADVANCED: "nonce-not-advanced",
+  STATE_STALE: "state-stale",
+  STATE_MISMATCH: "state-mismatch",
+  TX_HASH_MISMATCH: "tx-hash-mismatch"
+});
+var RESULT_REQUIRED = /* @__PURE__ */ new Set([
+  "eth_blockNumber",
+  "eth_chainId",
+  "eth_getBalance",
+  "eth_getTransactionCount",
+  "eth_getCode",
+  "eth_call",
+  "eth_estimateGas",
+  "eth_gasPrice",
+  "eth_sendRawTransaction",
+  "eth_getBlockByNumber",
+  "eth_getTransactionReceipt",
+  "eth_getTransactionByHash",
+  "eth_maxPriorityFeePerGas"
+]);
+var HEX_REQUIRED = /* @__PURE__ */ new Set(["eth_blockNumber", "eth_gasPrice", "eth_estimateGas", "eth_maxPriorityFeePerGas"]);
+function classifyRpcOutcome({ method, result, error = null, httpStatus = 200 } = {}) {
+  const m = String(method || "");
+  if (error) return { silent: false, ok: false, kind: "rpc-error", detail: String(error.message || error.code || "").slice(0, 160) };
+  if (httpStatus && (httpStatus < 200 || httpStatus >= 300)) return { silent: false, ok: false, kind: "http-error", detail: "HTTP " + httpStatus };
+  if (result === void 0) return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "result 缺失" };
+  if (result === null) {
+    if (m === "eth_getTransactionReceipt" || m === "eth_getTransactionByHash" || m === "eth_getBlockByNumber") {
+      return { silent: false, ok: false, kind: "not-found", detail: "null" };
+    }
+    if (RESULT_REQUIRED.has(m)) return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "result=null" };
+    return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+  }
+  if (typeof result === "string") {
+    const s = result.trim();
+    if (/rate.?limit|too many requests|over rate/i.test(s)) return { silent: true, ok: false, kind: SILENT_KINDS.RATE_LIMIT_AS_SUCCESS, detail: s.slice(0, 120) };
+    if (s === "") return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "empty string" };
+    if (m === "eth_sendRawTransaction") {
+      if (!/^0x[0-9a-fA-F]{64}$/.test(s)) return { silent: true, ok: false, kind: SILENT_KINDS.MALFORMED_RESULT, detail: "tx hash 格式异常: " + s.slice(0, 40) };
+      return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+    }
+    if (s === "0x" && (m === "eth_call" || m === "eth_blockNumber" || m === "eth_getBalance" || m === "eth_getTransactionCount" || m === "eth_getCode" || m === "eth_chainId" || m === "eth_estimateGas" || m === "eth_gasPrice")) {
+      return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "0x" };
+    }
+    if (HEX_REQUIRED.has(m) && !/^0x[0-9a-fA-F]+$/.test(s)) return { silent: true, ok: false, kind: SILENT_KINDS.MALFORMED_RESULT, detail: s.slice(0, 60) };
+    if (m === "eth_chainId" && s === "0x0") return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "chainId=0x0" };
+    return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+  }
+  if (typeof result === "object") {
+    const msg = String(result && result.error && result.error.message || result && result.message || "");
+    if (result && result.error || /rate.?limit|too many requests/i.test(msg)) {
+      return { silent: true, ok: false, kind: SILENT_KINDS.RATE_LIMIT_AS_SUCCESS, detail: msg.slice(0, 120) };
+    }
+    return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+  }
+  return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+}
+var SilentFailureTracker = class {
+  constructor({ threshold = 2, cooldownMs = 6e4, now = () => Date.now() } = {}) {
+    this.threshold = Math.max(1, Math.floor(Number(threshold) || 2));
+    this.cooldownMs = Math.max(1e3, Number(cooldownMs) || 6e4);
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.nodes = /* @__PURE__ */ new Map();
+  }
+  _rec(nodeId) {
+    const id = String(nodeId || "unknown");
+    if (!this.nodes.has(id)) {
+      this.nodes.set(id, { nodeId: id, total: 0, streak: 0, successes: 0, cooldownUntil: 0, cooldownCount: 0, byKind: {}, last: null });
+    }
+    return this.nodes.get(id);
+  }
+  report(nodeId, kind, detail = "") {
+    const rec = this._rec(nodeId);
+    const now = this.now();
+    rec.total++;
+    rec.streak++;
+    rec.byKind[kind] = (rec.byKind[kind] || 0) + 1;
+    rec.last = { kind, detail: String(detail || "").slice(0, 200), at: now };
+    if (rec.streak >= this.threshold) {
+      rec.cooldownUntil = Math.max(rec.cooldownUntil, now + this.cooldownMs);
+      rec.cooldownCount++;
+      rec.streak = 0;
+    }
+    return rec;
+  }
+  success(nodeId) {
+    const rec = this._rec(nodeId);
+    rec.streak = 0;
+    rec.successes++;
+    return rec;
+  }
+  isCooling(nodeId) {
+    const rec = this.nodes.get(String(nodeId || "unknown"));
+    return Boolean(rec && rec.cooldownUntil > this.now());
+  }
+  cooldownLeft(nodeId) {
+    const rec = this.nodes.get(String(nodeId || "unknown"));
+    return rec ? Math.max(0, rec.cooldownUntil - this.now()) : 0;
+  }
+  score(nodeId) {
+    const rec = this.nodes.get(String(nodeId || "unknown"));
+    if (!rec) return 0;
+    return rec.total - rec.successes * 0.1;
+  }
+  stats() {
+    return [...this.nodes.values()].map((r) => ({ ...r, byKind: { ...r.byKind }, last: r.last ? { ...r.last } : null }));
+  }
+};
+function defaultEqual(a, b) {
+  const norm = (v) => {
+    if (v === null || v === void 0) return String(v);
+    if (typeof v === "bigint") return "b:" + v.toString();
+    if (typeof v === "boolean" || typeof v === "number" || typeof v === "string") return typeof v + ":" + String(v);
+    if (Array.isArray(v) || typeof v === "object" && typeof v.length === "number") return "[" + Array.from(v, norm).join(",") + "]";
+    if (typeof v === "object") {
+      try {
+        return JSON.stringify(v, (k, x) => typeof x === "bigint" ? "b:" + x.toString() : x);
+      } catch {
+        return String(v);
+      }
+    }
+    return String(v);
+  };
+  return norm(a) === norm(b);
+}
+async function crossCheckRead({ primary, secondary, equal = defaultEqual, label = null } = {}) {
+  if (typeof primary !== "function") throw new Error("crossCheckRead 需要 primary()");
+  let a;
+  try {
+    a = await primary();
+  } catch (e) {
+    return { ok: false, kind: "primary-error", label, error: String(e && e.message || e) };
+  }
+  if (typeof secondary !== "function") return { ok: true, value: a, crossChecked: false, label };
+  let b;
+  try {
+    b = await secondary();
+  } catch (e) {
+    return { ok: true, value: a, crossChecked: false, label, secondaryError: String(e && e.message || e).slice(0, 160) };
+  }
+  if (!equal(a, b)) return { ok: false, kind: SILENT_KINDS.STATE_MISMATCH, label, primary: a, secondary: b };
+  return { ok: true, value: a, crossChecked: true, label };
+}
+function normalizeReceipt(receipt) {
+  if (!receipt || typeof receipt !== "object") return null;
+  const status = typeof receipt.status === "string" ? parseInt(receipt.status, 16) : Number(receipt.status);
+  const blockNumber = typeof receipt.blockNumber === "string" ? parseInt(receipt.blockNumber, 16) : Number(receipt.blockNumber);
+  const gasUsed = receipt.gasUsed !== void 0 ? BigInt(receipt.gasUsed) : null;
+  const priceRaw = receipt.effectiveGasPrice !== void 0 && receipt.effectiveGasPrice !== null ? receipt.effectiveGasPrice : receipt.gasPrice;
+  const effectiveGasPrice = priceRaw !== void 0 && priceRaw !== null ? BigInt(priceRaw) : null;
+  const txHash = receipt.transactionHash || receipt.hash || null;
+  return { status: Number.isFinite(status) ? status : null, blockNumber: Number.isFinite(blockNumber) ? blockNumber : null, gasUsed, effectiveGasPrice, txHash };
+}
+function verifyReceipt(receipt, { expectedStatus = 1, expectTxHash = null } = {}) {
+  const r = normalizeReceipt(receipt);
+  if (!r) return { ok: false, kind: SILENT_KINDS.RECEIPT_MISSING, detail: "receipt 不存在" };
+  if (r.status !== expectedStatus) return { ok: false, kind: SILENT_KINDS.RECEIPT_STATUS_ZERO, detail: `status=${r.status}`, receipt: r };
+  if (!(r.blockNumber > 0)) return { ok: false, kind: SILENT_KINDS.MALFORMED_RESULT, detail: "blockNumber 无效", receipt: r };
+  if (expectTxHash && r.txHash && String(r.txHash).toLowerCase() !== String(expectTxHash).toLowerCase()) {
+    return { ok: false, kind: SILENT_KINDS.TX_HASH_MISMATCH, detail: `receipt=${r.txHash} expected=${expectTxHash}`, receipt: r };
+  }
+  return { ok: true, receipt: r };
+}
+async function verifyTransaction({
+  txHash,
+  getReceipt,
+  getLatestNonce = null,
+  expectedNonce = null,
+  checkState = null,
+  timeoutMs = 3e4,
+  pollMs = 500,
+  sleepFn = null
+} = {}) {
+  const sleep2 = typeof sleepFn === "function" ? sleepFn : (ms) => new Promise((r) => setTimeout(r, ms));
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  let lastReceipt = null;
+  for (; ; ) {
+    try {
+      lastReceipt = await getReceipt(txHash);
+    } catch {
+      lastReceipt = null;
+    }
+    if (lastReceipt) break;
+    if (Date.now() >= deadline) break;
+    await sleep2(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+  }
+  if (lastReceipt) {
+    const v = verifyReceipt(lastReceipt, { expectedStatus: 1, expectTxHash: txHash });
+    if (!v.ok) return { ok: false, kind: v.kind, detail: v.detail, receipt: v.receipt };
+    if (typeof checkState === "function") {
+      let stateOk = false;
+      try {
+        stateOk = Boolean(await checkState(v.receipt));
+      } catch {
+        stateOk = false;
+      }
+      if (!stateOk) return { ok: false, kind: SILENT_KINDS.STATE_MISMATCH, detail: "链上状态未按预期变化", receipt: v.receipt };
+    }
+    if (expectedNonce !== null && typeof getLatestNonce === "function") {
+      try {
+        const latest2 = Number(await getLatestNonce());
+        if (Number.isFinite(latest2) && latest2 <= Number(expectedNonce)) {
+          return { ok: false, kind: SILENT_KINDS.NONCE_NOT_ADVANCED, detail: `latest nonce=${latest2} <= ${expectedNonce}`, receipt: v.receipt };
+        }
+      } catch {
+      }
+    }
+    return { ok: true, receipt: v.receipt };
+  }
+  let latest = null, pending = null;
+  if (typeof getLatestNonce === "function") {
+    try {
+      latest = Number(await getLatestNonce());
+    } catch {
+      latest = null;
+    }
+  }
+  if (expectedNonce !== null && latest !== null && Number.isFinite(latest) && latest > Number(expectedNonce)) {
+    return { ok: false, kind: SILENT_KINDS.RECEIPT_MISSING, detail: "nonce 已推进但回执缺失(可能已上链, 需换节点按 txHash 核验, 不得重发)", nonceAdvanced: true };
+  }
+  return { ok: false, kind: SILENT_KINDS.RECEIPT_MISSING, detail: "等待回执超时", nonceAdvanced: false, latest, pending };
+}
+async function reconcilePendingTx({ txHash, nonce, getReceipt, getTransaction = null, getLatestNonce = null, getPendingNonce = null } = {}) {
+  let receipt = null;
+  try {
+    receipt = await getReceipt(txHash);
+  } catch {
+    receipt = null;
+  }
+  if (receipt) {
+    const v = verifyReceipt(receipt, { expectedStatus: 1, expectTxHash: txHash });
+    if (v.ok) return { status: "confirmed", receipt: v.receipt };
+    if (v.kind === SILENT_KINDS.RECEIPT_STATUS_ZERO) return { status: "reverted", receipt: v.receipt };
+    return { status: "unknown", receipt: v.receipt, detail: v.detail };
+  }
+  let latest = null, pending = null;
+  if (typeof getLatestNonce === "function") {
+    try {
+      latest = Number(await getLatestNonce());
+    } catch {
+      latest = null;
+    }
+  }
+  if (typeof getPendingNonce === "function") {
+    try {
+      pending = Number(await getPendingNonce());
+    } catch {
+      pending = null;
+    }
+  }
+  const hasNonce = nonce !== null && nonce !== void 0 && Number.isFinite(Number(nonce));
+  if (hasNonce) {
+    if (latest !== null && Number.isFinite(latest) && latest > Number(nonce)) {
+      return { status: "confirmed", receipt: null, detail: "latest nonce 已推进(回执可能被该节点隐藏)" };
+    }
+    if (pending !== null && Number.isFinite(pending) && pending > Number(nonce)) {
+      if (typeof getTransaction === "function") {
+        try {
+          const t = await getTransaction(txHash);
+          if (t) return { status: "pending", detail: `pending nonce=${pending} > ${nonce}` };
+        } catch {
+        }
+        return { status: "pending", detail: `pending nonce=${pending} > ${nonce}(本节点查不到 tx, 可能在途或私有 mempool)` };
+      }
+      return { status: "pending", detail: `pending nonce=${pending} > ${nonce}` };
+    }
+    if (pending !== null && latest !== null && pending <= Number(nonce) && latest <= Number(nonce)) {
+      if (typeof getTransaction === "function") {
+        try {
+          const t = await getTransaction(txHash);
+          if (t) return { status: "pending", detail: "tx 在 mempool 中" };
+        } catch {
+        }
+      }
+      return { status: "dropped", detail: `链上无回执且 nonce 未推进(latest=${latest}, pending=${pending})` };
+    }
+    return { status: "unknown", latest, pending };
+  }
+  if (typeof getTransaction === "function") {
+    try {
+      const t = await getTransaction(txHash);
+      if (t) return { status: "pending", detail: "tx 在 mempool 中" };
+    } catch {
+    }
+  }
+  return { status: "dropped", detail: "链上无回执且无 tx 记录(无 nonce 信息)" };
+}
+var PendingTxRegistry = class {
+  constructor({ ttlMs = 10 * 60 * 1e3, now = () => Date.now() } = {}) {
+    this.ttlMs = ttlMs;
+    this.now = now;
+    this.map = /* @__PURE__ */ new Map();
+  }
+  prune() {
+    const now = this.now();
+    for (const [k, v] of this.map) if (now - v.at > this.ttlMs) this.map.delete(k);
+  }
+  has(key) {
+    this.prune();
+    return this.map.has(String(key));
+  }
+  get(key) {
+    this.prune();
+    return this.map.get(String(key)) || null;
+  }
+  begin(key, { hash = null, nonce = null, kind = null } = {}) {
+    const k = String(key);
+    this.prune();
+    if (this.map.has(k)) return { existed: true, entry: this.map.get(k) };
+    const entry = { key: k, hash, nonce, kind, at: this.now() };
+    this.map.set(k, entry);
+    return { existed: false, entry };
+  }
+  resolve(key) {
+    this.map.delete(String(key));
+  }
+  size() {
+    this.prune();
+    return this.map.size;
+  }
+};
+
+// src/v9/ops/sweep.mjs
+var DEFAULT_SWEEP_TOKENS = Object.freeze(["USDT", "FTS", "FSTAR"]);
+var DEFAULT_NATIVE_GAS_LIMIT = 21000n;
+var DEFAULT_TOKEN_GAS_LIMIT = 65000n;
+var lc3 = (s) => String(s || "").toLowerCase();
+var isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a || ""));
+function sweepSafety({ wallet, target, whitelist = [], protectedAddresses = [] } = {}) {
+  if (!isAddr(wallet)) return { ok: false, code: "WALLET_INVALID", message: "源钱包地址无效" };
+  if (!isAddr(target)) return { ok: false, code: "TARGET_INVALID", message: "归集目标地址无效" };
+  if (lc3(wallet) === lc3(target)) return { ok: false, code: "SELF_TARGET", message: "归集目标不能是钱包自身" };
+  const prot = new Set((protectedAddresses || []).map(lc3).filter(Boolean));
+  if (prot.has(lc3(wallet))) return { ok: false, code: "PROTECTED_SOURCE", message: "源钱包是主账户/列表账户(受保护)，严禁归集其资产" };
+  const wl = (whitelist || []).map(lc3).filter(Boolean);
+  if (wl.length && !wl.includes(lc3(target))) return { ok: false, code: "TARGET_NOT_WHITELISTED", message: "归集目标不在白名单内" };
+  return { ok: true, code: "ok" };
+}
+function planNativeStep({
+  nativeBalanceWei = 0n,
+  gasPriceWei = 0n,
+  gasLimit = DEFAULT_NATIVE_GAS_LIMIT,
+  bufferPct = 130,
+  dustWei = 0n,
+  pendingTokenGasWei = 0n
+} = {}) {
+  const bal = BigInt(nativeBalanceWei);
+  const selfReserve = BigInt(gasLimit) * BigInt(gasPriceWei) * BigInt(bufferPct) / 100n;
+  const reserve = selfReserve + BigInt(pendingTokenGasWei || 0n);
+  if (bal <= 0n) return { skip: true, reason: "zero", amount: 0n, gasReserveWei: reserve };
+  if (bal <= reserve) return { skip: true, reason: "insufficient-for-gas-reserve", amount: 0n, gasReserveWei: reserve };
+  const amount = bal - reserve;
+  if (amount <= BigInt(dustWei || 0n)) return { skip: true, reason: "dust", amount, gasReserveWei: reserve };
+  return { skip: false, reason: null, amount, gasReserveWei: reserve };
+}
+function planWalletSweep({
+  address = null,
+  nativeBalanceWei = 0n,
+  tokenBalances = {},
+  tokens = DEFAULT_SWEEP_TOKENS,
+  gasPriceWei = 0n,
+  tokenGasLimit = {},
+  nativeGasLimit = DEFAULT_NATIVE_GAS_LIMIT,
+  bufferPct = 130,
+  dustWei = {},
+  nativeDustWei = 0n,
+  quoteToNative = null
+} = {}) {
+  const steps = [];
+  const skipped = [];
+  let tokenGasCostWei = 0n;
+  const gp = BigInt(gasPriceWei || 0n);
+  const buf = BigInt(bufferPct || 130);
+  for (const token of tokens) {
+    const bal = BigInt(tokenBalances[token] ?? 0n);
+    if (bal <= 0n) {
+      skipped.push({ asset: token, reason: "zero" });
+      continue;
+    }
+    const gasLimit = BigInt(tokenGasLimit[token] ?? tokenGasLimit.default ?? DEFAULT_TOKEN_GAS_LIMIT);
+    const gasCost = gasLimit * gp * buf / 100n;
+    const dust = BigInt(dustWei[token] ?? 0n);
+    if (dust > 0n && bal <= dust) {
+      skipped.push({ asset: token, reason: "dust", amount: bal });
+      continue;
+    }
+    if (typeof quoteToNative === "function") {
+      let valued = null;
+      try {
+        valued = quoteToNative(token, bal);
+      } catch {
+        valued = null;
+      }
+      if (valued !== null && valued !== void 0 && BigInt(valued) > 0n && BigInt(valued) <= gasCost) {
+        skipped.push({ asset: token, reason: "below-gas-cost", amount: bal, valueWei: BigInt(valued), gasCostWei: gasCost });
+        continue;
+      }
+    }
+    steps.push({ kind: "token", asset: token, amount: bal, gasLimit, gasReserveWei: gasCost });
+    tokenGasCostWei += gasCost;
+  }
+  const native = planNativeStep({
+    nativeBalanceWei,
+    gasPriceWei: gp,
+    gasLimit: nativeGasLimit,
+    bufferPct,
+    dustWei: nativeDustWei,
+    pendingTokenGasWei: tokenGasCostWei
+  });
+  const selfNativeReserve = BigInt(nativeGasLimit) * gp * buf / 100n;
+  let nativeStep = null;
+  if (native.skip) skipped.push({ asset: "BNB", reason: native.reason, amount: native.amount, reserveWei: native.gasReserveWei });
+  else {
+    nativeStep = { kind: "native", asset: "BNB", amount: native.amount, gasLimit: BigInt(nativeGasLimit), gasReserveWei: selfNativeReserve };
+    steps.push(nativeStep);
+  }
+  return {
+    address,
+    steps,
+    skipped,
+    tokenGasCostWei,
+    nativeGasReserveWei: selfNativeReserve,
+    reserveWei: selfNativeReserve + tokenGasCostWei,
+    gasPriceWei: gp
+  };
+}
+async function runWalletSweep({
+  wallet,
+  target,
+  chain,
+  tokens = DEFAULT_SWEEP_TOKENS,
+  whitelist = [],
+  protectedAddresses = [],
+  dustWei = {},
+  nativeDustWei = 0n,
+  tokenGasLimit = {},
+  nativeGasLimit = DEFAULT_NATIVE_GAS_LIMIT,
+  bufferPct = 130,
+  quoteToNative = null,
+  maxAttempts = 3,
+  onEvent = null
+} = {}) {
+  const emit = (ev, data) => {
+    try {
+      if (typeof onEvent === "function") onEvent(ev, Object.assign({ wallet }, data || {}));
+    } catch {
+    }
+  };
+  const safety = sweepSafety({ wallet, target, whitelist, protectedAddresses });
+  if (!safety.ok) {
+    emit("refused", safety);
+    return { ok: false, status: "refused", reason: safety.code, message: safety.message, swept: [], skipped: [], gasSpentWei: 0n };
+  }
+  const w = String(wallet), t = String(target);
+  const sleep2 = typeof chain.sleep === "function" ? chain.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+  const timeoutMs = Number(chain.receiptTimeoutMs) || 3e4;
+  const pollMs = Number(chain.pollMs) || 250;
+  const waitReceipt = async (hash) => {
+    if (typeof chain.waitReceipt === "function") {
+      try {
+        return await chain.waitReceipt(hash);
+      } catch {
+        return null;
+      }
+    }
+    const deadline = Date.now() + timeoutMs;
+    for (; ; ) {
+      let r = null;
+      try {
+        r = await chain.getReceipt(hash);
+      } catch {
+        r = null;
+      }
+      if (r) return r;
+      if (Date.now() >= deadline) return null;
+      await sleep2(pollMs);
+    }
+  };
+  const failover = async (reason) => {
+    if (typeof chain.failover === "function") {
+      try {
+        await chain.failover(reason);
+      } catch {
+      }
+    }
+  };
+  const swept = [];
+  const skipped = [];
+  let gasSpentWei = 0n;
+  const finish = async (step, hash, receipt, verifyFn) => {
+    const v = verifyReceipt(receipt, { expectedStatus: 1, expectTxHash: hash });
+    void normalizeReceipt;
+    if (!v.ok) {
+      if (v.kind === SILENT_KINDS.RECEIPT_STATUS_ZERO) return { ok: false, hash, reverted: true, error: "reverted", receipt: v.receipt };
+      await failover(v.kind);
+      return { ok: false, hash, error: v.kind, receipt: v.receipt };
+    }
+    let stateOk = true;
+    try {
+      stateOk = verifyFn ? Boolean(await verifyFn(v.receipt)) : true;
+    } catch {
+      stateOk = false;
+    }
+    if (!stateOk) {
+      await failover("state-not-verified");
+      try {
+        stateOk = verifyFn ? Boolean(await verifyFn(v.receipt)) : true;
+      } catch {
+        stateOk = false;
+      }
+    }
+    if (!stateOk) return { ok: false, hash, error: "state-not-verified", receipt: v.receipt };
+    return { ok: true, hash, receipt: v.receipt };
+  };
+  const executeStep = async (step, sendFn, verifyFn) => {
+    let lastHash = null;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (lastHash) {
+        let receipt = null;
+        try {
+          receipt = await chain.getReceipt(lastHash);
+        } catch {
+          receipt = null;
+        }
+        if (receipt) {
+          const fin = await finish(step, lastHash, receipt, verifyFn);
+          if (fin.ok || fin.reverted) return fin;
+          lastErr = new Error(fin.error);
+          continue;
+        }
+        if (typeof chain.getTransaction === "function") {
+          let tx = null;
+          try {
+            tx = await chain.getTransaction(lastHash);
+          } catch {
+            tx = null;
+          }
+          if (tx) {
+            return { ok: false, pending: true, hash: lastHash, error: "still-pending" };
+          }
+        }
+        await failover("previous-tx-dropped");
+      }
+      try {
+        const hash = await sendFn();
+        if (!hash || !/^0x[0-9a-fA-F]{64}$/.test(String(hash))) {
+          lastErr = new Error("节点返回的 txHash 异常: " + String(hash).slice(0, 40));
+          await failover("bad-hash");
+          continue;
+        }
+        lastHash = hash;
+        emit("sent", { asset: step.asset, hash, attempt });
+        const receipt = await waitReceipt(hash);
+        if (!receipt) {
+          lastErr = new Error("等待回执超时: " + hash);
+          await failover("receipt-missing");
+          continue;
+        }
+        const fin = await finish(step, lastHash, receipt, verifyFn);
+        if (fin.ok || fin.reverted) return fin;
+        lastErr = new Error(fin.error);
+        if (fin.error === "state-not-verified" || fin.error === SILENT_KINDS.RECEIPT_MISSING) return fin;
+        await sleep2(Number(chain.retryDelayMs) || 50);
+      } catch (e) {
+        lastErr = e;
+        emit("send-failed", { asset: step.asset, error: String(e && e.message || e).slice(0, 200), attempt });
+        await failover("send-failed");
+        await sleep2(Number(chain.retryDelayMs) || 50);
+      }
+    }
+    return { ok: false, error: lastErr ? String(lastErr.message || lastErr) : "max-attempts" };
+  };
+  for (const token of tokens) {
+    let bal = 0n;
+    try {
+      bal = BigInt(await chain.getTokenBalance(token, w));
+    } catch (e) {
+      skipped.push({ asset: token, reason: "balance-read-failed", error: String(e && e.message || e) });
+      continue;
+    }
+    if (bal <= 0n) {
+      skipped.push({ asset: token, reason: "zero" });
+      continue;
+    }
+    const gasLimit = BigInt(tokenGasLimit[token] ?? tokenGasLimit.default ?? DEFAULT_TOKEN_GAS_LIMIT);
+    let gasPrice2 = 0n;
+    try {
+      gasPrice2 = BigInt(await chain.getGasPrice());
+    } catch {
+      gasPrice2 = 0n;
+    }
+    const gasCost = gasLimit * gasPrice2 * BigInt(bufferPct) / 100n;
+    const dust = BigInt(dustWei[token] ?? 0n);
+    if (dust > 0n && bal <= dust) {
+      skipped.push({ asset: token, reason: "dust", amount: bal });
+      emit("skipped", { asset: token, reason: "dust", amount: bal });
+      continue;
+    }
+    if (typeof quoteToNative === "function") {
+      let valued = null;
+      try {
+        valued = quoteToNative(token, bal);
+      } catch {
+        valued = null;
+      }
+      if (valued !== null && valued !== void 0 && BigInt(valued) > 0n && BigInt(valued) <= gasCost) {
+        skipped.push({ asset: token, reason: "below-gas-cost", amount: bal, valueWei: BigInt(valued), gasCostWei: gasCost });
+        emit("skipped", { asset: token, reason: "below-gas-cost", amount: bal });
+        continue;
+      }
+    }
+    const step = { kind: "token", asset: token, amount: bal, gasLimit };
+    const fin = await executeStep(
+      step,
+      () => chain.sendToken({ token, from: w, to: t, amount: bal, gasLimit }),
+      async () => {
+        const after = BigInt(await chain.getTokenBalance(token, w));
+        return after < bal;
+      }
+    );
+    if (fin.ok) {
+      swept.push({ asset: token, kind: "token", amount: bal, hash: fin.hash, gasUsed: fin.receipt?.gasUsed ?? null });
+      emit("swept", { asset: token, amount: bal, hash: fin.hash });
+    } else {
+      emit("failed", { asset: token, error: fin.error || "unknown", hash: fin.hash || null });
+      return { ok: false, status: "failed", failedAsset: token, error: fin.error || "unknown", swept, skipped, gasSpentWei, pending: Boolean(fin.pending) };
+    }
+  }
+  let nativeBal = 0n;
+  try {
+    nativeBal = BigInt(await chain.getNativeBalance(w));
+  } catch (e) {
+    return { ok: false, status: "failed", failedAsset: "BNB", error: "balance-read-failed: " + String(e && e.message || e), swept, skipped, gasSpentWei };
+  }
+  let gasPrice = 0n;
+  try {
+    gasPrice = BigInt(await chain.getGasPrice());
+  } catch {
+    gasPrice = 0n;
+  }
+  const native = planNativeStep({ nativeBalanceWei: nativeBal, gasPriceWei: gasPrice, gasLimit: nativeGasLimit, bufferPct, dustWei: nativeDustWei, pendingTokenGasWei: 0n });
+  if (native.skip) {
+    skipped.push({ asset: "BNB", reason: native.reason, amount: native.amount, reserveWei: native.gasReserveWei });
+    emit("skipped", { asset: "BNB", reason: native.reason, amount: native.amount });
+  } else {
+    const amount = native.amount;
+    const step = { kind: "native", asset: "BNB", amount, gasLimit: BigInt(nativeGasLimit) };
+    const fin = await executeStep(
+      step,
+      () => chain.sendNative({ from: w, to: t, value: amount, gasLimit: BigInt(nativeGasLimit) }),
+      async () => {
+        const after = BigInt(await chain.getNativeBalance(w));
+        return after < nativeBal && after <= native.gasReserveWei;
+      }
+    );
+    if (fin.ok) {
+      swept.push({ asset: "BNB", kind: "native", amount, hash: fin.hash, gasUsed: fin.receipt?.gasUsed ?? null, reserveWei: native.gasReserveWei });
+      emit("swept", { asset: "BNB", amount, hash: fin.hash });
+    } else {
+      emit("failed", { asset: "BNB", error: fin.error || "unknown", hash: fin.hash || null });
+      return { ok: false, status: "failed", failedAsset: "BNB", error: fin.error || "unknown", swept, skipped, gasSpentWei, pending: Boolean(fin.pending) };
+    }
+  }
+  const status = swept.length ? "swept" : "empty";
+  return { ok: true, status, swept, skipped, gasSpentWei };
+}
+
+// src/v9/ops/gas-policy.mjs
+var import_ethers3 = require("ethers");
+var GWEI = 1000000000n;
+function toWei(gweiLike) {
+  return (0, import_ethers3.parseUnits)(String(gweiLike), "gwei");
+}
+function fromWei(wei, decimals = 18) {
+  return (0, import_ethers3.formatUnits)(BigInt(wei), decimals);
+}
+function clampGasPrice(wei, { minGwei = 0.01, maxGwei = 10 } = {}) {
+  let v = BigInt(wei);
+  const max2 = toWei(maxGwei);
+  const min = toWei(minGwei);
+  if (min > max2) return max2;
+  if (v > max2) v = max2;
+  if (v < min) v = min;
+  return v;
+}
+function computeLegacyGasPrice({ baseGasPriceWei = null, fixedGwei = null, minGwei = 0.01, maxGwei = 10, mult = 1.25, accelerate = false, attempt = 1 } = {}) {
+  let gp;
+  if (fixedGwei !== null && fixedGwei !== void 0 && fixedGwei !== "" && Number(fixedGwei) > 0) {
+    gp = toWei(fixedGwei);
+  } else {
+    const base = baseGasPriceWei !== null && baseGasPriceWei !== void 0 ? BigInt(baseGasPriceWei) : GWEI;
+    gp = base * BigInt(Math.round(Number(mult) * 100)) / 100n;
+  }
+  if (accelerate && Number(attempt) > 1) gp = gp * 130n / 100n;
+  return clampGasPrice(gp, { minGwei, maxGwei });
+}
+function computeEip1559Fees({ baseFeeWei = 0n, priorityFeeWei = null, priorityMaxGwei = 1.5, minGwei = 0.01, maxGwei = 10, mult = 1.25, fixedGwei = null, accelerate = false, attempt = 1 } = {}) {
+  const prioMax = toWei(priorityMaxGwei);
+  const bump = accelerate && Number(attempt) > 1 ? 130n : 100n;
+  let prio = priorityFeeWei !== null && priorityFeeWei !== void 0 ? BigInt(priorityFeeWei) : toWei("0.5");
+  prio = prio * bump / 100n;
+  if (prio > prioMax) prio = prioMax;
+  let maxFee = (BigInt(baseFeeWei || 0n) * 2n + prio) * BigInt(Math.round(Number(mult) * 100)) * bump / 10000n;
+  if (maxFee === 0n) maxFee = GWEI;
+  maxFee = clampGasPrice(maxFee, { minGwei, maxGwei });
+  if (fixedGwei !== null && fixedGwei !== void 0 && fixedGwei !== "" && Number(fixedGwei) > 0) {
+    const g = clampGasPrice(toWei(fixedGwei), { minGwei, maxGwei });
+    maxFee = g;
+    prio = g > prioMax ? prioMax : g;
+  }
+  if (prio > maxFee) prio = maxFee;
+  return { maxFeePerGas: maxFee, maxPriorityFeePerGas: prio };
+}
+function computeGasLimit(estimate, { bufferPct = 105, cap = 8e5 } = {}) {
+  const est = BigInt(estimate);
+  let g = est * BigInt(Math.round(Number(bufferPct) || 105)) / 100n;
+  if (g < est) g = est;
+  const capB = BigInt(cap);
+  if (capB > 0n && g > capB) g = capB;
+  return g;
+}
+function txGasWei({ gasUsed, effectiveGasPrice }) {
+  return BigInt(gasUsed || 0) * BigInt(effectiveGasPrice || 0);
+}
+function evaluateGasAlert({ spentTodayWei = 0n, dailyLimitWei = 0n, txGasWei: txWei = 0n, prevAvgTxWei = 0n, spikeFactor = 5 } = {}) {
+  const reasons = [];
+  const limit = BigInt(dailyLimitWei || 0);
+  if (limit > 0n && BigInt(spentTodayWei || 0) >= limit) reasons.push("daily-limit-exceeded");
+  const avg = BigInt(prevAvgTxWei || 0);
+  const factor = BigInt(Math.max(1, Math.round(Number(spikeFactor) * 100)));
+  if (avg > 0n && BigInt(txWei || 0) > avg * factor / 100n) reasons.push("spike");
+  return { alert: reasons.length > 0, reasons };
+}
+function dayKeyCn(ts = Date.now()) {
+  return new Date(Number(ts) + 8 * 3600 * 1e3).toISOString().slice(0, 10);
+}
+var GasLedger = class {
+  constructor({ now = () => Date.now(), dayKeyFn = dayKeyCn } = {}) {
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.dayKeyFn = dayKeyFn;
+    this.days = /* @__PURE__ */ new Map();
+  }
+  _day(day) {
+    if (!this.days.has(day)) this.days.set(day, { wallets: /* @__PURE__ */ new Map(), totalGasUsed: 0n, totalWei: 0n });
+    return this.days.get(day);
+  }
+  record({ address, gasUsed, effectiveGasPrice = 0n, at = null } = {}) {
+    const ts = at === null || at === void 0 ? this.now() : Number(at);
+    const day = this.dayKeyFn(ts);
+    const d = this._day(day);
+    const addr = String(address || "").toLowerCase();
+    if (!d.wallets.has(addr)) d.wallets.set(addr, { txCount: 0, gasUsed: 0n, gasWei: 0n });
+    const w = d.wallets.get(addr);
+    const prevAvgTxWei = w.txCount > 0 ? w.gasWei / BigInt(w.txCount) : 0n;
+    const used = BigInt(gasUsed || 0);
+    const wei = used * BigInt(effectiveGasPrice || 0);
+    w.txCount++;
+    w.gasUsed += used;
+    w.gasWei += wei;
+    d.totalGasUsed += used;
+    d.totalWei += wei;
+    return {
+      day,
+      address: addr,
+      txGasWei: wei,
+      prevAvgTxWei,
+      walletDay: { txCount: w.txCount, gasUsed: w.gasUsed, gasWei: w.gasWei },
+      dayTotalWei: d.totalWei
+    };
+  }
+  walletDay(address, day = null) {
+    const k = day || this.dayKeyFn(this.now());
+    const d = this.days.get(k);
+    if (!d) return { txCount: 0, gasUsed: 0n, gasWei: 0n };
+    return d.wallets.get(String(address || "").toLowerCase()) || { txCount: 0, gasUsed: 0n, gasWei: 0n };
+  }
+  dayTotals(day = null) {
+    const k = day || this.dayKeyFn(this.now());
+    const d = this.days.get(k);
+    return d ? { totalGasUsed: d.totalGasUsed, totalWei: d.totalWei } : { totalGasUsed: 0n, totalWei: 0n };
+  }
+  toJSON() {
+    const out = { version: 1, days: {} };
+    for (const [day, d] of this.days) {
+      const wallets = {};
+      for (const [addr, w] of d.wallets) wallets[addr] = { txCount: w.txCount, gasUsed: w.gasUsed.toString(), gasWei: w.gasWei.toString() };
+      out.days[day] = { wallets, totalGasUsed: d.totalGasUsed.toString(), totalWei: d.totalWei.toString() };
+    }
+    return out;
+  }
+  load(obj) {
+    if (!obj || typeof obj !== "object" || !obj.days) return this;
+    this.days = /* @__PURE__ */ new Map();
+    for (const [day, d] of Object.entries(obj.days)) {
+      const wallets = /* @__PURE__ */ new Map();
+      for (const [addr, w] of Object.entries(d && d.wallets || {})) {
+        wallets.set(addr, { txCount: Number(w.txCount) || 0, gasUsed: BigInt(w.gasUsed || 0), gasWei: BigInt(w.gasWei || 0) });
+      }
+      this.days.set(day, { wallets, totalGasUsed: BigInt(d.totalGasUsed || 0), totalWei: BigInt(d.totalWei || 0) });
+    }
+    return this;
+  }
+};
+
+// src/v9/ops/proxy-transport.mjs
+var import_node_net = __toESM(require("node:net"), 1);
+var import_node_tls = __toESM(require("node:tls"), 1);
+var import_node_http2 = __toESM(require("node:http"), 1);
+var import_node_https2 = __toESM(require("node:https"), 1);
+init_errors();
+function parseProxyEndpoint(raw) {
+  let u;
+  try {
+    u = new URL(String(raw));
+  } catch {
+    throw new FatrisError("PROXY_URL_INVALID", "代理 URL 无效");
+  }
+  if (!["http:", "https:", "socks4:", "socks5:", "socks5h:"].includes(u.protocol)) throw new FatrisError("PROXY_URL_INVALID", "代理协议不受支持");
+  if (!u.hostname || !u.port) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机或端口");
+  const protocol = u.protocol.replace(":", "");
+  const username = u.username ? decodeURIComponent(u.username) : null;
+  const password = u.password ? decodeURIComponent(u.password) : null;
+  return { protocol, host: u.hostname, port: Number(u.port), username, password, hasCredentials: Boolean(username || password) };
+}
+function proxyErr(message, code) {
+  const e = new Error(message);
+  e.code = code;
+  e.proxyError = true;
+  return e;
+}
+var SocketReader = class {
+  constructor(socket) {
+    this.socket = socket;
+    this.buf = Buffer.alloc(0);
+    this.waiters = [];
+    this.ended = false;
+    this.error = null;
+    this._onData = (d) => {
+      this.buf = Buffer.concat([this.buf, d]);
+      this._flush();
+    };
+    this._onErr = (e) => {
+      this.error = e;
+      this._flush();
+    };
+    this._onClose = () => {
+      this.ended = true;
+      this._flush();
+    };
+    socket.on("data", this._onData);
+    socket.on("error", this._onErr);
+    socket.on("close", this._onClose);
+  }
+  _flush() {
+    while (this.waiters.length) {
+      const w = this.waiters[0];
+      if (this.buf.length >= w.n) {
+        this.waiters.shift();
+        const out = this.buf.subarray(0, w.n);
+        this.buf = this.buf.subarray(w.n);
+        w.resolve(out);
+      } else if (this.error) {
+        this.waiters.shift();
+        w.reject(this.error);
+      } else if (this.ended) {
+        this.waiters.shift();
+        w.reject(proxyErr("代理连接已关闭", "ECONNRESET"));
+      } else break;
+    }
+  }
+  read(n) {
+    if (this.buf.length >= n) {
+      const out = this.buf.subarray(0, n);
+      this.buf = this.buf.subarray(n);
+      return Promise.resolve(out);
+    }
+    if (this.error) return Promise.reject(this.error);
+    if (this.ended) return Promise.reject(proxyErr("代理连接已关闭", "ECONNRESET"));
+    return new Promise((resolve, reject) => this.waiters.push({ n, resolve, reject }));
+  }
+  detach() {
+    this.socket.removeListener("data", this._onData);
+    this.socket.removeListener("error", this._onErr);
+    this.socket.removeListener("close", this._onClose);
+    if (this.buf.length) {
+      try {
+        this.socket.unshift(this.buf);
+      } catch {
+      }
+    }
+    this.buf = Buffer.alloc(0);
+  }
+};
+function connectTcp(host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const sock = import_node_net.default.connect({ host, port });
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(proxyErr(`连接代理超时 ${host}:${port}`, "ETIMEDOUT"));
+    }, timeoutMs);
+    sock.once("connect", () => {
+      clearTimeout(timer);
+      resolve(sock);
+    });
+    sock.once("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+}
+async function socks5Connect({ proxyHost, proxyPort, username = null, password = null, host, port, timeoutMs = 15e3 }) {
+  const sock = await connectTcp(proxyHost, proxyPort, timeoutMs);
+  const reader = new SocketReader(sock);
+  try {
+    const methods = [0];
+    if (username !== null || password !== null) methods.push(2);
+    sock.write(Buffer.from([5, methods.length, ...methods]));
+    const [ver, method] = await reader.read(2);
+    if (ver !== 5) throw proxyErr("SOCKS5 握手版本错误", "PROXY_CONNECT_FAILED");
+    if (method === 2) {
+      const u = Buffer.from(String(username || ""), "utf8");
+      const p = Buffer.from(String(password || ""), "utf8");
+      sock.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([p.length]), p]));
+      const [av, st] = await reader.read(2);
+      if (av !== 1 || st !== 0) throw proxyErr("SOCKS5 用户名密码认证失败", "PROXY_AUTH_FAILED");
+    } else if (method !== 0) {
+      throw proxyErr("SOCKS5 代理不接受可用的认证方式", "PROXY_AUTH_FAILED");
+    }
+    const hb = Buffer.from(String(host), "utf8");
+    const portBuf = Buffer.from([Number(port) >> 8 & 255, Number(port) & 255]);
+    sock.write(Buffer.concat([Buffer.from([5, 1, 0, 3, hb.length]), hb, portBuf]));
+    const head = await reader.read(4);
+    if (head[0] !== 5) throw proxyErr("SOCKS5 响应版本错误", "PROXY_CONNECT_FAILED");
+    if (head[1] !== 0) throw proxyErr(`SOCKS5 CONNECT 失败 rep=${head[1]}`, "PROXY_CONNECT_FAILED");
+    let len = 0;
+    if (head[3] === 1) len = 4;
+    else if (head[3] === 3) {
+      const l = await reader.read(1);
+      len = l[0];
+    } else if (head[3] === 4) len = 16;
+    else throw proxyErr("SOCKS5 响应地址类型错误", "PROXY_CONNECT_FAILED");
+    if (len) await reader.read(len);
+    await reader.read(2);
+    reader.detach();
+    return sock;
+  } catch (e) {
+    try {
+      sock.destroy();
+    } catch {
+    }
+    throw e;
+  }
+}
+async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15e3 }) {
+  return new Promise((resolve, reject) => {
+    const headers = { Host: `${host}:${port}`, Connection: "keep-alive" };
+    if (proxy.hasCredentials) headers["Proxy-Authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
+    const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
+    const req = lib.request({ host: proxy.host, port: proxy.port, method: "CONNECT", path: `${host}:${port}`, headers, timeout: timeoutMs });
+    let settled = false;
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      fn(v);
+    };
+    req.once("connect", (res, socket, head) => {
+      if (res.statusCode !== 200) {
+        try {
+          socket.destroy();
+        } catch {
+        }
+        done(reject, proxyErr(`代理 CONNECT 返回 ${res.statusCode}`, res.statusCode === 407 ? "PROXY_AUTH_FAILED" : "PROXY_CONNECT_FAILED"));
+        return;
+      }
+      if (head && head.length) {
+        try {
+          socket.unshift(head);
+        } catch {
+        }
+      }
+      done(resolve, socket);
+    });
+    req.once("timeout", () => {
+      req.destroy();
+      done(reject, proxyErr("代理 CONNECT 超时", "ETIMEDOUT"));
+    });
+    req.once("error", (e) => done(reject, e));
+    req.end();
+  });
+}
+function normalizeHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) out[String(k).toLowerCase()] = v;
+  return out;
+}
+function requestOverSocket({ socket, isHttps, host, port, path: path7, method, headers, body, timeoutMs, servername }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let tlsSock = null;
+    const timer = setTimeout(() => {
+      try {
+        socket.destroy();
+      } catch {
+      }
+      try {
+        tlsSock && tlsSock.destroy();
+      } catch {
+      }
+      done(reject, proxyErr("代理请求超时", "ETIMEDOUT"));
+    }, timeoutMs);
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(v);
+    };
+    let conn;
+    if (isHttps) {
+      tlsSock = import_node_tls.default.connect({ socket, servername: servername || host, ALPNProtocols: ["http/1.1"] });
+      tlsSock.once("error", (e) => done(reject, e));
+      conn = () => tlsSock;
+    } else {
+      conn = () => socket;
+    }
+    const lib = isHttps ? import_node_https2.default : import_node_http2.default;
+    let req;
+    try {
+      req = lib.request({ host, port, path: path7, method, headers, createConnection: conn, agent: false }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const out = { status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") };
+          try {
+            socket.destroy();
+          } catch {
+          }
+          try {
+            tlsSock && tlsSock.destroy();
+          } catch {
+          }
+          done(resolve, out);
+        });
+        res.on("error", (e) => done(reject, e));
+      });
+    } catch (e) {
+      done(reject, e);
+      return;
+    }
+    req.once("error", (e) => done(reject, e));
+    req.end(body);
+  });
+}
+async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, body = "", timeoutMs = 2e4 } = {}) {
+  const proxy = parseProxyEndpoint(proxyUrl);
+  const target = new URL(url);
+  const isHttps = target.protocol === "https:";
+  const host = target.hostname;
+  const port = Number(target.port || (isHttps ? 443 : 80));
+  const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(body === void 0 || body === null ? "" : String(body), "utf8");
+  const reqHeaders = normalizeHeaders(headers);
+  reqHeaders.host = target.host;
+  reqHeaders["content-length"] = String(bodyBuf.length);
+  if (!reqHeaders.connection) reqHeaders.connection = "close";
+  const path7 = (target.pathname || "/") + (target.search || "");
+  if (proxy.protocol.startsWith("socks")) {
+    const socket2 = await socks5Connect({
+      proxyHost: proxy.host,
+      proxyPort: proxy.port,
+      username: proxy.username,
+      password: proxy.password,
+      host,
+      port,
+      timeoutMs
+    });
+    return requestOverSocket({ socket: socket2, isHttps, host, port, path: path7, method, headers: reqHeaders, body: bodyBuf, timeoutMs, servername: host });
+  }
+  if (!isHttps) {
+    return new Promise((resolve, reject) => {
+      const h = { ...reqHeaders };
+      if (proxy.hasCredentials) h["proxy-authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
+      const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
+      let settled = false;
+      const done = (fn, v) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(v);
+      };
+      const timer = setTimeout(() => {
+        try {
+          req.destroy();
+        } catch {
+        }
+        done(reject, proxyErr("代理请求超时", "ETIMEDOUT"));
+      }, timeoutMs);
+      const req = lib.request({ host: proxy.host, port: proxy.port, method, path: target.href, headers: h }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => done(resolve, { status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", (e) => done(reject, e));
+      });
+      req.once("error", (e) => done(reject, e));
+      req.end(bodyBuf);
+    });
+  }
+  const socket = await httpConnectTunnel({ proxy, host, port, timeoutMs });
+  return requestOverSocket({ socket, isHttps: true, host, port, path: path7, method, headers: reqHeaders, body: bodyBuf, timeoutMs, servername: host });
+}
+function createProxyFetch({ proxyUrl, timeoutMs = 2e4 } = {}) {
+  return async function proxyFetch(url, init = {}) {
+    const r = await requestViaProxy({
+      proxyUrl,
+      url,
+      method: init.method || "GET",
+      headers: init.headers || {},
+      body: init.body ?? "",
+      timeoutMs: init.timeoutMs || timeoutMs
+    });
+    return { status: r.status, headers: r.headers, text: async () => r.text };
+  };
+}
+
 // src/v9/entry.mjs
 var CAPTCHA_MODES = /* @__PURE__ */ new Set(["manual", "local-command", "external", "disabled"]);
 var EXTENSION_MODES = /* @__PURE__ */ new Set(["auto", "on", "off"]);
@@ -3173,7 +5068,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.11.0"),
+    version: String(raw.version || "1.12.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -3496,7 +5391,43 @@ function pageTransportFor(acct) {
     }
   };
 }
-async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound } = {}) {
+function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = false, fallbackDirect = true, headersBuilder = null, logger = null }) {
+  const base = String(baseUrl).replace(/\/+$/, "");
+  return {
+    kind: "proxy",
+    async request({ path: requestPath, body, token = null }) {
+      const headers = headersBuilder ? headersBuilder({ path: requestPath, body, token }) : buildMinimalHeaders({ token });
+      const payload = JSON.stringify(body ?? {});
+      try {
+        const r = await requestViaProxy({ proxyUrl, url: `${base}${requestPath}`, method: "POST", headers, body: payload, timeoutMs });
+        let parsed = r.text;
+        try {
+          parsed = r.text ? JSON.parse(r.text) : {};
+        } catch {
+        }
+        return { status: r.status, body: parsed };
+      } catch (err2) {
+        if (strict || !fallbackDirect) {
+          throw new FatrisError("PROXY_NETWORK_ERROR", `代理请求失败（严格模式，不降级直连）：${String(err2?.message || err2).slice(0, 160)}`, { cause: err2, retryable: true });
+        }
+        logger?.warn?.("proxy_failed_direct_fallback", "代理请求失败，按默认策略降级直连并告警", { errorCode: err2?.code || "PROXY_ERROR", detail: String(err2?.message || err2).slice(0, 120) });
+        try {
+          const resp = await fetch(`${base}${requestPath}`, { method: "POST", headers, body: payload, signal: AbortSignal.timeout(timeoutMs) });
+          const text = await resp.text();
+          let parsed = text;
+          try {
+            parsed = text ? JSON.parse(text) : {};
+          } catch {
+          }
+          return { status: resp.status, body: parsed };
+        } catch (e2) {
+          throw new FatrisError("PERMIT_NETWORK_ERROR", `许可服务网络错误：${e2.message}`, { cause: e2, retryable: true });
+        }
+      }
+    }
+  };
+}
+async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = true } = {}) {
   if (!ctx) throw new FatrisError("V9_NOT_CONFIGURED", "V9/FStar 许可引擎尚未配置");
   const profileId = String(profile || "v9").toLowerCase();
   const star = ctx.profiles[profileId];
@@ -3520,9 +5451,18 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
   }
   const delay = deterministicDelay(`${profileId}|${walletKey}`, roomNumber, exp);
   if (delay > 0) await sleep(delay);
-  if (ctx.browser.auto) await ensureAccountPage(acct);
+  if (ctx.browser.auto && !proxyUrl) await ensureAccountPage(acct);
   let transport;
-  if (acct.page) transport = pageTransportFor(acct);
+  if (proxyUrl) transport = createProxiedTransport({
+    baseUrl: star.apiBase,
+    proxyUrl,
+    timeoutMs: 3e4,
+    strict: Boolean(proxyStrict),
+    fallbackDirect: proxyFallbackDirect !== false,
+    headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
+    logger: ctx.logger
+  });
+  else if (acct.page) transport = pageTransportFor(acct);
   else transport = createNodeTransport({
     baseUrl: star.apiBase,
     fetchImpl: fetch,
@@ -3617,21 +5557,26 @@ var _test = {
   createEnvironmentProfile,
   parseCaptchaDetails,
   validatePermit,
-  deterministicDelay: (...args) => deterministicDelay(...args)
+  deterministicDelay: (...args) => deterministicDelay(...args),
+  createProxiedTransport
 };
+var ops = ops_exports;
 globalThis.__FTSV9 = {
   configure,
   acquirePermit,
   getStatus,
   close,
+  ops: ops_exports,
   _test
 };
 var entry_default = globalThis.__FTSV9;
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  OPS,
   _test,
   acquirePermit,
   close,
   configure,
-  getStatus
+  getStatus,
+  ops
 });

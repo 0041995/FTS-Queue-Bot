@@ -45,10 +45,19 @@
  *   S35 并发登录竞态(BAD_LOGIN_SIGNATURE 换新挑战重试) + 会话过期(SESSION_EXPIRED 重新认证)自愈
  *   S36 推荐人识别优先级: V9 referrerOfV2 → FStar referralAdapter → 官网绑定 API
  *   S37 账户管理 wadmin: 增/删/清空/列表/账号级每日场次(0 场)/自动加密存储/Token 加密/旧版 v1 兼容
+ *   --- v1.12.0 多代理调度 / 归因 / 轮换 / 归集 / 静默失败 / Gas / 容量 ---
+ *   S38 多代理调度: 每代理容量 C 时间窗计数 + 粘性亲和 + 容量满自动排队(不超额发证)
+ *   S39 IP 封禁归因: nginx 裸 403 / 多钱包同代理失败+干净代理恢复 → 代理 banned + 钱包迁移
+ *   S40 钱包受限归因(多干净代理仍被拒) + 自动创建新钱包并下发最小运营资金(BNB+USDT)继续入场
+ *   S41 节点静默失败: 返回 hash 被丢弃(同 nonce 重发不重复广播) / 回执隐藏已上链(不重发) / 状态滞后交叉核验切换
+ *   S42 Gas 节省: allowance 足够跳过 approve / 预检失败零广播 / 动态 gasPrice 上限 / gas 统计与异常告警
+ *   S43 资源不足提醒: P×C<W 告警(P/W/C/缺口) + throttle 自动排队 + 代理被封后动态重估
+ *   S44 资源不足策略: block 阻止启动(exit 31) / warn 仅告警继续(窗口内不超额)
+ *   S45 日终归集 core.js sweep: 先代币后 BNB 预留 gas / 精确余额 / 灰尘跳过 / 白名单与母账户永不被归集
  *
- * 用法: node test/sim/scenarios.js [--only S9] [--list] [--v9]
+ * 用法: node test/sim/scenarios.js [--only S9] [--list] [--v9] [--ops]
  * 说明: 全程本地回环(链节点 + 许可 API + 官网绑定 API 都是本进程起的 mock), 不访问外网, 不花真钱。
- *       --v9 只跑 V9/FStar 许可链场景(S23~S30), 适合 CI 的快速门禁。
+ *       --v9 只跑 V9/FStar 许可链场景(S23~S30); --ops 只跑 v1.12.0 运维调度场景(S38~S45)。
  */
 const fs = require('fs');
 const os = require('os');
@@ -56,7 +65,7 @@ const path = require('path');
 const cp = require('child_process');
 const crypto = require('crypto');
 const ethers = require('ethers');
-const { World, MockNode, MockPermitApi, MockSite, ADDR, lc, injectCode, IF, dayKeyCn } = require('./mock-chain');
+const { World, MockNode, MockPermitApi, MockSite, MockProxy, ADDR, lc, injectCode, IF, dayKeyCn } = require('./mock-chain');
 
 const REPO = path.resolve(__dirname, '..', '..');
 const SRC_CORE = path.join(REPO, 'src', 'core.js');
@@ -104,6 +113,7 @@ class Sim {
     this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fts-sim-'));
     this.world = new World();
     this.nodes = [];
+    this.proxies = [];
     this.permitApi = null;
     this.wallets = [];
     this.child = null;
@@ -127,6 +137,13 @@ class Sim {
     await site.listen();
     this.site = site;
     return site;
+  }
+  // v1.12.0: 本地模拟 HTTP 代理(多代理调度/封禁归因 e2e)
+  async addProxy(opts = {}) {
+    const proxy = new MockProxy(opts);
+    await proxy.listen();
+    this.proxies.push(proxy);
+    return proxy;
   }
   // 直接调用 core.js 的 wadmin 子命令(测试账户管理/加密存储)
   wadmin(args, input = '', env = {}) {
@@ -229,6 +246,7 @@ class Sim {
     }
     if (this.permitApi) { try { await this.permitApi.close(); } catch (e) { } }
     if (this.site) { try { await this.site.close(); } catch (e) { } }
+    for (const p of this.proxies) { try { await p.close(); } catch (e) { } }
     for (const n of this.nodes) await n.close();
     try { fs.rmSync(this.dir, { recursive: true, force: true }); } catch (e) { }
   }
@@ -246,6 +264,12 @@ function settledRound(world, room, r, { count = 5, state = 2, winners = [] } = {
     count: BigInt(count), state, startTime: BigInt(Math.floor(Date.now() / 1000) - 3600),
     deadline: BigInt(Math.floor(Date.now() / 1000) + 172800), winners: winners.map(lc)
   });
+}
+// v1.12.0: 真实链持续出块，而仿真链只在有交易或 advance() 时出块。需要“失败后下一块重试”的场景用它持续推进区块。
+function pumpBlocks(sim, ms = 400) {
+  let stopped = false;
+  (async () => { while (!stopped) { await sleep(ms); if (stopped) break; try { sim.world.advance(1); } catch (e) { } } })();
+  return () => { stopped = true; };
 }
 // 旧版 v1 钱包加密(用户密码 scrypt + AES-256-GCM) — 用于验证"旧文件自动迁移"兼容路径
 function encryptLegacyV1(plainObj, password) {
@@ -573,8 +597,11 @@ scenario('S10 429 限流: 冷却限流节点业务不中断', async () => {
     // 两条路径都必须: 识别故障 + 冷却该节点 + 切换 + 业务恢复
     check('限流被识别并冷却切换(任一路径)', await sim.waitLog(/限流\(429\)|节点限流|节点不可用.*冷却并切换/, 30000));
     check('已切换主节点', await sim.waitLog(/已切换节点/, 20000));
-    sim.world.advance(1);                            // 推块驱动新轮次状态读取(切换后走 n2)
+    // v1.12.0: 发出后核验/限流切换可能让阶段1的交易确认耗时变长; 单次 advance 若落在钱包 busy 期间会被跳过。
+    // 这里用 pumpBlocks 持续出块(模拟真实链), 驱动新轮次状态读取(切换后走 n2)。
+    const stopPump = pumpBlocks(sim);
     const en2 = await sim.waitSend(() => sim.sends('enterQueueWithPermit').length >= 2, 35000, 'second V9 entry via n2');
+    stopPump();
     check('阶段2: 限流风暴中业务不中断(第二轮入场成功)', !!en2);
     check('n2 恢复后承接流量', n2.stats.requests > 5, 'n2=' + n2.stats.requests);
   } finally { await sim.stop(); }
@@ -1329,7 +1356,9 @@ scenario('S34 V9 + FStar 同时开场并行处理(两路许可请求同时在飞
     sim.addWallets(1, { bnb: 1, usdt: 1000, fts: 10 });
     openRoom0(sim.world, { count: 35, round: 1 });
     sim.world.openFStarRound(0, { count: 35 });
-    sim.writeFiles({ FSTAR_ENABLED: true, FSTAR_ROOMS: [0], ROOMS: [0] });
+    // v1.12.0: 两路各自会叠加 [0, BROWSER_STAGGER_MS) 的确定性错峰延迟(默认 1200ms)，相位差可能超过 permitDelayMs=900 使『同时在飞』偶发不成立。
+    // 本场景验证的是『并行而非串行』，把错峰延迟设为 0 以消除随机相位差(不影响其它场景)。
+    sim.writeFiles({ FSTAR_ENABLED: true, FSTAR_ROOMS: [0], ROOMS: [0], BROWSER_STAGGER_MS: 0 });
     sim.start('run');
     const enV9 = await sim.waitV9Send(25000);
     const enFs = await sim.waitFStarSend(25000);
@@ -1339,6 +1368,9 @@ scenario('S34 V9 + FStar 同时开场并行处理(两路许可请求同时在飞
     check('两路许可各签发 1 张(V9 + FStar 共 2 次 /permit)', api.stats.permits === 2, 'permits=' + api.stats.permits);
     check('两通道各自登录 1 次(挑战/会话互不覆盖)', api.stats.challenges === 2 && api.stats.sessions === 2 && api.stats.races === 0,
       JSON.stringify({ c: api.stats.challenges, s: api.stats.sessions, races: api.stats.races }));
+    // v1.12.0: 发出后核验(第二节点视角/nonce 推进)在广播成功后多一次读链，成功日志稍晚出现 → 等日志而不是即时断言
+    await sim.waitLog(/V9 许可入场\(当前 35 人, 轮次 1\) 成功/, 10000, 'V9 成功日志');
+    await sim.waitLog(/FStar 许可入场\(当前 35 人, 轮次 1\) 成功/, 10000, 'FStar 成功日志');
     check('两条入场日志都出现', /V9 许可入场\(当前 35 人, 轮次 1\) 成功/.test(sim.text()) && /FStar 许可入场\(当前 35 人, 轮次 1\) 成功/.test(sim.text()),
       sim.lines.filter(l => /许可入场/.test(l)).slice(-4).join(' | '));
     check('两笔入场交易都已上链(账号 nonce 连续, 无撞号)', sim.v9Sends().length === 1 && sim.fstarSends().length === 1 && sim.world.stats.sends.filter(s => s.fn === 'enterQueueWithPermit').length === 2);
@@ -1511,16 +1543,403 @@ scenario('S37 账户管理 wadmin: 增/删/清空/列表/账号级每日场次(0
   } finally { await sim.stop(); }
 }, 90000);
 
+// =====================================================================
+// v1.12.0: 多代理智能调度 / 封禁归因 / 钱包轮换 / 日终归集 / 静默失败 / Gas / 资源提醒
+// 全部使用本地回环 mock（mock 链 + mock 许可 API + mock HTTP 代理），不联网、不发真实交易。
+// =====================================================================
+const parseUnits = ethers.parseUnits;
+const parseEther = ethers.parseEther;
+
+scenario('S38 多代理调度: 每代理容量 C 时间窗计数 + 粘性亲和 + 容量满自动排队(不超额发证)', async () => {
+  const sim = new Sim('S38');
+  try {
+    await sim.addNode({});
+    const api = await sim.addPermitApi();
+    const px1 = await sim.addProxy({ name: 'px1' });
+    const px2 = await sim.addProxy({ name: 'px2' });
+    sim.addWallets(2);
+    openRoom0(sim.world, { count: 35, round: 1 });
+    sim.writeFiles({
+      PROXY_POOL: [{ url: px1.url, type: 'datacenter' }, { url: px2.url, type: 'datacenter' }],
+      PROXY_CAPACITY_C: 1, PROXY_WINDOW_MS: 5000, PROXY_COOLDOWN_MS: 2000,
+    });
+    sim.start('run');
+    const e1 = await sim.waitSend(s => s.fn === 'enterQueueWithPermit' && lc(s.to) === lc(ADDR.QUEUE), 25000, 'round1 entry A');
+    const e2 = await sim.waitSend(() => sim.v9Sends().length >= 2, 25000, 'round1 entry B');
+    check('S38 代理池加载 2 个代理 & 多代理调度开启', /\[代理池\] 已加载 2 个代理/.test(sim.text()) && /多代理调度=开\(2 个代理, 每代理容量 C=1\)/.test(sim.text()));
+    check('S38 C=1 窗口内 2 个钱包各发 1 张许可(两代理各 1 张, 无超额)', !!e1 && !!e2 && api.stats.permits === 2 && sim.v9Sends().length === 2, JSON.stringify({ permits: api.stats.permits, sends: sim.v9Sends().length }));
+    check('S38 许可 API 请求全部经代理出口(两个代理都有流量 → 钱包粘各自代理)',
+      px1.stats.forwarded > 0 && px2.stats.forwarded > 0 && px1.stats.forwarded + px2.stats.forwarded === api.stats.requests.length,
+      JSON.stringify({ p1: px1.stats.forwarded, p2: px2.stats.forwarded, api: api.stats.requests.length }));
+    const f1 = px1.stats.forwarded, f2 = px2.stats.forwarded;
+    // 第二轮: 两个代理的 C=1 时间窗都已用满 → 排队不超额
+    const permitsBefore = api.stats.permits;
+    openRoom0(sim.world, { count: 35, round: 2 });
+    sim.world.advance(1);
+    check('S38 容量满 → 代理调度排队(不超额发证)', await sim.waitLog(/\[代理调度\] 可用代理时间窗发证容量已满/, 12000));
+    await sleep(800);
+    check('S38 排队期间零新增许可/零新增入场交易', api.stats.permits === permitsBefore && sim.v9Sends().length === 2, JSON.stringify({ permits: api.stats.permits, sends: sim.v9Sends().length }));
+    // 等窗口滑过后再推块 → 容量恢复 → 入第二轮
+    await sleep(4800);
+    sim.world.advance(1);
+    const e3 = await sim.waitSend(() => sim.v9Sends().filter(s => s.permit.round === '2').length >= 2, 25000, 'round2 entries after window');
+    check('S38 时间窗滑过后容量恢复 → 第二轮 2 个钱包入场成功', !!e3 && sim.v9Sends().length === 4 && sim.v9Sends().filter(s => s.permit.round === '2').length === 2, 'sends=' + sim.v9Sends().length);
+    check('S38 窗口滑过后请求仍走原粘性代理(两代理转发都增加)', px1.stats.forwarded > f1 && px2.stats.forwarded > f2, JSON.stringify({ f1, f2, p1: px1.stats.forwarded, p2: px2.stats.forwarded }));
+    check('S38 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+scenario('S39 IP 封禁归因: (A) nginx 裸 403 → 代理 banned + 钱包迁移新代理; (B) 应用层 403 多钱包同代理失败+干净代理恢复 → IP 封禁', async () => {
+  // ---- A: nginx 裸 403 ----
+  {
+    const sim = new Sim('S39a');
+    try {
+      await sim.addNode({});
+      await sim.addPermitApi();
+      const px1 = await sim.addProxy({ name: 'px1', mode: 'nginx403' });
+      const px2 = await sim.addProxy({ name: 'px2' });
+      sim.addWallets(2);
+      openRoom0(sim.world, { count: 35, round: 1 });
+      sim.writeFiles({ PROXY_POOL: [{ url: px1.url, type: 'residential' }, { url: px2.url, type: 'residential' }], PROXY_CAPACITY_C: 6, PROXY_WINDOW_MS: 60000 });
+      sim.start('run');
+      const stopPump = pumpBlocks(sim);
+      check('S39a 识别 nginx 裸 403 → IP 封禁(高置信度)', await sim.waitLog(/\[归因\] IP 封禁\(高置信度\): 代理 .* 返回 nginx 裸 403/, 20000));
+      check('S39a IP 封禁判决: 代理标记 banned 并停用', await sim.waitLog(/\[归因\] IP 封禁\/限频\(高置信度\) → 代理 .* 标记 banned 并停用/, 15000));
+      const e = await sim.waitSend(() => sim.v9Sends().length >= 2, 30000, 'entries after migration');
+      stopPump();
+      check('S39a 受影响钱包迁移到新代理后 2 个钱包都入场成功', !!e && sim.v9Sends().length === 2, 'sends=' + sim.v9Sends().length);
+      check('S39a 被封代理零成功转发(全被 403), 干净代理承接全部流量', px1.stats.forwarded === 0 && px2.stats.forwarded >= 6, JSON.stringify({ blocked: px1.stats.blocked, p1f: px1.stats.forwarded, p2f: px2.stats.forwarded }));
+      const reqAt = px1.stats.requests;
+      sim.world.advance(2); await sleep(1200);
+      check('S39a 被封代理被停用后不再收到新请求', px1.stats.requests === reqAt, `${reqAt} -> ${px1.stats.requests}`);
+      check('S39a 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+    } finally { await sim.stop(); }
+  }
+  // ---- B: 应用层 403, 同代理 2 个钱包失败 + 换干净代理恢复 ----
+  {
+    const sim = new Sim('S39b');
+    try {
+      await sim.addNode({});
+      await sim.addPermitApi();
+      const px1 = await sim.addProxy({ name: 'px1' });
+      const px2 = await sim.addProxy({ name: 'px2' });
+      sim.addWallets(3);
+      openRoom0(sim.world, { count: 35, round: 1 });
+      sim.writeFiles({ PROXY_POOL: [{ url: px1.url, type: 'datacenter' }, { url: px2.url, type: 'datacenter' }], PROXY_CAPACITY_C: 6, PROXY_WINDOW_MS: 60000 });
+      sim.start('run');
+      const stopPump = pumpBlocks(sim);
+      const e1 = await sim.waitSend(() => sim.v9Sends().length >= 3, 30000, 'round1 entries (3 wallets)');
+      check('S39b 第一轮 3 个钱包全部入场(某代理 2 个钱包, 另一代理 1 个)', !!e1, 'sends=' + sim.v9Sends().length);
+      const busy = px1.stats.forwarded >= px2.stats.forwarded ? px1 : px2;
+      const clean = busy === px1 ? px2 : px1;
+      check('S39b 代理负载分布符合预期(2:1 钱包)', Math.max(px1.stats.forwarded, px2.stats.forwarded) === 6 && Math.min(px1.stats.forwarded, px2.stats.forwarded) === 3, JSON.stringify({ p1: px1.stats.forwarded, p2: px2.stats.forwarded }));
+      const cleanBefore = clean.stats.forwarded;
+      busy.setMode('app403');
+      openRoom0(sim.world, { count: 35, round: 2 });
+      sim.world.advance(1);
+      check('S39b 应用层拒绝 → 换干净代理复核', await sim.waitLog(/\[归因\] 应用层拒绝\(code=ACCESS_DENIED\) → 换干净代理复核/, 20000));
+      check('S39b 多钱包同代理失败 + 干净代理恢复 → IP 封禁归因', await sim.waitLog(/\[归因\] IP 封禁\/限频\(高置信度\) → 代理 .* 标记 banned 并停用; 原因=multi-wallet-failure\+recovery-on-clean-proxy/, 25000));
+      const e2 = await sim.waitSend(() => sim.v9Sends().filter(s => s.permit.round === '2').length >= 3, 40000, 'round2 entries after IP verdict');
+      stopPump();
+      check('S39b 第二轮 3 个钱包经干净代理全部入场', !!e2, 'r2=' + sim.v9Sends().filter(s => s.permit.round === '2').length);
+      check('S39b 被拒代理收到 ≥2 个钱包的应用层拒绝(blocked)', busy.stats.blocked >= 2, 'blocked=' + busy.stats.blocked);
+      check('S39b 干净代理承接第二轮全部 3 笔许可(会话复用: 每钱包 1 次 /permit)', clean.stats.forwarded >= cleanBefore + 3, JSON.stringify({ cleanBefore, now: clean.stats.forwarded }));
+      check('S39b 没有任何钱包被误判为钱包封禁(未出现 钱包封禁/受限 日志)', !/\[归因\] 钱包封禁\/受限/.test(sim.text()));
+      check('S39b 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+    } finally { await sim.stop(); }
+  }
+}, 150000);
+
+scenario('S40 钱包受限归因 + 自动创建新钱包并下发最小运营资金继续入场', async () => {
+  const sim = new Sim('S40');
+  try {
+    await sim.addNode({});
+    const [w0, w1, w2, parent] = sim.addWallets(4, { bnb: 1, usdt: 1000 });
+    await sim.addPermitApi({ rejectWallet: [w0.address] });
+    const px1 = await sim.addProxy({ name: 'px1' });
+    const px2 = await sim.addProxy({ name: 'px2' });
+    openRoom0(sim.world, { count: 35, round: 1 });
+    const rec = w => ({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey.slice(2), REFERRER: ADDR.ZERO });
+    sim.writeFiles({
+      PROXY_POOL: [{ url: px1.url }, { url: px2.url }], PROXY_CAPACITY_C: 6, PROXY_WINDOW_MS: 60000,
+      WALLET_AUTO_CREATE: true, WALLET_PARENT_ACCOUNT: parent.address, WALLET_AUTO_FUND: true, WALLET_FUND_BNB: 0.01, WALLET_FUND_USDT: 20,
+    }, { rawWallets: { wallets: [
+      rec(w0), rec(w1), rec(w2),
+      Object.assign(rec(parent), { SNIPE_MIN_COUNT: 999, SNIPE_MAX_COUNT: 1000, ROLE: 'list' }),
+    ] } });
+    const parentUsdt0 = BigInt(sim.world.acct(parent.address).usdt);
+    sim.start('run');
+    const stopPump = pumpBlocks(sim);
+    check('S40 应用层拒绝 → 换干净代理复核(留证据)', await sim.waitLog(/\[归因\] 应用层拒绝\(code=WALLET_REJECTED\) → 换干净代理复核/, 20000));
+    check('S40 钱包受限归因(多个干净代理被拒, 其它钱包正常)', await sim.waitLog(/\[归因\] 钱包封禁\/受限\(高置信度\) → 钱包 .* 在 2 个干净代理上被拒且其它钱包在同代理正常/, 30000));
+    check('S40 旧钱包停用/隔离(保留私钥与资产, 待人工处理)', await sim.waitLog(/\[归因\] 旧钱包已停用并标记 quarantined/, 10000));
+    check('S40 自动创建新钱包并加密登记', await sim.waitLog(/\[新钱包\] 已创建并加密登记: 0x[0-9a-fA-F]{40}/, 15000));
+    const m = /\[新钱包\] 已创建并加密登记: (0x[0-9a-fA-F]{40})/.exec(sim.text());
+    const newAddr = m ? m[1].toLowerCase() : null;
+    check('S40 从母账户下发最小运营 BNB gas + 必要 USDT 门票额度', await sim.waitLog(/\[新钱包\] 已下发最小运营 BNB gas: 0\.01 BNB/, 15000) && await sim.waitLog(/\[新钱包\] 已下发必要门票资金: 20 USDT/, 15000));
+    check('S40 新钱包进入调度', await sim.waitLog(/\[新钱包\] 已进入调度/, 15000));
+    // 驱动出块: 新钱包入场
+    for (let i = 0; i < 25 && !(newAddr && sim.v9Sends().some(s => s.from === newAddr)); i++) { sim.world.advance(1); await sleep(500); }
+    stopPump();
+    const enNew = newAddr ? sim.v9Sends().find(s => s.from === newAddr) : null;
+    check('S40 新钱包(自动创建+下发资金)完成入场', !!enNew && sim.world.joined.has(newAddr + ':0:1'), enNew ? ('round=' + enNew.permit.round) : 'no send');
+    check('S40 旧钱包 w0 从未入场(被拒), 其它两个正常钱包已入场', !sim.world.joined.has(lc(w0.address) + ':0:1') && sim.world.joined.has(lc(w1.address) + ':0:1') && sim.world.joined.has(lc(w2.address) + ':0:1'),
+      JSON.stringify({ w0: sim.world.joined.has(lc(w0.address) + ':0:1'), w1: sim.world.joined.has(lc(w1.address) + ':0:1'), w2: sim.world.joined.has(lc(w2.address) + ':0:1') }));
+    const parentA = sim.world.acct(parent.address);
+    check('S40 母账户下发 20 USDT 给新钱包', parentUsdt0 - BigInt(parentA.usdt) === parseUnits('20', 18), String(parentUsdt0 - BigInt(parentA.usdt)));
+    check('S40 新钱包入账: USDT 20 − 门票 10 = 10; BNB 只下发最小运营 gas 0.01(仿真链不扣 gas 费, 精确等于下发额)', newAddr && BigInt(sim.world.acct(newAddr).usdt) === parseUnits('10', 18) && BigInt(sim.world.acct(newAddr).bnb) === parseEther('0.01'), newAddr ? JSON.stringify({ usdt: String(sim.world.acct(newAddr).usdt), bnb: String(sim.world.acct(newAddr).bnb) }) : 'n/a');
+    check('S40 旧钱包 w0 资产保留(未被转走/未归集), 仅消耗过 gas', BigInt(sim.world.acct(w0.address).usdt) === parseUnits('1000', 18) && BigInt(sim.world.acct(w0.address).bnb) > parseEther('0.9'));
+    const wl = sim.wadmin(['list']);
+    let listed = [];
+    try { listed = JSON.parse(wl.stdout.trim().split('\n').pop()); } catch (e) { listed = []; }
+    check('S40 wallets.json 已登记新钱包(共 5 条, 新钱包在列表中)', wl.code === 0 && listed.length === 5 && listed.some(x => String(x.address).toLowerCase() === newAddr), 'listed=' + listed.length);
+    check('S40 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 150000);
+
+scenario('S41 节点静默失败: (A) 返回 hash 无回执被丢弃 → 检测/冷却切换/同 nonce 重发; (B) 回执隐藏但已上链 → 不重发; (C) 状态滞后 → 交叉核验切换', async () => {
+  // ---- A: silentDrop(返回 hash 但交易被丢弃, 链上无回执, nonce 不推进) ----
+  {
+    const sim = new Sim('S41a');
+    try {
+      const n1 = await sim.addNode({ name: 'n1' });
+      const n2 = await sim.addNode({ name: 'n2', profile: 'blackhole' });
+      await sim.addPermitApi();
+      const [w0] = sim.addWallets(1);
+      sim.world.setAllowance(w0.address, ADDR.QUEUE, (1n << 256n) - 1n);
+      openRoom0(sim.world, { count: 10, round: 1 });   // 先在抢位区间外, 等节点绑定完成
+      sim.writeFiles();
+      sim.start('run');
+      check('S41a 启动完成(启动摘要输出)', await sim.waitLog(/\[v1\.12\.0\] 多代理调度=/, 15000));
+      await sleep(1200);
+      n1.setProfile('silentDrop'); n2.setProfile('ok');
+      openRoom0(sim.world, { count: 35, round: 1 });   // 进入抢位区间 → 触发入场
+      sim.world.advance(1);
+      check('S41a 静默失败被检测(sendRaw 返回 hash 但链上无回执且 nonce 未推进)', await sim.waitLog(/\[静默失败\] 节点 .* receipt-missing: sendRaw 返回 hash 但链上无回执且 nonce 未推进/, 30000));
+      check('S41a 已按 txHash 核验链上无此交易后, 同 nonce 重发到备用节点', await sim.waitLog(/节点静默失败\(交易被丢弃\) → 已按 txHash 核验链上无此交易，用同 nonce=0 重发到备用节点/, 10000));
+      const en = await sim.waitSend(s => s.fn === 'enterQueueWithPermit' && lc(s.to) === lc(ADDR.QUEUE), 25000, 'entry via n2 after silent drop');
+      check('S41a 切换备用节点后入场成功, 链上仅 1 笔入场交易(无重复广播)', !!en && sim.v9Sends().length === 1 && sim.world.joined.has(lc(w0.address) + ':0:1'), 'sends=' + sim.v9Sends().length);
+      check('S41a n1 收到 silentDrop 广播(未落链), 成功日志出现', (n1.stats.silentDropped || 0) >= 1 && await sim.waitLog(/V9 许可入场\(当前 35 人, 轮次 1\) 成功!/, 10000));
+      check('S41a 备用节点 n2 承接了重发交易', n2.stats.requests > 0 && /已切换节点/.test(sim.text()));
+      check('S41a 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+    } finally { await sim.stop(); }
+  }
+  // ---- B: silentHiddenReceipt(交易已真实上链, 但该节点查不到回执) ----
+  {
+    const sim = new Sim('S41b');
+    try {
+      const n1 = await sim.addNode({ name: 'n1' });
+      const n2 = await sim.addNode({ name: 'n2', profile: 'blackhole' });
+      await sim.addPermitApi();
+      const [w0] = sim.addWallets(1);
+      sim.world.setAllowance(w0.address, ADDR.QUEUE, (1n << 256n) - 1n);
+      openRoom0(sim.world, { count: 10, round: 1 });
+      sim.writeFiles();
+      sim.start('run');
+      check('S41b 启动完成(启动摘要输出)', await sim.waitLog(/\[v1\.12\.0\] 多代理调度=/, 15000));
+      await sleep(1200);
+      n1.setProfile('silentHiddenReceipt'); n2.setProfile('ok');
+      openRoom0(sim.world, { count: 35, round: 1 });
+      sim.world.advance(1);
+      check('S41b 静默失败被检测(tx.wait 超时但链上已确认: nonce 已推进)', await sim.waitLog(/\[静默失败\] 节点 .* receipt-missing: tx\.wait 超时但链上已确认\(nonce 已推进\/回执被节点隐藏\)/, 30000));
+      check('S41b 换节点按 txHash 核验确认成功, 绝不重发', await sim.waitLog(/已确认\(按 txHash 换节点核验\)/, 15000));
+      await sleep(1500); sim.world.advance(2); await sleep(1000);
+      check('S41b 链上仅 1 笔入场交易(没有因超时重复广播/双花)', sim.v9Sends().length === 1 && sim.world.stats.sends.filter(s => s.fn === 'enterQueueWithPermit').length === 1 && sim.world.joined.has(lc(w0.address) + ':0:1'), 'sends=' + sim.v9Sends().length);
+      check('S41b 未出现同 nonce 重发日志', !/节点静默失败\(交易被丢弃\)|重发到备用节点/.test(sim.text()));
+      check('S41b 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+    } finally { await sim.stop(); }
+  }
+  // ---- C: staleState(节点块高/expectedRound 读取滞后) ----
+  {
+    const sim = new Sim('S41c');
+    try {
+      const n1 = await sim.addNode({ name: 'n1', profile: 'staleState' });
+      const n2 = await sim.addNode({ name: 'n2' });
+      await sim.addPermitApi();
+      sim.addWallets(1);
+      openRoom0(sim.world, { count: 35, round: 1 });
+      sim.writeFiles();
+      sim.start('run');
+      const stale = await sim.waitLog(/\[静默失败\] 节点 .* state-stale: expectedRound (?:与第二节点不一致且块高落后|与主节点不一致且块高落后)/, 20000);
+      check('S41c 交叉核验发现 expectedRound 读取滞后(块高落后) → 记静默失败并降权冷却', stale);
+      const laggingPrimary = /state-stale: expectedRound 与第二节点不一致且块高落后/.test(sim.text());
+      const switched = laggingPrimary ? await sim.waitLog(/已切换节点/, 15000) : true;
+      check('S41c 滞后节点被降权: 主节点滞后 → 已切换节点; 备用节点滞后 → 健康主节点保持', switched);
+      const en = await sim.waitV9Send(25000);
+      check('S41c 切换后按正确的 expectedRound=1 取得许可并入场(未使用滞后的 round=0)', !!en && en.permit.round === '1', en ? JSON.stringify(en.permit) : 'none');
+      check('S41c 链上仅 1 笔入场交易', sim.v9Sends().length === 1, 'sends=' + sim.v9Sends().length);
+      check('S41c 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+    } finally { await sim.stop(); }
+  }
+}, 180000);
+
+scenario('S42 Gas 节省: allowance 足够跳过重复 approve / 预检失败零广播 / 动态 gasPrice 受上限约束 / 统计与异常告警', async () => {
+  const sim = new Sim('S42');
+  try {
+    await sim.addNode({});
+    await sim.addPermitApi();
+    const [w0] = sim.addWallets(1, { bnb: 1, usdt: 1000 });
+    sim.world.setAllowance(w0.address, ADDR.QUEUE, (1n << 256n) - 1n);   // 授权已足够
+    openRoom0(sim.world, { count: 35, round: 1 });
+    sim.writeFiles({ GAS_GWEI: null, GAS_MAX_GWEI: 0.5, GAS_MULT: 1.25 });
+    sim.start('run', { FTS_GAS_DAILY_ALERT_WEI: '1' });   // 阈值 1 wei → 第一笔即触发异常消耗告警(测试用)
+    const en = await sim.waitV9Send(20000);
+    check('S42 allowance 足够 → 跳过重复 approve(零 approve 交易)', !!en && sim.sends('approve').length === 0, 'approve=' + sim.sends('approve').length);
+    check('S42 动态 gasPrice = min(链上价×系数, 上限): 链上 1gwei×1.25 → 被 GAS_MAX_GWEI=0.5 封顶', !!en && en.gasPrice === parseUnits('0.5', 'gwei').toString(), en && en.gasPrice);
+    check('S42 成功日志出现', await sim.waitLog(/V9 许可入场\(当前 35 人, 轮次 1\) 成功!/, 10000));
+    check('S42 每日 gas 统计落盘(gas-stats.json 含该钱包)', await (async () => { for (let i = 0; i < 20; i++) { try { const f = path.join(sim.dir, 'gas-stats.json'); if (fs.existsSync(f)) { const j = JSON.parse(fs.readFileSync(f, 'utf8')); const day = Object.keys(j.days || {})[0]; return !!(day && j.days[day].wallets && j.days[day].wallets[lc(w0.address)] && BigInt(j.days[day].wallets[lc(w0.address)].gasWei) > 0n); } } catch (e) { } await sleep(200); } return false; })());
+    check('S42 异常 gas 消耗告警([GAS-ALERT] 达到日阈值)', await sim.waitLog(/\[GAS-ALERT\] 异常 gas 消耗\(daily-limit-exceeded\)/, 10000));
+    // 第二轮: 钱包已在本轮(预置 joined), 预检 estimateGas 必然 revert already joined → 零广播(不白烧 gas)
+    const sendsBefore = sim.world.stats.sends.length;
+    sim.world.joined.add(lc(w0.address) + ':0:2');
+    openRoom0(sim.world, { count: 36, round: 2 });
+    sim.world.advance(1);
+    check('S42 预检失败(业务终态 already joined) → 不广播交易(零新增 send)', await sim.waitLog(/预检未通过\(业务状态，正常\)/, 15000));
+    await sleep(800);
+    check('S42 预检失败后链上无新增交易(不白烧 gas)', sim.world.stats.sends.length === sendsBefore, `${sendsBefore} -> ${sim.world.stats.sends.length}`);
+    check('S42 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+scenario('S43 资源不足提醒(throttle): P×C<W 告警含 P/W/C/缺口 + 自动排队节流 + 代理被封后动态重估', async () => {
+  const sim = new Sim('S43');
+  try {
+    await sim.addNode({});
+    const api = await sim.addPermitApi();
+    const px = await sim.addProxy({ name: 'px' });
+    const [w0, w1] = sim.addWallets(2);
+    openRoom0(sim.world, { count: 35, round: 1 });
+    sim.writeFiles({ PROXY_POOL: [{ url: px.url, type: 'datacenter' }], PROXY_CAPACITY_C: 1, PROXY_WINDOW_MS: 3000, CAPACITY_POLICY: 'throttle' });
+    sim.start('run');
+    check('S43 启动即告警: P=1 W=2 C=1 缺口/建议/风险齐全', await sim.waitLog(/\[ALERT\]\[CAPACITY\] 资源不足: 可用代理 P=1, 活跃钱包 W=2, 每代理安全容量 C=1 -> 承载上限 1 < 需求 2; 缺口 1 个发证位\(需再补 1 个代理 或 减少 1 个钱包\); 已按策略自动排队节流/, 20000));
+    check('S43 throttle 策略: 超出容量的钱包排队等待(不强行发证)', await sim.waitLog(/\[CAPACITY\] 代理容量不足: 该钱包排队等待 \(P=1 C=1 W=2; 策略=throttle\)/, 15000));
+    const en = await sim.waitV9Send(20000);
+    check('S43 只有被放行的 1 个钱包入场', !!en && sim.v9Sends().length === 1 && en.from === lc(w0.address), en && en.from);
+    await sleep(1200); sim.world.advance(1); await sleep(1200);
+    check('S43 排队钱包在 throttle 下未发证(窗口内许可数=1)', api.stats.permits === 1 && sim.v9Sends().length === 1, JSON.stringify({ permits: api.stats.permits, sends: sim.v9Sends().length }));
+    // 告警落盘 logs/alerts.jsonl
+    let alerts = [];
+    try { alerts = fs.readFileSync(path.join(sim.dir, 'logs', 'alerts.jsonl'), 'utf8').trim().split(/\r?\n/).map(l => JSON.parse(l)); } catch (e) { alerts = []; }
+    check('S43 告警写入 logs/alerts.jsonl(含 P/W/C/gap/policy)', alerts.length >= 1 && alerts[0].type === 'capacity' && alerts[0].P === 1 && alerts[0].W === 2 && alerts[0].C === 1 && alerts[0].gapSlots === 1 && alerts[0].action === 'throttle', JSON.stringify(alerts[0] || {}).slice(0, 200));
+    // 动态重估: 等时间窗滑过让钱包能再次申请许可 → 唯一代理被封 → P=0 → 再次告警(缺口扩大)
+    await sleep(3300);
+    px.setMode('nginx403');
+    openRoom0(sim.world, { count: 35, round: 2 });
+    sim.world.advance(1);
+    check('S43 代理返回 nginx 裸 403 → IP 封禁归因', await sim.waitLog(/\[归因\] IP 封禁\(高置信度\)/, 15000));
+    check('S43 代理被封后重新评估并再次告警: 可用代理 P=0', await sim.waitLog(/\[ALERT\]\[CAPACITY\] 资源不足: 可用代理 P=0, 活跃钱包 W=2, 每代理安全容量 C=1/, 20000));
+    check('S43 告警含触发原因(proxy-banned)', /触发: proxy-banned/.test(sim.text()));
+    check('S43 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+scenario('S44 资源不足策略: block 阻止启动(exit 31, 零交易); warn 仅告警继续(窗口内仍不超额)', async () => {
+  // ---- block ----
+  {
+    const sim = new Sim('S44a');
+    try {
+      await sim.addNode({});
+      await sim.addPermitApi();
+      const px = await sim.addProxy({ name: 'px' });
+      sim.addWallets(2);
+      openRoom0(sim.world, { count: 35, round: 1 });
+      sim.writeFiles({ PROXY_POOL: [{ url: px.url }], PROXY_CAPACITY_C: 1, PROXY_WINDOW_MS: 60000, CAPACITY_POLICY: 'block' });
+      sim.start('run');
+      const ex = await sim.waitExit(20000);
+      check('S44a CAPACITY_POLICY=block 且资源不足 → 阻止启动(exit 31)', !!ex && ex.code === 31, ex ? ('exit ' + ex.code) : '未退出');
+      check('S44a 阻止启动时输出明确告警(P/W/C/缺口/确认方式)', /\[CAPACITY\] 资源不足，按策略阻止启动 \(CAPACITY_POLICY=block\)/.test(sim.text()) && /CAPACITY_ACK=true/.test(sim.text()));
+      check('S44a 阻止启动 → 零交易/零许可请求', sim.world.stats.sends.length === 0 && sim.permitApi.stats.requests.length === 0, JSON.stringify({ sends: sim.world.stats.sends.length, req: sim.permitApi.stats.requests.length }));
+    } finally { await sim.stop(); }
+  }
+  // ---- warn ----
+  {
+    const sim = new Sim('S44b');
+    try {
+      await sim.addNode({});
+      const api = await sim.addPermitApi();
+      const px = await sim.addProxy({ name: 'px' });
+      sim.addWallets(2);
+      openRoom0(sim.world, { count: 35, round: 1 });
+      sim.writeFiles({ PROXY_POOL: [{ url: px.url }], PROXY_CAPACITY_C: 1, PROXY_WINDOW_MS: 3000, CAPACITY_POLICY: 'warn' });
+      sim.start('run');
+      check('S44b warn 策略: 告警但继续运行', await sim.waitLog(/\[ALERT\]\[CAPACITY\] 资源不足: 可用代理 P=1, 活跃钱包 W=2, 每代理安全容量 C=1.*继续运行将导致排队\/冷却\/CAPTCHA 风险上升/, 20000));
+      const en = await sim.waitV9Send(20000);
+      check('S44b 告警后首个钱包正常入场', !!en);
+      check('S44b 调度器不强行超额: 窗口内第二个钱包排队(许可数=1)', await sim.waitLog(/\[代理调度\] 可用代理时间窗发证容量已满/, 12000) && api.stats.permits === 1 && sim.v9Sends().length === 1, JSON.stringify({ permits: api.stats.permits, sends: sim.v9Sends().length }));
+      await sleep(3200);
+      sim.world.advance(1);
+      const en2 = await sim.waitSend(() => sim.v9Sends().length >= 2, 20000, 'second wallet after window');
+      check('S44b 窗口滑过后第二个钱包入场(排队错峰, 无超额)', !!en2 && sim.v9Sends().length === 2 && api.stats.permits === 2, JSON.stringify({ permits: api.stats.permits, sends: sim.v9Sends().length }));
+      check('S44b 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+    } finally { await sim.stop(); }
+  }
+}, 120000);
+
+scenario('S45 日终归集(core.js sweep): 先代币后 BNB 预留 gas / 精确余额 / 灰尘跳过 / 白名单与母账户永不被归集 / 非托管钱包不动', async () => {
+  const sim = new Sim('S45');
+  try {
+    await sim.addNode({});
+    const parent = ethers.Wallet.createRandom();
+    const w1 = ethers.Wallet.createRandom();   // 托管工作钱包(有余额): USDT+FTS+FSTAR+BNB
+    const w2 = ethers.Wallet.createRandom();   // 普通账号(非托管): 不归集
+    const w3 = ethers.Wallet.createRandom();   // 托管工作钱包(只剩灰尘/不够 gas): 标记 empty
+    const w4 = ethers.Wallet.createRandom();   // 托管但在白名单内: 受保护不归集
+    sim.world.fund(parent.address, { bnb: 5, usdt: 1000, fts: 0, fstar: 0 });
+    sim.world.fund(w1.address, { bnb: 0.05, usdt: 30, fts: 100, fstar: 50 });
+    sim.world.fund(w2.address, { bnb: 0.02, usdt: 0, fts: 0, fstar: 0 });
+    sim.world.fund(w3.address, { bnb: 1000000000n, usdt: 0, fts: '0.001', fstar: 0 });
+    sim.world.fund(w4.address, { bnb: 0.03, usdt: 7, fts: 0, fstar: 0 });
+    const rec = (w, extra) => Object.assign({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey.slice(2), REFERRER: ADDR.ZERO }, extra || {});
+    sim.writeFiles({
+      SWEEP_ENABLED: true, SWEEP_ACCOUNT: parent.address, WALLET_PARENT_ACCOUNT: parent.address,
+      SWEEP_WHITELIST: [parent.address, w4.address],
+      SWEEP_TOKENS: ['USDT', 'FTS', 'FSTAR'],
+      SWEEP_DUST: { USDT: '0.0001', FTS: '0.01', FSTAR: '0.01' },
+    }, { rawWallets: { wallets: [
+      rec(parent, { ROLE: 'list', SNIPE_MIN_COUNT: 999, SNIPE_MAX_COUNT: 1000 }),
+      rec(w1, { MANAGED: true, ORIGIN: 'auto-created' }),
+      rec(w2, {}),
+      rec(w3, { ORIGIN: 'auto-created' }),
+      rec(w4, { MANAGED: true }),
+    ] } });
+    sim.start('sweep');
+    const ex = await sim.waitExit(60000);
+    check('S45 core.js sweep 正常退出(exit 0)', !!ex && ex.code === 0, ex ? ('exit ' + ex.code) : '未退出');
+    check('S45 只把托管工作钱包列入归集(2 个), 受保护账户=2 个永不被归集', await sim.waitLog(new RegExp('\\[归集\\] 触发=manual 目标=' + parent.address + ' 工作钱包=2 个; 受保护账户\\(列表/母账户/主账户\\)=2 个'), 5000));
+    const sw = sim.world.stats.sends.filter(s => lc(s.from) === lc(w1.address));
+    const order = sw.map(s => lc(s.to) === lc(parent.address) ? 'BNB' : (lc(s.to) === lc(ADDR.USDT) ? 'USDT' : (lc(s.to) === lc(ADDR.FSTAR_FTS) ? 'FTS' : (lc(s.to) === lc(ADDR.FSTAR_TOKEN) ? 'FSTAR' : lc(s.to)))));
+    check('S45 归集顺序: 先代币(USDT→FTS→FSTAR) 后原生 BNB, 共 4 笔', order.join(',') === 'USDT,FTS,FSTAR,BNB', order.join(','));
+    check('S45 代币按精确余额全额归集', /\[归集\] USDT 已归集 30000000000000000000 →/.test(sim.text()) && /\[归集\] FTS 已归集 100000000000000000000 →/.test(sim.text()) && /\[归集\] FSTAR 已归集 50000000000000000000 →/.test(sim.text()));
+    const pa = sim.world.acct(parent.address), a1 = sim.world.acct(w1.address), a2 = sim.world.acct(w2.address), a3 = sim.world.acct(w3.address), a4 = sim.world.acct(w4.address);
+    check('S45 归集后工作钱包代币清零, 母账户收到全部代币(30 USDT / 100 FTS / 50 FSTAR)', BigInt(a1.usdt) === 0n && BigInt(a1.fts) === 0n && BigInt(a1.fstar) === 0n && BigInt(pa.usdt) === parseUnits('1030', 18) && BigInt(pa.fts) === parseUnits('100', 18) && BigInt(pa.fstar) === parseUnits('50', 18), JSON.stringify({ u: String(a1.usdt), f: String(a1.fts), s: String(a1.fstar) }));
+    const pDelta = BigInt(pa.bnb) - parseEther('5');
+    check('S45 BNB 按精确余额−gas 预留归集(母账户增量 ≈ 余额减去 1.3×gas, 预留充足)', pDelta > parseEther('0.045') && pDelta < parseEther('0.05'), String(pDelta));
+    check('S45 归集后工作钱包只剩预留 gas 零头(>0 且 < 0.00001 BNB, 未被榨干)', BigInt(a1.bnb) > 0n && BigInt(a1.bnb) < parseEther('0.00001'), String(a1.bnb));
+    check('S45 灰尘钱包 w3: FTS 低于阈值跳过(dust), 标记 empty', /\[归集\] 跳过 FTS: dust/.test(sim.text()) && /\[归集\] 完成: empty 归集 0 笔\[-\], 跳过 4 项; 钱包标记 空\(empty\) 待回收/.test(sim.text()));
+    check('S45 非托管钱包 w2 与白名单钱包 w4 分文未动', BigInt(a2.bnb) === parseEther('0.02') && BigInt(a2.usdt) === 0n && BigInt(a4.bnb) === parseEther('0.03') && BigInt(a4.usdt) === parseUnits('7', 18));
+    check('S45 母账户/受保护账户从未发起任何归集交易, w2/w3/w4 也没有发出交易', sim.world.stats.sends.every(s => lc(s.from) === lc(w1.address)) && sim.world.stats.sends.length === 4, 'sends=' + sim.world.stats.sends.length);
+    check('S45 结束汇总: 2/2 个钱包成功, 共 4 笔归集', /\[归集\] 结束\(触发=manual\): 2\/2 个钱包成功, 共 4 笔归集/.test(sim.text()));
+    // wallets.json 状态回写: swept / empty(通过 wadmin count 重新解密验证文件可用)
+    const wl = sim.wadmin(['count']);
+    check('S45 归集后 wallets.json 仍可读(5 个钱包)', wl.code === 0 && wl.stdout.trim() === '5', wl.out.trim().slice(0, 120));
+    check('S45 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+
 // ---------------- 主入口 ----------------
 (async () => {
   const args = process.argv.slice(2);
   const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
   const v9Only = args.includes('--v9');
+  const opsOnly = args.includes('--ops');
   const V9_SCENARIOS = new Set(['S23', 'S24', 'S25', 'S26', 'S27', 'S28', 'S29', 'S30']);
+  const OPS_SCENARIOS = new Set(['S38', 'S39', 'S40', 'S41', 'S42', 'S43', 'S44', 'S45']);
   const selected = scenarios.filter(s => {
     const id = s.name.split(' ')[0];
     if (only && id !== only) return false;
     if (v9Only && !V9_SCENARIOS.has(id)) return false;
+    if (opsOnly && !OPS_SCENARIOS.has(id)) return false;
     return true;
   });
   if (args.includes('--list')) { selected.forEach(s => console.log(s.name)); return; }

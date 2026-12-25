@@ -15,6 +15,7 @@ import { launchBrowser } from './browser/launcher.mjs';
 import { ensureManagedBrowser, extractZipBuffer, getChromeForTestingInfo, resolveSystemBrowser, downloadFile } from './browser/installer.mjs';
 import { buildEnvironmentInitScript } from './environment/profiles.mjs';
 import { parseCaptchaDetails } from './captcha/parse.mjs';
+import * as OPS from './ops/index.mjs';
 
 const CAPTCHA_MODES = new Set(['manual', 'local-command', 'external', 'disabled']);
 const EXTENSION_MODES = new Set(['auto', 'on', 'off']);
@@ -62,7 +63,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : 'manual';
   const out = {
     root,
-    version: String(raw.version || '1.11.0'),
+    version: String(raw.version || '1.12.0'),
     gameUrl: String(raw.gameUrl || 'https://fatris.fans/dapp/game'),
     permitApiBase: String(raw.permitApiBase || 'https://fatris.fans/api/entry-permit').replace(/\/+$/, ''),
     fstarGameUrl: String(raw.fstarGameUrl || 'https://fatris.fans/fstar/'),
@@ -396,11 +397,46 @@ function pageTransportFor(acct) {
 }
 
 /**
+ * v1.12.0: 经指定代理出口（HTTP/HTTPS/SOCKS5）的许可 API 传输层。
+ * 代理网络失败时：默认降级直连并告警（fallbackDirect），严格模式直接抛错停止（不泄露直连）。
+ */
+function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 30000, strict = false, fallbackDirect = true, headersBuilder = null, logger = null }) {
+  const base = String(baseUrl).replace(/\/+$/, '');
+  return {
+    kind: 'proxy',
+    async request({ path: requestPath, body, token = null }) {
+      const headers = headersBuilder ? headersBuilder({ path: requestPath, body, token }) : buildMinimalHeaders({ token });
+      const payload = JSON.stringify(body ?? {});
+      try {
+        const r = await OPS.requestViaProxy({ proxyUrl, url: `${base}${requestPath}`, method: 'POST', headers, body: payload, timeoutMs });
+        let parsed = r.text;
+        try { parsed = r.text ? JSON.parse(r.text) : {}; } catch { /* keep raw text for diagnostics */ }
+        return { status: r.status, body: parsed };
+      } catch (err) {
+        if (strict || !fallbackDirect) {
+          throw new FatrisError('PROXY_NETWORK_ERROR', `代理请求失败（严格模式，不降级直连）：${String(err?.message || err).slice(0, 160)}`, { cause: err, retryable: true });
+        }
+        logger?.warn?.('proxy_failed_direct_fallback', '代理请求失败，按默认策略降级直连并告警', { errorCode: err?.code || 'PROXY_ERROR', detail: String(err?.message || err).slice(0, 120) });
+        try {
+          const resp = await fetch(`${base}${requestPath}`, { method: 'POST', headers, body: payload, signal: AbortSignal.timeout(timeoutMs) });
+          const text = await resp.text();
+          let parsed = text;
+          try { parsed = text ? JSON.parse(text) : {}; } catch { /* keep raw text */ }
+          return { status: resp.status, body: parsed };
+        } catch (e2) {
+          throw new FatrisError('PERMIT_NETWORK_ERROR', `许可服务网络错误：${e2.message}`, { cause: e2, retryable: true });
+        }
+      }
+    },
+  };
+}
+
+/**
  * Acquire one V9 entry permit through the official API, using the managed browser page context
  * (or CDP-only/Node minimal-header fallback when browser automation is unavailable).
  * Returns normalized { permit:{player,room,round,expiry,nonce}, signature }.
  */
-export async function acquirePermit({ profile = 'v9', address, privateKey, room, expectedRound } = {}) {
+export async function acquirePermit({ profile = 'v9', address, privateKey, room, expectedRound, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = true } = {}) {
   if (!ctx) throw new FatrisError('V9_NOT_CONFIGURED', 'V9/FStar 许可引擎尚未配置');
   const profileId = String(profile || 'v9').toLowerCase();
   const star = ctx.profiles[profileId];
@@ -421,9 +457,18 @@ export async function acquirePermit({ profile = 'v9', address, privateKey, room,
   }
   const delay = deterministicDelay(`${profileId}|${walletKey}`, roomNumber, exp);
   if (delay > 0) await sleep(delay);
-  if (ctx.browser.auto) await ensureAccountPage(acct);
+  if (ctx.browser.auto && !proxyUrl) await ensureAccountPage(acct);
   let transport;
-  if (acct.page) transport = pageTransportFor(acct);
+  if (proxyUrl) transport = createProxiedTransport({
+    baseUrl: star.apiBase,
+    proxyUrl,
+    timeoutMs: 30000,
+    strict: Boolean(proxyStrict),
+    fallbackDirect: proxyFallbackDirect !== false,
+    headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
+    logger: ctx.logger,
+  });
+  else if (acct.page) transport = pageTransportFor(acct);
   else transport = createNodeTransport({
     baseUrl: star.apiBase,
     fetchImpl: fetch,
@@ -518,13 +563,19 @@ export const _test = {
   parseCaptchaDetails,
   validatePermit,
   deterministicDelay: (...args) => deterministicDelay(...args),
+  createProxiedTransport,
 };
+
+/** v1.12.0: 运维调度模块（多代理池 / 归因 / 亲和 / 容量 / 静默失败 / 归集 / Gas）。 */
+export const ops = OPS;
+export { OPS };
 
 globalThis.__FTSV9 = {
   configure,
   acquirePermit,
   getStatus,
   close,
+  ops: OPS,
   _test,
 };
 

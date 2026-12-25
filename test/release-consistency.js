@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 发行一致性检查（v1.11.0）
+ * 发行一致性检查（v1.12.0）
  *
  * 保证"源代码、发行版、README、文档"对得上：
  *   - VERSION / README / RELEASE_NOTES / docs / core.js / v9 / 扩展 manifest 的版本号一致
@@ -11,7 +11,9 @@
  *     DAILY/FSTAR_DAILY_ENTRY_LIMIT_ENABLED=false、SITE_DISCOVERY=true 等）
  *   - v1.11.0 关键能力标记在源码/模板/更新脚本里确实存在（自动加密、wadmin、推荐人三级解析、FStar 领取、
  *     无限授权、登录竞态重试、并行入场、站点探测、验证码自动求解、Node 自动安装）
- *   - 发版工作流走 tag 触发、跑全量测试（22 项）、使用统一的 RELEASE_NOTES.md
+ *   - v1.12.0 关键能力标记（多代理池/封禁归因/自动建钱包/日终归集/静默失败/Gas 统计/资源提醒）与配置默认值
+ *   - 版本一致：VERSION = package.json.version = extension/manifest.json.version（工作流里有独立校验步骤）
+ *   - 发版工作流走 tag 触发、跑全量测试（24 项，含 ops-modules 与 ops-sim-e2e）、使用统一的 RELEASE_NOTES.md
  *
  * 用法: node test/release-consistency.js   （需先执行 python build/build.py）
  */
@@ -19,7 +21,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const ROOT = path.dirname(__dirname);
-const VER = '1.11.0';
+const VER = '1.12.0';
 
 let bad = 0;
 function check(name, cond, detail) {
@@ -30,8 +32,12 @@ const read = p => fs.readFileSync(path.join(ROOT, p), 'utf8').replace(/^\uFEFF/,
 const exists = p => fs.existsSync(path.join(ROOT, p));
 const sha = p => crypto.createHash('sha256').update(fs.readFileSync(path.join(ROOT, p))).digest('hex');
 
+const v9src_early = read('src/v9.js');
 console.log('--- 版本号 ---');
 check('VERSION = ' + VER, read('VERSION').trim() === VER, read('VERSION').trim());
+check('package.json 存在且 version = ' + VER, exists('package.json') && JSON.parse(read('package.json')).version === VER, exists('package.json') ? JSON.parse(read('package.json')).version : '缺失');
+check('extension/manifest.json version 与 package.json.version 一致', exists('package.json') && JSON.parse(read('extension/manifest.json')).version === JSON.parse(read('package.json')).version);
+check('.gitignore 不再忽略根 package.json', !/^\/package\.json\s*$/m.test(read('.gitignore')));
 check('README 标注当前版本 v' + VER, read('README.md').includes('当前版本：v' + VER));
 check('RELEASE_NOTES.md 标题为 v' + VER, read('RELEASE_NOTES.md').startsWith('# v' + VER));
 check('docs/TEST-REPORT.md 标题为 v' + VER, read('docs/TEST-REPORT.md').startsWith('# 测试报告 v' + VER));
@@ -65,6 +71,22 @@ check('V9 与 FStar 并行入场', core.includes('await Promise.all([runV9, runF
 check('站点自动探测双币合约 / 许可 API / 许可方式', core.includes('function discoverSiteConfig(') && core.includes('function extractDerivedAndPermitInfo') && core.includes('SITE_DISCOVERY') && core.includes('permitMethods') && core.includes('FSTAR_QUEUE_ADDR') && core.includes('VITE_LOTTERY_QUEUE'));
 check('验证码只有一个开关 CAPTCHA_AUTO_SOLVE', core.includes('CAPTCHA_AUTO_SOLVE') && !core.includes('CAPTCHA_COMMAND'));
 check('core.js 不再有 2.2-v8 引擎版本号', !core.includes("'2.2-v8'"));
+
+console.log('\n--- v1.12.0 源码能力标记（core.js） ---');
+check('多代理池/调度闸门/经代理许可', ['function opsInit', 'function permitGate', 'function acquirePermitViaOps', 'function recordPermitEvidence', 'function processAttribution', 'function proxyLabelOf', 'tryAcquirePermit', 'proxyStrict: CFG.PROXY_STRICT'].every(x => core.includes(x)));
+check('封禁归因接线（nginx 403 / 多钱包恢复 / 钱包受限 / CAPTCHA 只冷却）', core.includes('markBanned(base.proxyId') && core.includes('handleWalletBanVerdict') && core.includes('onCaptcha(base.proxyId)') && core.includes('不判为钱包封禁') && core.includes('quarantined'));
+check('新钱包自动创建 + 最小运营资金', ['function createAndFundWorkingWallet', 'ethers.Wallet.createRandom()', "ORIGIN: 'auto-created'", 'WALLET_FUND_BNB', 'WALLET_FUND_USDT', '已下发最小运营 BNB gas', '已下发必要门票资金'].every(x => core.includes(x)));
+check('日终归集（先代币后 BNB / 预留 gas / 仅托管工作钱包 / 受保护账户）', ['function sweepAllWallets', 'function cmdSweep', 'function startSweepScheduler', 'function makeSweepChain', 'function isManagedWorkingWallet', 'function sweepDustWeiMap', 'SWEEP_GAS_RESERVE_PCT', '其资产永不被归集'].every(x => core.includes(x)));
+check('节点静默失败检测 / 发出后核验 / 对账 / 交叉核验', ['function markNodeSilent', 'function readConsensus', 'function verifyTxOnChain', 'function reconcileAfterConfirmTimeout', 'function refreshOptContract', 'function recordTxGas', 'SILENT_KINDS.STATE_STALE'].every(x => core.includes(x)));
+check('Gas 统计与告警（默认不加速 + 日阈值/尖峰）', core.includes('GAS_ACCELERATE && attempt > 1') && core.includes('function recordTxGas') && core.includes('GAS-ALERT') && core.includes('GAS_STATS_FILE') && core.includes('function saveGasStats'));
+check('资源不足提醒 + 三种策略（warn/throttle/block）', ['function capacitySnapshot', 'function reassessCapacity', 'alerts.jsonl', 'CAPACITY_ACK', 'throttle-queued', 'exitFlush(31)'].every(x => core.includes(x)));
+check('配置项已接线（PROXY_POOL/CAPACITY_POLICY/WALLET_AUTO_CREATE/SWEEP_ENABLED/SILENT_FAIL_DETECT/GAS_ACCELERATE）', ['PROXY_POOL:', 'PROXY_CAPACITY_C:', 'PROXY_STRICT:', 'RPC_REGION_MAP:', 'CAPACITY_POLICY:', 'CAPACITY_ACK:', 'WALLET_AUTO_CREATE:', 'WALLET_PARENT_ACCOUNT:', 'WALLET_FUND_BNB:', 'SWEEP_ENABLED:', 'SWEEP_ACCOUNT:', 'SWEEP_WHITELIST:', 'SWEEP_TOKENS:', 'SWEEP_DUST:', 'SWEEP_TIME:', 'SILENT_FAIL_DETECT:', 'SILENT_FAIL_COOLDOWN_MS:', 'GAS_ACCELERATE:', 'GAS_DAILY_ALERT_WEI:', 'GAS_SPIKE_FACTOR:'].every(x => core.includes(x)));
+check('启动摘要输出 v1.12.0 能力行', core.includes('[v1.12.0] 多代理调度='));
+check('sweep 子命令入口（MODE === \'sweep\'）', core.includes("MODE === 'sweep'"));
+check('ops 模块文件齐全', ['proxy-pool.mjs', 'capacity.mjs', 'attribution.mjs', 'affinity.mjs', 'silent-failure.mjs', 'sweep.mjs', 'gas-policy.mjs', 'proxy-transport.mjs', 'index.mjs'].every(n => exists('src/v9/ops/' + n)));
+check('v9.js 打包了 ops 模块（__FTSV9.ops）', v9src_early.includes('BanAttributor') && v9src_early.includes('SilentFailureTracker') && v9src_early.includes('runWalletSweep') && v9src_early.includes('evaluateCapacity') && v9src_early.includes('requestViaProxy') && v9src_early.includes('ops: ops_exports') && v9src_early.includes('globalThis.__FTSV9'));
+check('运维调度门禁文件存在（ops-modules.test.mjs / ops-sim-e2e.js）', exists('test/ops-modules.test.mjs') && exists('test/ops-sim-e2e.js'));
+check('模板含 --sweep 模式', read('templates/autofts.sh.tpl').includes('--sweep)    MODE="sweep"') && read('templates/autofts.ps1.tpl').includes("$a -eq '--sweep'"));
 
 console.log('\n--- v1.11.0 源码能力标记（V9 引擎 / 更新器） ---');
 const v9src = read('src/v9.js');
@@ -111,6 +133,7 @@ check('README 不再列官方源为依赖来源', !readme.includes('registry.npm
 check('README 说明自动更新默认关闭', readme.includes('默认关闭'));
 check('README 说明 WEB_AUTO_SYNC 默认 false', readme.includes('`WEB_AUTO_SYNC`') && readme.includes('`false`'));
 check('README 含 v1.11.0 关键设置', ['secret.key', 'CAPTCHA_AUTO_SOLVE', 'APPROVE_MODE', 'SITE_DISCOVERY', 'UPDATE_TOKEN_ENC', 'DAILY_ENTRY_LIMIT_ENABLED', 'FSTAR_DAILY_ENTRY_LIMIT_ENABLED', 'autofts-extension-' + VER, '删除单个账号'].every(s => readme.includes(s)));
+check('README 含 v1.12.0 关键设置/命令', ['PROXY_POOL', 'PROXY_CAPACITY_C', 'RPC_REGION_MAP', 'CAPACITY_POLICY', 'WALLET_AUTO_CREATE', 'WALLET_PARENT_ACCOUNT', 'SWEEP_ENABLED', 'SWEEP_GAS_RESERVE_PCT', 'SILENT_FAIL_DETECT', 'GAS_ACCELERATE', 'GAS_DAILY_ALERT_BNB', 'logs/alerts.jsonl', '--sweep', 'ops-sim-e2e', 'v1.12.0'].every(s => readme.includes(s)));
 
 console.log('\n--- 示例配置默认值 ---');
 const cfg = JSON.parse(read('config.example.json'));
@@ -151,10 +174,18 @@ check('FSTAR_GAME_URL 默认官方 FStar 门户', cfg.FSTAR_GAME_URL === 'https:
 check('FTS_TOKEN_ADDR 默认官方 FTS', cfg.FTS_TOKEN_ADDR === '0xe27023ef180541ce8dce4f507c7914b1f59fd96c');
 check('PERMIT_API_BASE 默认官方 V9 许可 API', cfg.PERMIT_API_BASE === 'https://fatris.fans/api/entry-permit');
 check('已移除 CHILD_* 占位设置', !Object.keys(cfg).some(k => k.startsWith('CHILD_')));
+check('v1.12.0: PROXY_POOL 默认空数组（直连单出口）', Array.isArray(cfg.PROXY_POOL) && cfg.PROXY_POOL.length === 0);
+check('v1.12.0: PROXY_CAPACITY_C=6 / PROXY_WINDOW_MS=600000 / 冷却 300000 / 封禁 3600000', cfg.PROXY_CAPACITY_C === 6 && cfg.PROXY_WINDOW_MS === 600000 && cfg.PROXY_COOLDOWN_MS === 300000 && cfg.PROXY_BAN_COOLDOWN_MS === 3600000);
+check('v1.12.0: PROXY_STRICT=false / PROXY_FALLBACK_DIRECT=true / PROXY_ATTRIBUTION=true', cfg.PROXY_STRICT === false && cfg.PROXY_FALLBACK_DIRECT === true && cfg.PROXY_ATTRIBUTION === true);
+check('v1.12.0: CAPACITY_POLICY=warn / CAPACITY_ACK=false / RPC_REGION_MAP={}', cfg.CAPACITY_POLICY === 'warn' && cfg.CAPACITY_ACK === false && cfg.RPC_REGION_MAP && Object.keys(cfg.RPC_REGION_MAP).length === 0);
+check('v1.12.0: WALLET_AUTO_CREATE=false / WALLET_FUND_BNB=0.003 / WALLET_FUND_USDT=10', cfg.WALLET_AUTO_CREATE === false && cfg.WALLET_AUTO_FUND === true && cfg.WALLET_FUND_BNB === 0.003 && cfg.WALLET_FUND_USDT === 10);
+check('v1.12.0: SWEEP_ENABLED=false / SWEEP_TIME=23:55 / SWEEP_GAS_RESERVE_PCT=130 / SWEEP_DUST 含 BNB', cfg.SWEEP_ENABLED === false && cfg.SWEEP_TIME === '23:55' && cfg.SWEEP_GAS_RESERVE_PCT === 130 && cfg.SWEEP_DUST && cfg.SWEEP_DUST.BNB === '0.0001');
+check('v1.12.0: SILENT_FAIL_DETECT=true / SILENT_FAIL_THRESHOLD=2 / SILENT_FAIL_COOLDOWN_MS=60000', cfg.SILENT_FAIL_DETECT === true && cfg.SILENT_FAIL_THRESHOLD === 2 && cfg.SILENT_FAIL_COOLDOWN_MS === 60000);
+check('v1.12.0: GAS_ACCELERATE=false / GAS_DAILY_ALERT_BNB=0.01 / GAS_SPIKE_FACTOR=5', cfg.GAS_ACCELERATE === false && cfg.GAS_DAILY_ALERT_BNB === 0.01 && cfg.GAS_SPIKE_FACTOR === 5);
 
 console.log('\n--- 发行版产物 ---');
 const assets = [
-  'autofts.sh', 'autofts.ps1', 'update.sh', 'update.ps1', 'update.js',
+  'autofts.sh', 'autofts.ps1', 'update.sh', 'update.ps1', 'update.js', 'README.md',
   'autofts-extension-' + VER + '.crx', 'autofts-extension-' + VER + '.zip',
   'extension-id.txt', 'extension-id.json', 'extension-public-key.pem'
 ];
@@ -172,6 +203,9 @@ if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
   check('dist/autofts.sh 内嵌资金字段冻结', dsh.includes('WEB_SYNC_ALLOW_FUNDS_KEYS'));
   check('dist/autofts.sh 内嵌 V9/FStar 许可引擎', dsh.includes('api/fstar-permit') && dsh.includes('enterQueueWithPermit'));
   check('dist/autofts.sh 内嵌 v1.11.0 能力', ['function fstarClaimLoop', 'function cmdWalletAdmin', 'function detectReferrerFor', 'function discoverSiteConfig(', 'CAPTCHA_AUTO_SOLVE', 'AUTO_ENC_VERSION = 2', 'ensure_node_npm'].every(s => dsh.includes(s)));
+  check('dist/autofts.sh 内嵌 v1.12.0 能力', ['function permitGate', 'function sweepAllWallets', 'function verifyTxOnChain', 'function reassessCapacity', 'function readConsensus', 'function createAndFundWorkingWallet', 'recordTxGas', 'WALLET_AUTO_CREATE', '[v1.12.0] 多代理调度=', 'BanAttributor', 'runWalletSweep', 'ops: ops_exports'].every(s => dsh.includes(s)));
+  check('dist/autofts.sh 含 --sweep 模式', dsh.includes('--sweep)    MODE="sweep"'));
+  check('dist/autofts.ps1 含 --sweep 模式', read('dist/autofts.ps1').includes("$a -eq '--sweep'"));
   check('dist/update.js 与 src/update.js 逐字节一致', sha('dist/update.js') === sha('src/update.js'));
   check('dist/update.sh 无残留占位符', !read('dist/update.sh').includes('@@'));
   check('dist/update.ps1 无残留占位符', !read('dist/update.ps1').includes('@@'));
@@ -188,6 +222,8 @@ if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
   }
   const oldExt = fs.readdirSync(path.join(ROOT, 'dist')).filter(n => /^autofts-extension-1\.10\.0\./.test(n));
   check('dist 无旧版 1.10.0 扩展残留', oldExt.length === 0, oldExt.join(','));
+  const oldExt11 = fs.readdirSync(path.join(ROOT, 'dist')).filter(n => /^autofts-extension-1\.11\.0\./.test(n));
+  check('dist 无旧版 1.11.0 扩展残留', oldExt11.length === 0, oldExt11.join(','));
 }
 
 console.log('\n--- 发版工作流 ---');
@@ -198,7 +234,9 @@ check('Release 正文统一用 RELEASE_NOTES.md', wf.includes('--notes-file RELE
 check('同版本可覆盖附件', wf.includes('--clobber'));
 check('用 build.py 生成校验和', wf.includes('python3 build/build.py'));
 check('发版前校验扩展产物', wf.includes('node build/build-extension.mjs --verify'));
-check('发版前跑统一回归入口（含 v9-engine、v9-sim-e2e、update-mock）', wf.includes('node test/run-all.js') && read('test/run-all.js').includes('v9-sim-e2e.js') && read('test/run-all.js').includes('update-mock.js'));
+check('发版前跑统一回归入口（含 v9-engine、v9-sim-e2e、update-mock、ops-modules、ops-sim-e2e）', wf.includes('node test/run-all.js') && ['v9-sim-e2e.js', 'update-mock.js', 'ops-modules.test.mjs', 'ops-sim-e2e.js', 'release-consistency.js'].every(n => read('test/run-all.js').includes(n)));
+check('工作流校验 VERSION / package.json / extension manifest 版本一致', wf.includes('校验版本一致（VERSION / package.json / extension manifest.json）') && wf.includes("readFileSync('package.json','utf8')).version") && wf.includes("readFileSync('extension/manifest.json','utf8')).version"));
+check('工作流回归清单为 24 项', (read('test/run-all.js').match(/\['[a-z0-9.-]+\.(?:js|mjs)', \[/g) || []).length === 24 && wf.includes('全部 24 项'));
 check('Release 附件含扩展 CRX/ZIP 与 ID 元数据', wf.includes('autofts-extension-' + VER + '.crx') && wf.includes('autofts-extension-' + VER + '.zip') && wf.includes('extension-id.json'));
 
 console.log('');

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-export const VERSION = '1.11.0';
+export const VERSION = '1.12.0';
 
 export function nowIso(now = Date.now()) {
   return new Date(now).toISOString();

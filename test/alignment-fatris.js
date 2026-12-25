@@ -152,8 +152,8 @@ check('ROUTER_ABI 含 getAmountsOut(官网 claimWin 报价用)', /const ROUTER_A
 check('APPROVE_MODE 默认 infinite(有无限给无限)', /APPROVE_MODE:[^\n]*?\|\| 'infinite'/.test(core));
 check('SITE_DISCOVERY 默认开启(子母币/市场/许可方式自动探测)', /SITE_DISCOVERY: cfgBool\([^\n]*?, true, 'SITE_DISCOVERY'\)/.test(core));
 // V9/FStar 协议级接线（全部为源码断言，不发交易）
-check('V9 入场先调用 V9ENGINE.acquirePermit(profile=v9)', /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile: 'v9'/.test(core));
-check('FStar 入场调用 V9ENGINE.acquirePermit(profile=fstar)', /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile: 'fstar'/.test(core));
+check('V9 入场经代理闸门/归因封装调用 V9ENGINE.acquirePermit(profile=v9)', /acquirePermitViaOps\(inst, \{ profile: 'v9'/.test(core) && /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile, address: inst\.address/.test(core));
+check('FStar 入场经代理闸门/归因封装调用 V9ENGINE.acquirePermit(profile=fstar)', /acquirePermitViaOps\(inst, \{ profile: 'fstar'/.test(core) && /V9ENGINE\.acquirePermit\(\{[\s\S]{0,160}profile, address: inst\.address/.test(core));
 check('入口只发送 enterQueueWithPermit（不再发送无许可 enterQueue）', (core.match(/method: 'enterQueueWithPermit'/g) || []).length >= 2 && !/method: 'enterQueue'/.test(core));
 check('V9 风险熔断读 circuitTripped 并 fail-closed', core.includes('circuitTripped()') && core.includes('按熔断处理'));
 check('V9 每日场次上限按官网公式(UTC+8 日界 todayRoundsDay===floor((now+8h)/86400) && todayRounds>=dailyRoundLimit)',

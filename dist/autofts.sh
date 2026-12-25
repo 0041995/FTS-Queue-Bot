@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================
-# FTS 多账号自动打金脚本 v1.11.0 - 加固版 (Termux / Linux 通用)
+# FTS 多账号自动打金脚本 v1.12.0 - 加固版 (Termux / Linux 通用)
 # ==============================================================
 set -uo pipefail
 
@@ -10,7 +10,7 @@ export FTS_LAUNCHER=bash
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$WORK_DIR" || exit 1
 ORIG_ARGS=("$@")        # 自动更新后原地重启用
-export FTS_APP_VERSION="1.11.0"
+export FTS_APP_VERSION="1.12.0"
 mkdir -p logs
 # Windows 上用记事本把 json 存成 "UTF-8 带 BOM" 时，JSON.parse 会直接抛错、
 # 整份配置被静默忽略。启动时统一把 BOM 去掉，一劳永逸。
@@ -30,12 +30,13 @@ usage() {
   cat << 'HELP'
 用法: bash autofts.sh [模式]
 
-模式(共 8 个):
+模式(共 9 个):
   --install    仅安装/修复依赖(自动依次尝试多个国内镜像，禁用官方源)，装完退出
   --probe      先探测网页合约，再链上只读探测: 验证合约地址/函数在不在(不需要私钥)
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
+  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -192,6 +193,7 @@ while [ $# -gt 0 ]; do
     --install)  MODE="install" ;;
     --selftest) MODE="selftest" ;;
     --dry-run)  MODE="dry-run" ;;
+    --sweep)    MODE="sweep" ;;
     --run)      MODE="run" ;;
     --init)     DO_INIT=1 ;;
     --update)   MODE="update" ;;
@@ -588,12 +590,14 @@ var init_headers = __esm({
 // src/v9/entry.mjs
 var entry_exports = {};
 __export(entry_exports, {
+  OPS: () => ops_exports,
   _test: () => _test,
   acquirePermit: () => acquirePermit,
   close: () => close,
   configure: () => configure,
   default: () => entry_default,
-  getStatus: () => getStatus
+  getStatus: () => getStatus,
+  ops: () => ops
 });
 module.exports = __toCommonJS(entry_exports);
 var import_node_fs7 = __toESM(require("node:fs"), 1);
@@ -3563,6 +3567,1899 @@ async function ensureManagedBrowser({
   }
 }
 
+// src/v9/ops/index.mjs
+var ops_exports = {};
+__export(ops_exports, {
+  AffinityScheduler: () => AffinityScheduler,
+  BanAttributor: () => BanAttributor,
+  CAPACITY_POLICIES: () => CAPACITY_POLICIES,
+  DEFAULT_NATIVE_GAS_LIMIT: () => DEFAULT_NATIVE_GAS_LIMIT,
+  DEFAULT_PROXY_BAN_COOLDOWN_MS: () => DEFAULT_PROXY_BAN_COOLDOWN_MS,
+  DEFAULT_PROXY_CAPACITY: () => DEFAULT_PROXY_CAPACITY,
+  DEFAULT_PROXY_COOLDOWN_MS: () => DEFAULT_PROXY_COOLDOWN_MS,
+  DEFAULT_PROXY_WINDOW_MS: () => DEFAULT_PROXY_WINDOW_MS,
+  DEFAULT_SWEEP_TOKENS: () => DEFAULT_SWEEP_TOKENS,
+  DEFAULT_TOKEN_GAS_LIMIT: () => DEFAULT_TOKEN_GAS_LIMIT,
+  GWEI: () => GWEI,
+  GasLedger: () => GasLedger,
+  OUTCOME: () => OUTCOME,
+  PROXY_TYPES: () => PROXY_TYPES,
+  PendingTxRegistry: () => PendingTxRegistry,
+  ProxyPool: () => ProxyPool,
+  SILENT_KINDS: () => SILENT_KINDS,
+  SilentFailureTracker: () => SilentFailureTracker,
+  clampGasPrice: () => clampGasPrice,
+  classifyPermitError: () => classifyPermitError,
+  classifyPermitOutcome: () => classifyPermitOutcome,
+  classifyRpcOutcome: () => classifyRpcOutcome,
+  computeEip1559Fees: () => computeEip1559Fees,
+  computeGasLimit: () => computeGasLimit,
+  computeLegacyGasPrice: () => computeLegacyGasPrice,
+  createProxyFetch: () => createProxyFetch,
+  crossCheckRead: () => crossCheckRead,
+  dayKeyCn: () => dayKeyCn,
+  defaultEqual: () => defaultEqual,
+  describeVerdict: () => describeVerdict,
+  evaluateCapacity: () => evaluateCapacity,
+  evaluateGasAlert: () => evaluateGasAlert,
+  formatCapacityAlert: () => formatCapacityAlert,
+  fromWei: () => fromWei,
+  httpConnectTunnel: () => httpConnectTunnel,
+  maskProxyRaw: () => maskProxyRaw,
+  normalizeCapacityPolicy: () => normalizeCapacityPolicy,
+  normalizeProxyEntry: () => normalizeProxyEntry,
+  normalizeReceipt: () => normalizeReceipt,
+  normalizeRpcNode: () => normalizeRpcNode,
+  parseProxyEndpoint: () => parseProxyEndpoint,
+  planNativeStep: () => planNativeStep,
+  planWalletSweep: () => planWalletSweep,
+  proxyIdFor: () => proxyIdFor,
+  reconcilePendingTx: () => reconcilePendingTx,
+  requestViaProxy: () => requestViaProxy,
+  runWalletSweep: () => runWalletSweep,
+  socks5Connect: () => socks5Connect,
+  sweepSafety: () => sweepSafety,
+  toWei: () => toWei,
+  txGasWei: () => txGasWei,
+  verdictKey: () => verdictKey,
+  verifyReceipt: () => verifyReceipt,
+  verifyTransaction: () => verifyTransaction
+});
+
+// src/v9/ops/proxy-pool.mjs
+var import_node_crypto4 = __toESM(require("node:crypto"), 1);
+var DEFAULT_PROXY_CAPACITY = 6;
+var DEFAULT_PROXY_WINDOW_MS = 10 * 60 * 1e3;
+var DEFAULT_PROXY_COOLDOWN_MS = 5 * 60 * 1e3;
+var DEFAULT_PROXY_BAN_COOLDOWN_MS = 60 * 60 * 1e3;
+var PROXY_TYPES = Object.freeze(["residential", "datacenter", "mobile", "unknown"]);
+function maskProxyRaw(raw) {
+  const s = String(raw || "").trim();
+  try {
+    const u = new URL(s);
+    const host = u.hostname + (u.port ? ":" + u.port : "");
+    return `${u.protocol}//${u.username || u.password ? "***@" : ""}${host}`;
+  } catch {
+    return s.replace(/\/\/[^/@]*@/, "//***@").slice(0, 80);
+  }
+}
+function normalizeType(t) {
+  const s = String(t || "").trim().toLowerCase();
+  if (s === "residential" || s === "res" || s === "住宅") return "residential";
+  if (s === "datacenter" || s === "dc" || s === "idc" || s === "机房") return "datacenter";
+  if (s === "mobile" || s === "mobile4g" || s === "移动") return "mobile";
+  return "unknown";
+}
+function proxyIdFor(rawUrl) {
+  let parsed;
+  try {
+    parsed = parseProxyUrl(String(rawUrl));
+  } catch {
+    return null;
+  }
+  return "px_" + import_node_crypto4.default.createHash("sha256").update(`${parsed.protocol}|${parsed.host}|${parsed.port}`).digest("hex").slice(0, 10);
+}
+function normalizeProxyEntry(entry) {
+  if (entry === null || entry === void 0) return null;
+  const isObj = typeof entry === "object";
+  const raw = isObj ? entry.url || entry.proxy || entry.server : entry;
+  if (!raw || !String(raw).trim()) return null;
+  let p;
+  try {
+    p = parseProxyUrl(String(raw).trim());
+  } catch (e) {
+    return { error: e.code || "PROXY_URL_INVALID", label: maskProxyRaw(raw), type: isObj ? normalizeType(entry.type) : "unknown", region: null };
+  }
+  const type = normalizeType(isObj ? entry.type : "");
+  const regionRaw = isObj ? entry.region || entry.geo || "" : "";
+  const region = String(regionRaw || "").trim().toLowerCase() || null;
+  const rpcNodes = isObj && Array.isArray(entry.rpcNodes) ? entry.rpcNodes.map(String).filter(Boolean) : null;
+  return {
+    id: proxyIdFor(raw),
+    url: String(raw).trim(),
+    protocol: p.protocol,
+    host: p.host,
+    port: p.port,
+    username: p.username,
+    password: p.password,
+    hasCredentials: p.hasCredentials,
+    label: `${p.protocol}://${p.host}:${p.port}`,
+    type,
+    region,
+    rpcNodes,
+    name: isObj && entry.name ? String(entry.name).slice(0, 40) : null
+  };
+}
+var ProxyPool = class {
+  /**
+   * @param {object} opts
+   * @param {number} [opts.capacity=6]   per-proxy safe permit capacity in one sliding window (C)
+   * @param {number} [opts.windowMs]     sliding window length
+   * @param {number} [opts.cooldownMs]   cooldown after CAPTCHA / failure threshold
+   * @param {number} [opts.banCooldownMs] cooldown after an IP-ban verdict
+   * @param {number} [opts.maxFailures=3] consecutive transport failures before auto cooldown
+   * @param {Function} [opts.now]
+   */
+  constructor({
+    capacity = DEFAULT_PROXY_CAPACITY,
+    windowMs = DEFAULT_PROXY_WINDOW_MS,
+    cooldownMs = DEFAULT_PROXY_COOLDOWN_MS,
+    banCooldownMs = DEFAULT_PROXY_BAN_COOLDOWN_MS,
+    maxFailures = 3,
+    now = () => Date.now()
+  } = {}) {
+    this.capacity = Math.max(1, Math.floor(Number(capacity) || DEFAULT_PROXY_CAPACITY));
+    this.windowMs = Math.max(1e3, Number(windowMs) || DEFAULT_PROXY_WINDOW_MS);
+    this.cooldownMs = Math.max(0, Number(cooldownMs) || 0);
+    this.banCooldownMs = Math.max(0, Number(banCooldownMs) || 0);
+    this.maxFailures = Math.max(1, Math.floor(Number(maxFailures) || 3));
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.proxies = /* @__PURE__ */ new Map();
+    this.invalid = [];
+  }
+  add(entry) {
+    const norm = normalizeProxyEntry(entry);
+    if (!norm) return null;
+    if (norm.error) {
+      this.invalid.push({ label: norm.label, error: norm.error });
+      return null;
+    }
+    const existing = this.proxies.get(norm.id);
+    if (existing) {
+      existing.type = norm.type;
+      existing.region = norm.region;
+      existing.label = norm.label;
+      existing.rpcNodes = norm.rpcNodes;
+      existing.name = norm.name;
+      return existing;
+    }
+    const state = {
+      ...norm,
+      addedAt: this.now(),
+      failures: 0,
+      successes: 0,
+      latencyMs: 0,
+      windowPermits: [],
+      captchaEvents: [],
+      cooldownUntil: 0,
+      banned: false,
+      bannedAt: 0,
+      banReason: null,
+      captchaCount: 0,
+      permitCount: 0,
+      lastError: null
+    };
+    this.proxies.set(norm.id, state);
+    return state;
+  }
+  addMany(entries) {
+    for (const e of entries || []) this.add(e);
+    return this;
+  }
+  get(id) {
+    return this.proxies.get(id) || null;
+  }
+  has(id) {
+    return this.proxies.has(id);
+  }
+  list() {
+    return [...this.proxies.values()];
+  }
+  get size() {
+    return this.proxies.size;
+  }
+  _prune(p, now) {
+    if (p.windowPermits.length && now - p.windowPermits[0] >= this.windowMs) {
+      p.windowPermits = p.windowPermits.filter((t) => now - t < this.windowMs);
+    }
+    if (p.captchaEvents.length && now - p.captchaEvents[0] >= this.windowMs) {
+      p.captchaEvents = p.captchaEvents.filter((t) => now - t < this.windowMs);
+    }
+  }
+  permitsInWindow(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return 0;
+    this._prune(p, now);
+    return p.windowPermits.length;
+  }
+  remaining(id, now = this.now()) {
+    return Math.max(0, this.capacity - this.permitsInWindow(id, now));
+  }
+  /** usable = not banned, cooldown over, and window still has permit capacity. */
+  isUsable(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return false;
+    if (p.banned) return false;
+    if (p.cooldownUntil > now) return false;
+    return this.permitsInWindow(id, now) < this.capacity;
+  }
+  /** Usable and not at capacity (alias used by callers that check "can accept permits"). */
+  canAccept(id, now = this.now()) {
+    return this.isUsable(id, now);
+  }
+  usableIds(now = this.now()) {
+    return this.list().filter((p) => this.isUsable(p.id, now)).map((p) => p.id);
+  }
+  /** Reserve one permit slot in this proxy's sliding window. False = must queue/rotate. */
+  tryAcquirePermit(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return false;
+    if (p.banned) return false;
+    if (p.cooldownUntil > now) return false;
+    this._prune(p, now);
+    if (p.windowPermits.length >= this.capacity) return false;
+    p.windowPermits.push(now);
+    p.permitCount++;
+    return true;
+  }
+  onSuccess(id, { latencyMs = null } = {}) {
+    const p = this.get(id);
+    if (!p) return;
+    p.successes++;
+    p.failures = 0;
+    p.lastError = null;
+    if (latencyMs !== null && Number.isFinite(Number(latencyMs))) {
+      p.latencyMs = Math.round(p.latencyMs ? p.latencyMs * 0.7 + Number(latencyMs) * 0.3 : Number(latencyMs));
+    }
+  }
+  onFailure(id, kind = "failure") {
+    const p = this.get(id);
+    if (!p) return null;
+    p.failures++;
+    p.lastError = String(kind).slice(0, 120);
+    if (p.failures >= this.maxFailures) {
+      p.cooldownUntil = Math.max(p.cooldownUntil, this.now() + this.cooldownMs);
+    }
+    return p.cooldownUntil;
+  }
+  /** CAPTCHA_REQUIRED is an IP-level rate signal → cool the proxy down, never the wallet. */
+  onCaptcha(id, { cooldownMs = this.cooldownMs } = {}) {
+    const p = this.get(id);
+    if (!p) return 0;
+    const now = this.now();
+    p.captchaEvents.push(now);
+    p.captchaCount++;
+    p.cooldownUntil = Math.max(p.cooldownUntil, now + Math.max(0, Number(cooldownMs) || 0));
+    return p.cooldownUntil;
+  }
+  markCooldown(id, ms = this.cooldownMs) {
+    const p = this.get(id);
+    if (!p) return 0;
+    p.cooldownUntil = Math.max(p.cooldownUntil, this.now() + Math.max(0, Number(ms) || 0));
+    return p.cooldownUntil;
+  }
+  markBanned(id, reason = "ip-ban") {
+    const p = this.get(id);
+    if (!p) return null;
+    const now = this.now();
+    p.banned = true;
+    p.bannedAt = now;
+    p.banReason = String(reason || "ip-ban").slice(0, 200);
+    p.cooldownUntil = Math.max(p.cooldownUntil, now + this.banCooldownMs);
+    return p;
+  }
+  unban(id) {
+    const p = this.get(id);
+    if (!p) return null;
+    p.banned = false;
+    p.bannedAt = 0;
+    p.banReason = null;
+    p.cooldownUntil = 0;
+    p.failures = 0;
+    return p;
+  }
+  /** Credential-free snapshot for logs / UI / alerts. */
+  snapshot(now = this.now()) {
+    const proxies = this.list().map((p) => {
+      this._prune(p, now);
+      return {
+        id: p.id,
+        label: p.label,
+        type: p.type,
+        region: p.region,
+        usable: this.isUsable(p.id, now),
+        banned: p.banned,
+        banReason: p.banReason,
+        bannedAt: p.bannedAt || null,
+        cooldownUntil: p.cooldownUntil > now ? p.cooldownUntil : 0,
+        inWindow: p.windowPermits.length,
+        remaining: Math.max(0, this.capacity - p.windowPermits.length),
+        latencyMs: p.latencyMs,
+        failures: p.failures,
+        successes: p.successes,
+        captchaCount: p.captchaCount,
+        permitCount: p.permitCount
+      };
+    });
+    return {
+      capacity: this.capacity,
+      windowMs: this.windowMs,
+      total: proxies.length,
+      usable: proxies.filter((x) => x.usable).length,
+      banned: proxies.filter((x) => x.banned).length,
+      proxies,
+      invalid: this.invalid.slice()
+    };
+  }
+};
+
+// src/v9/ops/capacity.mjs
+var CAPACITY_POLICIES = Object.freeze(["warn", "throttle", "block"]);
+function normalizeCapacityPolicy(policy) {
+  const s = String(policy || "").trim().toLowerCase();
+  return CAPACITY_POLICIES.includes(s) ? s : "warn";
+}
+function countUsableProxies(proxies) {
+  if (proxies === null || proxies === void 0) return 0;
+  if (typeof proxies === "number") return Math.max(0, Math.floor(proxies));
+  if (!Array.isArray(proxies)) return 0;
+  return proxies.filter((p) => p === true || p && p.usable !== false && p.usable !== 0 && !p.banned).length;
+}
+function evaluateCapacity({ wallets = 0, proxies = [], capacity = 6, policy = "warn", windowDemand = 0 } = {}) {
+  const C = Math.max(1, Math.floor(Number(capacity) || 6));
+  const P = countUsableProxies(proxies);
+  const W = Math.max(0, Math.floor(Number(wallets) || 0));
+  const demand = Math.max(0, Math.ceil(Number(windowDemand) || 0));
+  const pol = normalizeCapacityPolicy(policy);
+  const totalCapacity = P * C;
+  const neededProxies = W > 0 ? Math.ceil(W / C) : 0;
+  const neededForDemand = demand > 0 ? Math.ceil(demand / C) : 0;
+  const gapProxies = Math.max(0, neededProxies - P);
+  const gapSlots = Math.max(0, W - totalCapacity);
+  const demandGap = Math.max(0, demand - totalCapacity);
+  const insufficient = gapSlots > 0 || demandGap > 0;
+  let severity = "ok";
+  if (insufficient) {
+    if (P === 0) severity = "critical";
+    else if (gapSlots >= W || gapProxies >= Math.max(1, Math.ceil(neededProxies / 2)) || demandGap >= Math.max(1, C)) severity = "high";
+    else severity = "medium";
+  }
+  let action = "none";
+  if (insufficient) action = pol === "block" ? "block" : pol === "throttle" ? "throttle" : "warn";
+  const suggestAddProxies = Math.max(gapProxies, demandGap > 0 ? neededForDemand - P : 0);
+  const activeLimit = Math.min(W, totalCapacity);
+  const queued = Math.max(0, W - activeLimit);
+  const suggestReduceWallets = gapSlots;
+  let message;
+  if (!insufficient) {
+    message = `资源充足: 可用代理 P=${P}, 活跃钱包 W=${W}, 每代理安全容量 C=${C} -> 承载 ${totalCapacity} >= ${W}`;
+  } else {
+    const risk = action === "throttle" ? `已按策略自动排队节流: 仅放行 ${activeLimit} 个钱包, 其余 ${queued} 个排队等待, 不会在同一 IP 超额发证` : action === "block" ? "按策略阻止启动，等待确认 (CAPACITY_ACK=true 可确认继续)" : `继续运行将导致排队/冷却/CAPTCHA 风险上升 (调度器仍按每代理容量 C 排队, 不会在同一 IP 超额发证)`;
+    message = `资源不足: 可用代理 P=${P}, 活跃钱包 W=${W}, 每代理安全容量 C=${C} -> 承载上限 ${totalCapacity} < 需求 ${Math.max(W, demand)}; 缺口 ${Math.max(gapSlots, demandGap)} 个发证位(需再补 ${suggestAddProxies} 个代理 或 减少 ${suggestReduceWallets} 个钱包); ${risk}`;
+  }
+  return {
+    insufficient,
+    severity,
+    policy: pol,
+    action,
+    P,
+    W,
+    C,
+    windowDemand: demand,
+    totalCapacity,
+    neededProxies,
+    neededForDemand,
+    gapProxies,
+    gapSlots,
+    demandGap,
+    suggestAddProxies,
+    suggestReduceWallets,
+    activeLimit,
+    queued,
+    message
+  };
+}
+function formatCapacityAlert(ev) {
+  return `[ALERT][CAPACITY] ${ev.message}`;
+}
+
+// src/v9/ops/attribution.mjs
+var OUTCOME = Object.freeze({
+  SUCCESS: "success",
+  NGINX_403: "nginx403",
+  CAPTCHA_REQUIRED: "captcha_required",
+  CAPTCHA_FAILED: "captcha_failed",
+  APP_ERROR: "app_error",
+  WALLET_REJECTED: "wallet_rejected",
+  REVERT_WALLET: "revert_wallet",
+  NETWORK: "network",
+  TRANSIENT: "transient"
+});
+var CAPTCHA_KINDS = /* @__PURE__ */ new Set([OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED]);
+var WALLET_EVIDENCE_KINDS = /* @__PURE__ */ new Set([OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED, OUTCOME.REVERT_WALLET]);
+var IP_FAIL_KINDS = /* @__PURE__ */ new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
+var CAPTCHA_ERR_CODES = /* @__PURE__ */ new Set([
+  "CAPTCHA_REQUIRED",
+  "CAPTCHA_FAILED",
+  "CAPTCHA_PAUSED",
+  "CAPTCHA_STRATEGY_DISABLED",
+  "CAPTCHA_SOLVER_UNAVAILABLE",
+  "MANUAL_UNAVAILABLE",
+  "CAPTCHA_MAX_ATTEMPTS"
+]);
+var TRANSIENT_ERR_CODES = /* @__PURE__ */ new Set(["PERMIT_NETWORK_ERROR", "PAGE_FETCH_FAILED", "PROXY_NETWORK_ERROR", "PROXY_UNAVAILABLE", "TIMEOUT"]);
+function classifyPermitOutcome({ status = 0, body = null, errorCode = null, networkError = false } = {}) {
+  if (networkError) return { kind: OUTCOME.NETWORK, status: 0, code: null };
+  const bodyIsObject = body !== null && typeof body === "object" && !Array.isArray(body);
+  const code = errorCode || (bodyIsObject && typeof body.error === "string" ? body.error : null);
+  if (status >= 200 && status < 300) return { kind: OUTCOME.SUCCESS, status, code: null };
+  const isHtml = typeof body === "string" && /<html|<!doctype|<body|<title|nginx/i.test(body);
+  if (status === 403 && (!bodyIsObject || isHtml) && !code) return { kind: OUTCOME.NGINX_403, status, code: null };
+  if (code === "CAPTCHA_REQUIRED") return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
+  if (code === "CAPTCHA_FAILED") return { kind: OUTCOME.CAPTCHA_FAILED, status, code };
+  if (status >= 500) return { kind: OUTCOME.TRANSIENT, status, code };
+  if (status === 403 && code && /CAPTCHA/i.test(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
+  return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+}
+function classifyPermitError(err2) {
+  if (!err2) return { kind: OUTCOME.NETWORK, status: 0, code: null };
+  const code = String(err2.code || "");
+  const status = Number(err2.status || 0);
+  if (CAPTCHA_ERR_CODES.has(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status: status || 403, code };
+  if (TRANSIENT_ERR_CODES.has(code) || err2.code === "NETWORK_ERROR") return { kind: OUTCOME.NETWORK, status, code: code || null };
+  if (/^HTTP_5\d\d$/.test(code) || status >= 500) return { kind: OUTCOME.TRANSIENT, status, code: code || null };
+  if (status === 403 && /^HTTP_\d+$/.test(code)) return { kind: OUTCOME.NGINX_403, status, code: "HTTP_403" };
+  if (status === 403) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+  if (status === 401 || status === 400 || status === 404 || status === 409 || status === 429) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+  if (/^PERMIT_|^SESSION_|^CHALLENGE_|^SIGN|^WALLET_|^PAGE_|^ROOM_|^PERMIT_/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
+  return { kind: OUTCOME.NETWORK, status, code: code || null };
+}
+function uniq(arr) {
+  return [...new Set(arr)];
+}
+function lc(s) {
+  return String(s || "").toLowerCase();
+}
+var BanAttributor = class {
+  constructor({
+    windowMs = 15 * 60 * 1e3,
+    minWalletsForIpBan = 2,
+    minProxiesForWalletBan = 2,
+    maxEvents = 4e3,
+    now = () => Date.now()
+  } = {}) {
+    this.windowMs = Math.max(1e3, Number(windowMs) || 15 * 60 * 1e3);
+    this.minWalletsForIpBan = Math.max(2, Math.floor(Number(minWalletsForIpBan) || 2));
+    this.minProxiesForWalletBan = Math.max(2, Math.floor(Number(minProxiesForWalletBan) || 2));
+    this.maxEvents = Math.max(100, Math.floor(Number(maxEvents) || 4e3));
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.events = [];
+    this.evaluations = 0;
+  }
+  record(evt = {}) {
+    const e = {
+      ts: Number.isFinite(Number(evt.ts)) ? Number(evt.ts) : this.now(),
+      wallet: lc(evt.wallet),
+      proxyId: evt.proxyId ? String(evt.proxyId) : null,
+      channel: evt.channel ? String(evt.channel) : "v9",
+      kind: String(evt.kind || OUTCOME.NETWORK),
+      code: evt.code ? String(evt.code).slice(0, 80) : null,
+      status: Number(evt.status) || 0,
+      detail: evt.detail ? String(evt.detail).slice(0, 300) : null
+    };
+    this.events.push(e);
+    if (this.events.length > this.maxEvents) this.events.splice(0, this.events.length - this.maxEvents);
+    return e;
+  }
+  /** Events newer than `now - windowMs` (and never in the future beyond a small skew). */
+  recent(now = this.now(), windowMs = this.windowMs) {
+    return this.events.filter((e) => now - e.ts <= windowMs && e.ts <= now + 5e3);
+  }
+  /**
+   * Run all attribution rules over the recent evidence window.
+   * Returns { chained: [...], ipBans: [...], walletBans: [...], captchaCooldowns: [...], verdicts: [...] }
+   */
+  evaluate({ now = this.now(), windowMs = this.windowMs } = {}) {
+    this.evaluations++;
+    const evs = this.recent(now, windowMs);
+    const ipBans = [];
+    const walletBans = [];
+    const captchaCooldowns = [];
+    const verdicts = [];
+    const seenIp = /* @__PURE__ */ new Set();
+    const byProxy = /* @__PURE__ */ new Map();
+    for (const e of evs) {
+      if (!e.proxyId) continue;
+      if (!byProxy.has(e.proxyId)) byProxy.set(e.proxyId, []);
+      byProxy.get(e.proxyId).push(e);
+    }
+    for (const [proxyId, list] of byProxy) {
+      const nginx = list.filter((e) => e.kind === OUTCOME.NGINX_403);
+      if (nginx.length) {
+        const v = {
+          scope: "ip",
+          proxyId,
+          reason: "nginx403",
+          confidence: "high",
+          wallets: uniq(nginx.map((e) => e.wallet).filter(Boolean)),
+          evidence: nginx.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind, status: e.status, code: e.code })),
+          decidedAt: now
+        };
+        ipBans.push(v);
+        verdicts.push(v);
+        seenIp.add(proxyId);
+      }
+    }
+    for (const [proxyId, list] of byProxy) {
+      if (seenIp.has(proxyId)) continue;
+      const bad = list.filter((e) => IP_FAIL_KINDS.has(e.kind) && e.wallet);
+      const badWallets = uniq(bad.map((e) => e.wallet));
+      if (badWallets.length < this.minWalletsForIpBan) continue;
+      const recovered = badWallets.some((w) => {
+        const firstBad = Math.min(...bad.filter((e) => e.wallet === w).map((e) => e.ts));
+        return evs.some((e) => e.wallet === w && e.kind === OUTCOME.SUCCESS && e.proxyId && e.proxyId !== proxyId && e.ts >= firstBad);
+      });
+      if (!recovered) continue;
+      const v = {
+        scope: "ip",
+        proxyId,
+        reason: "multi-wallet-failure+recovery-on-clean-proxy",
+        confidence: "high",
+        wallets: badWallets,
+        evidence: bad.slice(0, 8).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind, status: e.status, code: e.code })),
+        decidedAt: now
+      };
+      ipBans.push(v);
+      verdicts.push(v);
+      seenIp.add(proxyId);
+    }
+    const proxiesWithSuccess = /* @__PURE__ */ new Map();
+    for (const e of evs) {
+      if (e.kind !== OUTCOME.SUCCESS || !e.proxyId || !e.wallet) continue;
+      if (!proxiesWithSuccess.has(e.proxyId)) proxiesWithSuccess.set(e.proxyId, /* @__PURE__ */ new Set());
+      proxiesWithSuccess.get(e.proxyId).add(e.wallet);
+    }
+    const byWallet = /* @__PURE__ */ new Map();
+    for (const e of evs) {
+      if (!e.wallet) continue;
+      if (!byWallet.has(e.wallet)) byWallet.set(e.wallet, []);
+      byWallet.get(e.wallet).push(e);
+    }
+    for (const [wallet, list] of byWallet) {
+      const failEvs = list.filter((e) => WALLET_EVIDENCE_KINDS.has(e.kind) && e.proxyId && !seenIp.has(e.proxyId));
+      if (!failEvs.length) continue;
+      const firstFail = Math.min(...failEvs.map((e) => e.ts));
+      if (list.some((e) => e.kind === OUTCOME.SUCCESS && e.ts >= firstFail)) continue;
+      const cleanProxies = uniq(failEvs.filter((e) => {
+        const winners = proxiesWithSuccess.get(e.proxyId);
+        return winners && [...winners].some((w) => w !== wallet);
+      }).map((e) => e.proxyId));
+      if (cleanProxies.length < this.minProxiesForWalletBan) continue;
+      const v = {
+        scope: "wallet",
+        wallet,
+        reason: "rejected-on-multiple-clean-proxies-others-ok",
+        confidence: "high",
+        proxies: cleanProxies,
+        evidence: failEvs.filter((e) => cleanProxies.includes(e.proxyId)).slice(0, 8).map((e) => ({ ts: e.ts, proxyId: e.proxyId, kind: e.kind, status: e.status, code: e.code })),
+        decidedAt: now
+      };
+      walletBans.push(v);
+      verdicts.push(v);
+    }
+    for (const [proxyId, list] of byProxy) {
+      const caps = list.filter((e) => CAPTCHA_KINDS.has(e.kind));
+      if (!caps.length) continue;
+      captchaCooldowns.push({
+        scope: "captcha",
+        proxyId,
+        action: "cooldown_proxy",
+        wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
+        count: caps.length,
+        evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
+        decidedAt: now
+      });
+    }
+    const verdictKeys = verdicts.map(verdictKey);
+    return { now, windowMs, ipBans, walletBans, captchaCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
+  }
+};
+function verdictKey(v) {
+  if (!v) return "";
+  if (v.scope === "ip") return `ip|${v.proxyId}|${v.reason}`;
+  if (v.scope === "wallet") return `wallet|${v.wallet}|${v.reason}`;
+  if (v.scope === "captcha") return `captcha|${v.proxyId}`;
+  return `${v.scope}|${v.reason || ""}`;
+}
+function describeVerdict(v) {
+  if (!v) return "";
+  if (v.scope === "ip") return `IP 封禁/限频 代理=${v.proxyId} 原因=${v.reason} 置信度=${v.confidence} 涉及钱包=${(v.wallets || []).length} 证据=${JSON.stringify(v.evidence || [])}`;
+  if (v.scope === "wallet") return `钱包受限 钱包=${String(v.wallet).slice(0, 10)}… 原因=${v.reason} 置信度=${v.confidence} 干净代理=${(v.proxies || []).join(",")} 证据=${JSON.stringify(v.evidence || [])}`;
+  return JSON.stringify(v);
+}
+
+// src/v9/ops/affinity.mjs
+var lc2 = (s) => String(s || "").toLowerCase();
+function normalizeRpcNode(node, regionMap = {}) {
+  if (!node) return null;
+  if (typeof node === "string") return { url: node, region: regionMap[node] || null, latencyMs: Number.POSITIVE_INFINITY };
+  const url = String(node.url || "");
+  if (!url) return null;
+  const region = node.region !== void 0 && node.region !== null && node.region !== "" ? String(node.region).trim().toLowerCase() : regionMap[url] ? String(regionMap[url]).trim().toLowerCase() : null;
+  const lat = Number(node.latencyMs ?? node.latency);
+  return { url, region, latencyMs: Number.isFinite(lat) && lat >= 0 ? lat : Number.POSITIVE_INFINITY };
+}
+var AffinityScheduler = class {
+  /**
+   * @param {object} opts
+   * @param {import('./proxy-pool.mjs').ProxyPool} opts.pool
+   * @param {Array} [opts.rpcNodes]  [{url, region?, latencyMs?}] or url strings
+   * @param {object} [opts.regionRpcMap]  url -> region
+   * @param {Function} [opts.now]
+   */
+  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now() } = {}) {
+    if (!pool) throw new Error("AffinityScheduler 需要 ProxyPool");
+    this.pool = pool;
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.regionRpcMap = regionRpcMap || {};
+    this.nodes = rpcNodes.map((n) => normalizeRpcNode(n, this.regionRpcMap)).filter(Boolean);
+    this.bindings = /* @__PURE__ */ new Map();
+    this.stats = { binds: 0, rebinds: 0, releases: 0, rpcAssignments: 0, rpcUnmatched: 0 };
+  }
+  setRpcNodes(nodes) {
+    this.nodes = (nodes || []).map((n) => normalizeRpcNode(n, this.regionRpcMap)).filter(Boolean);
+    return this;
+  }
+  /** Update latency measurements for a node (e.g. from node pool probes). */
+  updateNodeLatency(url, latencyMs) {
+    const n = this.nodes.find((x) => x.url === url);
+    if (n && Number.isFinite(Number(latencyMs))) n.latencyMs = Number(latencyMs);
+  }
+  proxyOf(wallet) {
+    const b = this.bindings.get(lc2(wallet));
+    return b ? b.proxyId : null;
+  }
+  binding(wallet) {
+    return this.bindings.get(lc2(wallet)) || null;
+  }
+  _candidates(exclude = []) {
+    const ex = new Set((exclude || []).map(String));
+    const boundCount = /* @__PURE__ */ new Map();
+    for (const b of this.bindings.values()) boundCount.set(b.proxyId, (boundCount.get(b.proxyId) || 0) + 1);
+    return this.pool.list().filter((p) => this.pool.isUsable(p.id) && !ex.has(p.id)).sort((a, b) => {
+      const ra = this.pool.remaining(a.id), rb = this.pool.remaining(b.id);
+      if (rb !== ra) return rb - ra;
+      const ba = boundCount.get(a.id) || 0, bb = boundCount.get(b.id) || 0;
+      if (ba !== bb) return ba - bb;
+      if ((a.latencyMs || 0) !== (b.latencyMs || 0)) return (a.latencyMs || 0) - (b.latencyMs || 0);
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+  }
+  /**
+   * Bind (or return the sticky binding of) a wallet to a usable proxy.
+   * Returns proxyId or null when no usable proxy has capacity (caller must queue).
+   */
+  bindWallet(wallet, { exclude = [] } = {}) {
+    const w = lc2(wallet);
+    const cur = this.bindings.get(w);
+    if (cur && this.pool.isUsable(cur.proxyId) && !(exclude || []).map(String).includes(cur.proxyId)) {
+      return cur.proxyId;
+    }
+    if (cur) this.bindings.delete(w);
+    const cands = this._candidates(exclude);
+    if (!cands.length) return null;
+    const chosen = cands[0];
+    this.bindings.set(w, { proxyId: chosen.id, boundAt: this.now(), boundCount: 1 });
+    this.stats.binds++;
+    return chosen.id;
+  }
+  /** Drop the current binding and pick a new proxy (excluding the given ones). */
+  rebindWallet(wallet, { exclude = [] } = {}) {
+    const w = lc2(wallet);
+    const prev = this.bindings.get(w);
+    this.bindings.delete(w);
+    const next = this.bindWallet(w, { exclude });
+    if (next) this.stats.rebinds++;
+    return next;
+  }
+  releaseWallet(wallet) {
+    if (this.bindings.delete(lc2(wallet))) this.stats.releases++;
+  }
+  walletsOnProxy(proxyId) {
+    const out = [];
+    for (const [w, b] of this.bindings) if (b.proxyId === proxyId) out.push(w);
+    return out;
+  }
+  /**
+   * Pick the RPC node for a proxy: same-region first (lowest latency), region-neutral nodes allowed,
+   * nodes explicitly labelled with a DIFFERENT region are never used. Banned proxies get no RPC.
+   */
+  rpcFor(proxyId) {
+    const proxy = this.pool.get(proxyId);
+    if (!proxy || proxy.banned) return null;
+    let cands = this.nodes.filter((n) => n.region === null || proxy.region === null || n.region === proxy.region);
+    if (proxy.rpcNodes && proxy.rpcNodes.length) {
+      cands = cands.filter((n) => proxy.rpcNodes.includes(n.url));
+    }
+    if (!cands.length) {
+      this.stats.rpcUnmatched++;
+      return null;
+    }
+    if (proxy.region) {
+      const sameRegion = cands.filter((n) => n.region === proxy.region);
+      if (sameRegion.length) cands = sameRegion;
+    }
+    let best = null;
+    for (const n of cands) {
+      if (!best || n.latencyMs < best.latencyMs || n.latencyMs === best.latencyMs && n.url < best.url) best = n;
+    }
+    this.stats.rpcAssignments++;
+    return best;
+  }
+  /** Complete context for a wallet: proxy egress + matched RPC node (null when not configured). */
+  walletContext(wallet, opts = {}) {
+    const proxyId = this.bindWallet(wallet, opts);
+    if (!proxyId) return { wallet: lc2(wallet), proxyId: null, proxyLabel: null, proxyType: null, proxyRegion: null, rpc: null };
+    const p = this.pool.get(proxyId);
+    return {
+      wallet: lc2(wallet),
+      proxyId,
+      proxyLabel: p.label,
+      proxyType: p.type,
+      proxyRegion: p.region,
+      rpc: this.rpcFor(proxyId)
+    };
+  }
+  snapshot() {
+    return {
+      bindings: [...this.bindings.entries()].map(([wallet, b]) => ({ wallet, proxyId: b.proxyId, boundAt: b.boundAt })),
+      stats: { ...this.stats },
+      nodes: this.nodes.map((n) => ({ url: n.url, region: n.region, latencyMs: Number.isFinite(n.latencyMs) ? n.latencyMs : null }))
+    };
+  }
+};
+
+// src/v9/ops/silent-failure.mjs
+var SILENT_KINDS = Object.freeze({
+  OK: "ok",
+  EMPTY_RESULT: "empty-result",
+  MALFORMED_RESULT: "malformed-result",
+  RATE_LIMIT_AS_SUCCESS: "rate-limit-as-success",
+  RECEIPT_MISSING: "receipt-missing",
+  RECEIPT_STATUS_ZERO: "receipt-status-zero",
+  NONCE_NOT_ADVANCED: "nonce-not-advanced",
+  STATE_STALE: "state-stale",
+  STATE_MISMATCH: "state-mismatch",
+  TX_HASH_MISMATCH: "tx-hash-mismatch"
+});
+var RESULT_REQUIRED = /* @__PURE__ */ new Set([
+  "eth_blockNumber",
+  "eth_chainId",
+  "eth_getBalance",
+  "eth_getTransactionCount",
+  "eth_getCode",
+  "eth_call",
+  "eth_estimateGas",
+  "eth_gasPrice",
+  "eth_sendRawTransaction",
+  "eth_getBlockByNumber",
+  "eth_getTransactionReceipt",
+  "eth_getTransactionByHash",
+  "eth_maxPriorityFeePerGas"
+]);
+var HEX_REQUIRED = /* @__PURE__ */ new Set(["eth_blockNumber", "eth_gasPrice", "eth_estimateGas", "eth_maxPriorityFeePerGas"]);
+function classifyRpcOutcome({ method, result, error = null, httpStatus = 200 } = {}) {
+  const m = String(method || "");
+  if (error) return { silent: false, ok: false, kind: "rpc-error", detail: String(error.message || error.code || "").slice(0, 160) };
+  if (httpStatus && (httpStatus < 200 || httpStatus >= 300)) return { silent: false, ok: false, kind: "http-error", detail: "HTTP " + httpStatus };
+  if (result === void 0) return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "result 缺失" };
+  if (result === null) {
+    if (m === "eth_getTransactionReceipt" || m === "eth_getTransactionByHash" || m === "eth_getBlockByNumber") {
+      return { silent: false, ok: false, kind: "not-found", detail: "null" };
+    }
+    if (RESULT_REQUIRED.has(m)) return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "result=null" };
+    return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+  }
+  if (typeof result === "string") {
+    const s = result.trim();
+    if (/rate.?limit|too many requests|over rate/i.test(s)) return { silent: true, ok: false, kind: SILENT_KINDS.RATE_LIMIT_AS_SUCCESS, detail: s.slice(0, 120) };
+    if (s === "") return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "empty string" };
+    if (m === "eth_sendRawTransaction") {
+      if (!/^0x[0-9a-fA-F]{64}$/.test(s)) return { silent: true, ok: false, kind: SILENT_KINDS.MALFORMED_RESULT, detail: "tx hash 格式异常: " + s.slice(0, 40) };
+      return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+    }
+    if (s === "0x" && (m === "eth_call" || m === "eth_blockNumber" || m === "eth_getBalance" || m === "eth_getTransactionCount" || m === "eth_getCode" || m === "eth_chainId" || m === "eth_estimateGas" || m === "eth_gasPrice")) {
+      return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "0x" };
+    }
+    if (HEX_REQUIRED.has(m) && !/^0x[0-9a-fA-F]+$/.test(s)) return { silent: true, ok: false, kind: SILENT_KINDS.MALFORMED_RESULT, detail: s.slice(0, 60) };
+    if (m === "eth_chainId" && s === "0x0") return { silent: true, ok: false, kind: SILENT_KINDS.EMPTY_RESULT, detail: "chainId=0x0" };
+    return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+  }
+  if (typeof result === "object") {
+    const msg = String(result && result.error && result.error.message || result && result.message || "");
+    if (result && result.error || /rate.?limit|too many requests/i.test(msg)) {
+      return { silent: true, ok: false, kind: SILENT_KINDS.RATE_LIMIT_AS_SUCCESS, detail: msg.slice(0, 120) };
+    }
+    return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+  }
+  return { silent: false, ok: true, kind: SILENT_KINDS.OK };
+}
+var SilentFailureTracker = class {
+  constructor({ threshold = 2, cooldownMs = 6e4, now = () => Date.now() } = {}) {
+    this.threshold = Math.max(1, Math.floor(Number(threshold) || 2));
+    this.cooldownMs = Math.max(1e3, Number(cooldownMs) || 6e4);
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.nodes = /* @__PURE__ */ new Map();
+  }
+  _rec(nodeId) {
+    const id = String(nodeId || "unknown");
+    if (!this.nodes.has(id)) {
+      this.nodes.set(id, { nodeId: id, total: 0, streak: 0, successes: 0, cooldownUntil: 0, cooldownCount: 0, byKind: {}, last: null });
+    }
+    return this.nodes.get(id);
+  }
+  report(nodeId, kind, detail = "") {
+    const rec = this._rec(nodeId);
+    const now = this.now();
+    rec.total++;
+    rec.streak++;
+    rec.byKind[kind] = (rec.byKind[kind] || 0) + 1;
+    rec.last = { kind, detail: String(detail || "").slice(0, 200), at: now };
+    if (rec.streak >= this.threshold) {
+      rec.cooldownUntil = Math.max(rec.cooldownUntil, now + this.cooldownMs);
+      rec.cooldownCount++;
+      rec.streak = 0;
+    }
+    return rec;
+  }
+  success(nodeId) {
+    const rec = this._rec(nodeId);
+    rec.streak = 0;
+    rec.successes++;
+    return rec;
+  }
+  isCooling(nodeId) {
+    const rec = this.nodes.get(String(nodeId || "unknown"));
+    return Boolean(rec && rec.cooldownUntil > this.now());
+  }
+  cooldownLeft(nodeId) {
+    const rec = this.nodes.get(String(nodeId || "unknown"));
+    return rec ? Math.max(0, rec.cooldownUntil - this.now()) : 0;
+  }
+  score(nodeId) {
+    const rec = this.nodes.get(String(nodeId || "unknown"));
+    if (!rec) return 0;
+    return rec.total - rec.successes * 0.1;
+  }
+  stats() {
+    return [...this.nodes.values()].map((r) => ({ ...r, byKind: { ...r.byKind }, last: r.last ? { ...r.last } : null }));
+  }
+};
+function defaultEqual(a, b) {
+  const norm = (v) => {
+    if (v === null || v === void 0) return String(v);
+    if (typeof v === "bigint") return "b:" + v.toString();
+    if (typeof v === "boolean" || typeof v === "number" || typeof v === "string") return typeof v + ":" + String(v);
+    if (Array.isArray(v) || typeof v === "object" && typeof v.length === "number") return "[" + Array.from(v, norm).join(",") + "]";
+    if (typeof v === "object") {
+      try {
+        return JSON.stringify(v, (k, x) => typeof x === "bigint" ? "b:" + x.toString() : x);
+      } catch {
+        return String(v);
+      }
+    }
+    return String(v);
+  };
+  return norm(a) === norm(b);
+}
+async function crossCheckRead({ primary, secondary, equal = defaultEqual, label = null } = {}) {
+  if (typeof primary !== "function") throw new Error("crossCheckRead 需要 primary()");
+  let a;
+  try {
+    a = await primary();
+  } catch (e) {
+    return { ok: false, kind: "primary-error", label, error: String(e && e.message || e) };
+  }
+  if (typeof secondary !== "function") return { ok: true, value: a, crossChecked: false, label };
+  let b;
+  try {
+    b = await secondary();
+  } catch (e) {
+    return { ok: true, value: a, crossChecked: false, label, secondaryError: String(e && e.message || e).slice(0, 160) };
+  }
+  if (!equal(a, b)) return { ok: false, kind: SILENT_KINDS.STATE_MISMATCH, label, primary: a, secondary: b };
+  return { ok: true, value: a, crossChecked: true, label };
+}
+function normalizeReceipt(receipt) {
+  if (!receipt || typeof receipt !== "object") return null;
+  const status = typeof receipt.status === "string" ? parseInt(receipt.status, 16) : Number(receipt.status);
+  const blockNumber = typeof receipt.blockNumber === "string" ? parseInt(receipt.blockNumber, 16) : Number(receipt.blockNumber);
+  const gasUsed = receipt.gasUsed !== void 0 ? BigInt(receipt.gasUsed) : null;
+  const priceRaw = receipt.effectiveGasPrice !== void 0 && receipt.effectiveGasPrice !== null ? receipt.effectiveGasPrice : receipt.gasPrice;
+  const effectiveGasPrice = priceRaw !== void 0 && priceRaw !== null ? BigInt(priceRaw) : null;
+  const txHash = receipt.transactionHash || receipt.hash || null;
+  return { status: Number.isFinite(status) ? status : null, blockNumber: Number.isFinite(blockNumber) ? blockNumber : null, gasUsed, effectiveGasPrice, txHash };
+}
+function verifyReceipt(receipt, { expectedStatus = 1, expectTxHash = null } = {}) {
+  const r = normalizeReceipt(receipt);
+  if (!r) return { ok: false, kind: SILENT_KINDS.RECEIPT_MISSING, detail: "receipt 不存在" };
+  if (r.status !== expectedStatus) return { ok: false, kind: SILENT_KINDS.RECEIPT_STATUS_ZERO, detail: `status=${r.status}`, receipt: r };
+  if (!(r.blockNumber > 0)) return { ok: false, kind: SILENT_KINDS.MALFORMED_RESULT, detail: "blockNumber 无效", receipt: r };
+  if (expectTxHash && r.txHash && String(r.txHash).toLowerCase() !== String(expectTxHash).toLowerCase()) {
+    return { ok: false, kind: SILENT_KINDS.TX_HASH_MISMATCH, detail: `receipt=${r.txHash} expected=${expectTxHash}`, receipt: r };
+  }
+  return { ok: true, receipt: r };
+}
+async function verifyTransaction({
+  txHash,
+  getReceipt,
+  getLatestNonce = null,
+  expectedNonce = null,
+  checkState = null,
+  timeoutMs = 3e4,
+  pollMs = 500,
+  sleepFn = null
+} = {}) {
+  const sleep2 = typeof sleepFn === "function" ? sleepFn : (ms) => new Promise((r) => setTimeout(r, ms));
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
+  let lastReceipt = null;
+  for (; ; ) {
+    try {
+      lastReceipt = await getReceipt(txHash);
+    } catch {
+      lastReceipt = null;
+    }
+    if (lastReceipt) break;
+    if (Date.now() >= deadline) break;
+    await sleep2(Math.min(pollMs, Math.max(0, deadline - Date.now())));
+  }
+  if (lastReceipt) {
+    const v = verifyReceipt(lastReceipt, { expectedStatus: 1, expectTxHash: txHash });
+    if (!v.ok) return { ok: false, kind: v.kind, detail: v.detail, receipt: v.receipt };
+    if (typeof checkState === "function") {
+      let stateOk = false;
+      try {
+        stateOk = Boolean(await checkState(v.receipt));
+      } catch {
+        stateOk = false;
+      }
+      if (!stateOk) return { ok: false, kind: SILENT_KINDS.STATE_MISMATCH, detail: "链上状态未按预期变化", receipt: v.receipt };
+    }
+    if (expectedNonce !== null && typeof getLatestNonce === "function") {
+      try {
+        const latest2 = Number(await getLatestNonce());
+        if (Number.isFinite(latest2) && latest2 <= Number(expectedNonce)) {
+          return { ok: false, kind: SILENT_KINDS.NONCE_NOT_ADVANCED, detail: `latest nonce=${latest2} <= ${expectedNonce}`, receipt: v.receipt };
+        }
+      } catch {
+      }
+    }
+    return { ok: true, receipt: v.receipt };
+  }
+  let latest = null, pending = null;
+  if (typeof getLatestNonce === "function") {
+    try {
+      latest = Number(await getLatestNonce());
+    } catch {
+      latest = null;
+    }
+  }
+  if (expectedNonce !== null && latest !== null && Number.isFinite(latest) && latest > Number(expectedNonce)) {
+    return { ok: false, kind: SILENT_KINDS.RECEIPT_MISSING, detail: "nonce 已推进但回执缺失(可能已上链, 需换节点按 txHash 核验, 不得重发)", nonceAdvanced: true };
+  }
+  return { ok: false, kind: SILENT_KINDS.RECEIPT_MISSING, detail: "等待回执超时", nonceAdvanced: false, latest, pending };
+}
+async function reconcilePendingTx({ txHash, nonce, getReceipt, getTransaction = null, getLatestNonce = null, getPendingNonce = null } = {}) {
+  let receipt = null;
+  try {
+    receipt = await getReceipt(txHash);
+  } catch {
+    receipt = null;
+  }
+  if (receipt) {
+    const v = verifyReceipt(receipt, { expectedStatus: 1, expectTxHash: txHash });
+    if (v.ok) return { status: "confirmed", receipt: v.receipt };
+    if (v.kind === SILENT_KINDS.RECEIPT_STATUS_ZERO) return { status: "reverted", receipt: v.receipt };
+    return { status: "unknown", receipt: v.receipt, detail: v.detail };
+  }
+  let latest = null, pending = null;
+  if (typeof getLatestNonce === "function") {
+    try {
+      latest = Number(await getLatestNonce());
+    } catch {
+      latest = null;
+    }
+  }
+  if (typeof getPendingNonce === "function") {
+    try {
+      pending = Number(await getPendingNonce());
+    } catch {
+      pending = null;
+    }
+  }
+  const hasNonce = nonce !== null && nonce !== void 0 && Number.isFinite(Number(nonce));
+  if (hasNonce) {
+    if (latest !== null && Number.isFinite(latest) && latest > Number(nonce)) {
+      return { status: "confirmed", receipt: null, detail: "latest nonce 已推进(回执可能被该节点隐藏)" };
+    }
+    if (pending !== null && Number.isFinite(pending) && pending > Number(nonce)) {
+      if (typeof getTransaction === "function") {
+        try {
+          const t = await getTransaction(txHash);
+          if (t) return { status: "pending", detail: `pending nonce=${pending} > ${nonce}` };
+        } catch {
+        }
+        return { status: "pending", detail: `pending nonce=${pending} > ${nonce}(本节点查不到 tx, 可能在途或私有 mempool)` };
+      }
+      return { status: "pending", detail: `pending nonce=${pending} > ${nonce}` };
+    }
+    if (pending !== null && latest !== null && pending <= Number(nonce) && latest <= Number(nonce)) {
+      if (typeof getTransaction === "function") {
+        try {
+          const t = await getTransaction(txHash);
+          if (t) return { status: "pending", detail: "tx 在 mempool 中" };
+        } catch {
+        }
+      }
+      return { status: "dropped", detail: `链上无回执且 nonce 未推进(latest=${latest}, pending=${pending})` };
+    }
+    return { status: "unknown", latest, pending };
+  }
+  if (typeof getTransaction === "function") {
+    try {
+      const t = await getTransaction(txHash);
+      if (t) return { status: "pending", detail: "tx 在 mempool 中" };
+    } catch {
+    }
+  }
+  return { status: "dropped", detail: "链上无回执且无 tx 记录(无 nonce 信息)" };
+}
+var PendingTxRegistry = class {
+  constructor({ ttlMs = 10 * 60 * 1e3, now = () => Date.now() } = {}) {
+    this.ttlMs = ttlMs;
+    this.now = now;
+    this.map = /* @__PURE__ */ new Map();
+  }
+  prune() {
+    const now = this.now();
+    for (const [k, v] of this.map) if (now - v.at > this.ttlMs) this.map.delete(k);
+  }
+  has(key) {
+    this.prune();
+    return this.map.has(String(key));
+  }
+  get(key) {
+    this.prune();
+    return this.map.get(String(key)) || null;
+  }
+  begin(key, { hash = null, nonce = null, kind = null } = {}) {
+    const k = String(key);
+    this.prune();
+    if (this.map.has(k)) return { existed: true, entry: this.map.get(k) };
+    const entry = { key: k, hash, nonce, kind, at: this.now() };
+    this.map.set(k, entry);
+    return { existed: false, entry };
+  }
+  resolve(key) {
+    this.map.delete(String(key));
+  }
+  size() {
+    this.prune();
+    return this.map.size;
+  }
+};
+
+// src/v9/ops/sweep.mjs
+var DEFAULT_SWEEP_TOKENS = Object.freeze(["USDT", "FTS", "FSTAR"]);
+var DEFAULT_NATIVE_GAS_LIMIT = 21000n;
+var DEFAULT_TOKEN_GAS_LIMIT = 65000n;
+var lc3 = (s) => String(s || "").toLowerCase();
+var isAddr = (a) => /^0x[0-9a-fA-F]{40}$/.test(String(a || ""));
+function sweepSafety({ wallet, target, whitelist = [], protectedAddresses = [] } = {}) {
+  if (!isAddr(wallet)) return { ok: false, code: "WALLET_INVALID", message: "源钱包地址无效" };
+  if (!isAddr(target)) return { ok: false, code: "TARGET_INVALID", message: "归集目标地址无效" };
+  if (lc3(wallet) === lc3(target)) return { ok: false, code: "SELF_TARGET", message: "归集目标不能是钱包自身" };
+  const prot = new Set((protectedAddresses || []).map(lc3).filter(Boolean));
+  if (prot.has(lc3(wallet))) return { ok: false, code: "PROTECTED_SOURCE", message: "源钱包是主账户/列表账户(受保护)，严禁归集其资产" };
+  const wl = (whitelist || []).map(lc3).filter(Boolean);
+  if (wl.length && !wl.includes(lc3(target))) return { ok: false, code: "TARGET_NOT_WHITELISTED", message: "归集目标不在白名单内" };
+  return { ok: true, code: "ok" };
+}
+function planNativeStep({
+  nativeBalanceWei = 0n,
+  gasPriceWei = 0n,
+  gasLimit = DEFAULT_NATIVE_GAS_LIMIT,
+  bufferPct = 130,
+  dustWei = 0n,
+  pendingTokenGasWei = 0n
+} = {}) {
+  const bal = BigInt(nativeBalanceWei);
+  const selfReserve = BigInt(gasLimit) * BigInt(gasPriceWei) * BigInt(bufferPct) / 100n;
+  const reserve = selfReserve + BigInt(pendingTokenGasWei || 0n);
+  if (bal <= 0n) return { skip: true, reason: "zero", amount: 0n, gasReserveWei: reserve };
+  if (bal <= reserve) return { skip: true, reason: "insufficient-for-gas-reserve", amount: 0n, gasReserveWei: reserve };
+  const amount = bal - reserve;
+  if (amount <= BigInt(dustWei || 0n)) return { skip: true, reason: "dust", amount, gasReserveWei: reserve };
+  return { skip: false, reason: null, amount, gasReserveWei: reserve };
+}
+function planWalletSweep({
+  address = null,
+  nativeBalanceWei = 0n,
+  tokenBalances = {},
+  tokens = DEFAULT_SWEEP_TOKENS,
+  gasPriceWei = 0n,
+  tokenGasLimit = {},
+  nativeGasLimit = DEFAULT_NATIVE_GAS_LIMIT,
+  bufferPct = 130,
+  dustWei = {},
+  nativeDustWei = 0n,
+  quoteToNative = null
+} = {}) {
+  const steps = [];
+  const skipped = [];
+  let tokenGasCostWei = 0n;
+  const gp = BigInt(gasPriceWei || 0n);
+  const buf = BigInt(bufferPct || 130);
+  for (const token of tokens) {
+    const bal = BigInt(tokenBalances[token] ?? 0n);
+    if (bal <= 0n) {
+      skipped.push({ asset: token, reason: "zero" });
+      continue;
+    }
+    const gasLimit = BigInt(tokenGasLimit[token] ?? tokenGasLimit.default ?? DEFAULT_TOKEN_GAS_LIMIT);
+    const gasCost = gasLimit * gp * buf / 100n;
+    const dust = BigInt(dustWei[token] ?? 0n);
+    if (dust > 0n && bal <= dust) {
+      skipped.push({ asset: token, reason: "dust", amount: bal });
+      continue;
+    }
+    if (typeof quoteToNative === "function") {
+      let valued = null;
+      try {
+        valued = quoteToNative(token, bal);
+      } catch {
+        valued = null;
+      }
+      if (valued !== null && valued !== void 0 && BigInt(valued) > 0n && BigInt(valued) <= gasCost) {
+        skipped.push({ asset: token, reason: "below-gas-cost", amount: bal, valueWei: BigInt(valued), gasCostWei: gasCost });
+        continue;
+      }
+    }
+    steps.push({ kind: "token", asset: token, amount: bal, gasLimit, gasReserveWei: gasCost });
+    tokenGasCostWei += gasCost;
+  }
+  const native = planNativeStep({
+    nativeBalanceWei,
+    gasPriceWei: gp,
+    gasLimit: nativeGasLimit,
+    bufferPct,
+    dustWei: nativeDustWei,
+    pendingTokenGasWei: tokenGasCostWei
+  });
+  const selfNativeReserve = BigInt(nativeGasLimit) * gp * buf / 100n;
+  let nativeStep = null;
+  if (native.skip) skipped.push({ asset: "BNB", reason: native.reason, amount: native.amount, reserveWei: native.gasReserveWei });
+  else {
+    nativeStep = { kind: "native", asset: "BNB", amount: native.amount, gasLimit: BigInt(nativeGasLimit), gasReserveWei: selfNativeReserve };
+    steps.push(nativeStep);
+  }
+  return {
+    address,
+    steps,
+    skipped,
+    tokenGasCostWei,
+    nativeGasReserveWei: selfNativeReserve,
+    reserveWei: selfNativeReserve + tokenGasCostWei,
+    gasPriceWei: gp
+  };
+}
+async function runWalletSweep({
+  wallet,
+  target,
+  chain,
+  tokens = DEFAULT_SWEEP_TOKENS,
+  whitelist = [],
+  protectedAddresses = [],
+  dustWei = {},
+  nativeDustWei = 0n,
+  tokenGasLimit = {},
+  nativeGasLimit = DEFAULT_NATIVE_GAS_LIMIT,
+  bufferPct = 130,
+  quoteToNative = null,
+  maxAttempts = 3,
+  onEvent = null
+} = {}) {
+  const emit = (ev, data) => {
+    try {
+      if (typeof onEvent === "function") onEvent(ev, Object.assign({ wallet }, data || {}));
+    } catch {
+    }
+  };
+  const safety = sweepSafety({ wallet, target, whitelist, protectedAddresses });
+  if (!safety.ok) {
+    emit("refused", safety);
+    return { ok: false, status: "refused", reason: safety.code, message: safety.message, swept: [], skipped: [], gasSpentWei: 0n };
+  }
+  const w = String(wallet), t = String(target);
+  const sleep2 = typeof chain.sleep === "function" ? chain.sleep : (ms) => new Promise((r) => setTimeout(r, ms));
+  const timeoutMs = Number(chain.receiptTimeoutMs) || 3e4;
+  const pollMs = Number(chain.pollMs) || 250;
+  const waitReceipt = async (hash) => {
+    if (typeof chain.waitReceipt === "function") {
+      try {
+        return await chain.waitReceipt(hash);
+      } catch {
+        return null;
+      }
+    }
+    const deadline = Date.now() + timeoutMs;
+    for (; ; ) {
+      let r = null;
+      try {
+        r = await chain.getReceipt(hash);
+      } catch {
+        r = null;
+      }
+      if (r) return r;
+      if (Date.now() >= deadline) return null;
+      await sleep2(pollMs);
+    }
+  };
+  const failover = async (reason) => {
+    if (typeof chain.failover === "function") {
+      try {
+        await chain.failover(reason);
+      } catch {
+      }
+    }
+  };
+  const swept = [];
+  const skipped = [];
+  let gasSpentWei = 0n;
+  const finish = async (step, hash, receipt, verifyFn) => {
+    const v = verifyReceipt(receipt, { expectedStatus: 1, expectTxHash: hash });
+    void normalizeReceipt;
+    if (!v.ok) {
+      if (v.kind === SILENT_KINDS.RECEIPT_STATUS_ZERO) return { ok: false, hash, reverted: true, error: "reverted", receipt: v.receipt };
+      await failover(v.kind);
+      return { ok: false, hash, error: v.kind, receipt: v.receipt };
+    }
+    let stateOk = true;
+    try {
+      stateOk = verifyFn ? Boolean(await verifyFn(v.receipt)) : true;
+    } catch {
+      stateOk = false;
+    }
+    if (!stateOk) {
+      await failover("state-not-verified");
+      try {
+        stateOk = verifyFn ? Boolean(await verifyFn(v.receipt)) : true;
+      } catch {
+        stateOk = false;
+      }
+    }
+    if (!stateOk) return { ok: false, hash, error: "state-not-verified", receipt: v.receipt };
+    return { ok: true, hash, receipt: v.receipt };
+  };
+  const executeStep = async (step, sendFn, verifyFn) => {
+    let lastHash = null;
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      if (lastHash) {
+        let receipt = null;
+        try {
+          receipt = await chain.getReceipt(lastHash);
+        } catch {
+          receipt = null;
+        }
+        if (receipt) {
+          const fin = await finish(step, lastHash, receipt, verifyFn);
+          if (fin.ok || fin.reverted) return fin;
+          lastErr = new Error(fin.error);
+          continue;
+        }
+        if (typeof chain.getTransaction === "function") {
+          let tx = null;
+          try {
+            tx = await chain.getTransaction(lastHash);
+          } catch {
+            tx = null;
+          }
+          if (tx) {
+            return { ok: false, pending: true, hash: lastHash, error: "still-pending" };
+          }
+        }
+        await failover("previous-tx-dropped");
+      }
+      try {
+        const hash = await sendFn();
+        if (!hash || !/^0x[0-9a-fA-F]{64}$/.test(String(hash))) {
+          lastErr = new Error("节点返回的 txHash 异常: " + String(hash).slice(0, 40));
+          await failover("bad-hash");
+          continue;
+        }
+        lastHash = hash;
+        emit("sent", { asset: step.asset, hash, attempt });
+        const receipt = await waitReceipt(hash);
+        if (!receipt) {
+          lastErr = new Error("等待回执超时: " + hash);
+          await failover("receipt-missing");
+          continue;
+        }
+        const fin = await finish(step, lastHash, receipt, verifyFn);
+        if (fin.ok || fin.reverted) return fin;
+        lastErr = new Error(fin.error);
+        if (fin.error === "state-not-verified" || fin.error === SILENT_KINDS.RECEIPT_MISSING) return fin;
+        await sleep2(Number(chain.retryDelayMs) || 50);
+      } catch (e) {
+        lastErr = e;
+        emit("send-failed", { asset: step.asset, error: String(e && e.message || e).slice(0, 200), attempt });
+        await failover("send-failed");
+        await sleep2(Number(chain.retryDelayMs) || 50);
+      }
+    }
+    return { ok: false, error: lastErr ? String(lastErr.message || lastErr) : "max-attempts" };
+  };
+  for (const token of tokens) {
+    let bal = 0n;
+    try {
+      bal = BigInt(await chain.getTokenBalance(token, w));
+    } catch (e) {
+      skipped.push({ asset: token, reason: "balance-read-failed", error: String(e && e.message || e) });
+      continue;
+    }
+    if (bal <= 0n) {
+      skipped.push({ asset: token, reason: "zero" });
+      continue;
+    }
+    const gasLimit = BigInt(tokenGasLimit[token] ?? tokenGasLimit.default ?? DEFAULT_TOKEN_GAS_LIMIT);
+    let gasPrice2 = 0n;
+    try {
+      gasPrice2 = BigInt(await chain.getGasPrice());
+    } catch {
+      gasPrice2 = 0n;
+    }
+    const gasCost = gasLimit * gasPrice2 * BigInt(bufferPct) / 100n;
+    const dust = BigInt(dustWei[token] ?? 0n);
+    if (dust > 0n && bal <= dust) {
+      skipped.push({ asset: token, reason: "dust", amount: bal });
+      emit("skipped", { asset: token, reason: "dust", amount: bal });
+      continue;
+    }
+    if (typeof quoteToNative === "function") {
+      let valued = null;
+      try {
+        valued = quoteToNative(token, bal);
+      } catch {
+        valued = null;
+      }
+      if (valued !== null && valued !== void 0 && BigInt(valued) > 0n && BigInt(valued) <= gasCost) {
+        skipped.push({ asset: token, reason: "below-gas-cost", amount: bal, valueWei: BigInt(valued), gasCostWei: gasCost });
+        emit("skipped", { asset: token, reason: "below-gas-cost", amount: bal });
+        continue;
+      }
+    }
+    const step = { kind: "token", asset: token, amount: bal, gasLimit };
+    const fin = await executeStep(
+      step,
+      () => chain.sendToken({ token, from: w, to: t, amount: bal, gasLimit }),
+      async () => {
+        const after = BigInt(await chain.getTokenBalance(token, w));
+        return after < bal;
+      }
+    );
+    if (fin.ok) {
+      swept.push({ asset: token, kind: "token", amount: bal, hash: fin.hash, gasUsed: fin.receipt?.gasUsed ?? null });
+      emit("swept", { asset: token, amount: bal, hash: fin.hash });
+    } else {
+      emit("failed", { asset: token, error: fin.error || "unknown", hash: fin.hash || null });
+      return { ok: false, status: "failed", failedAsset: token, error: fin.error || "unknown", swept, skipped, gasSpentWei, pending: Boolean(fin.pending) };
+    }
+  }
+  let nativeBal = 0n;
+  try {
+    nativeBal = BigInt(await chain.getNativeBalance(w));
+  } catch (e) {
+    return { ok: false, status: "failed", failedAsset: "BNB", error: "balance-read-failed: " + String(e && e.message || e), swept, skipped, gasSpentWei };
+  }
+  let gasPrice = 0n;
+  try {
+    gasPrice = BigInt(await chain.getGasPrice());
+  } catch {
+    gasPrice = 0n;
+  }
+  const native = planNativeStep({ nativeBalanceWei: nativeBal, gasPriceWei: gasPrice, gasLimit: nativeGasLimit, bufferPct, dustWei: nativeDustWei, pendingTokenGasWei: 0n });
+  if (native.skip) {
+    skipped.push({ asset: "BNB", reason: native.reason, amount: native.amount, reserveWei: native.gasReserveWei });
+    emit("skipped", { asset: "BNB", reason: native.reason, amount: native.amount });
+  } else {
+    const amount = native.amount;
+    const step = { kind: "native", asset: "BNB", amount, gasLimit: BigInt(nativeGasLimit) };
+    const fin = await executeStep(
+      step,
+      () => chain.sendNative({ from: w, to: t, value: amount, gasLimit: BigInt(nativeGasLimit) }),
+      async () => {
+        const after = BigInt(await chain.getNativeBalance(w));
+        return after < nativeBal && after <= native.gasReserveWei;
+      }
+    );
+    if (fin.ok) {
+      swept.push({ asset: "BNB", kind: "native", amount, hash: fin.hash, gasUsed: fin.receipt?.gasUsed ?? null, reserveWei: native.gasReserveWei });
+      emit("swept", { asset: "BNB", amount, hash: fin.hash });
+    } else {
+      emit("failed", { asset: "BNB", error: fin.error || "unknown", hash: fin.hash || null });
+      return { ok: false, status: "failed", failedAsset: "BNB", error: fin.error || "unknown", swept, skipped, gasSpentWei, pending: Boolean(fin.pending) };
+    }
+  }
+  const status = swept.length ? "swept" : "empty";
+  return { ok: true, status, swept, skipped, gasSpentWei };
+}
+
+// src/v9/ops/gas-policy.mjs
+var import_ethers3 = require("ethers");
+var GWEI = 1000000000n;
+function toWei(gweiLike) {
+  return (0, import_ethers3.parseUnits)(String(gweiLike), "gwei");
+}
+function fromWei(wei, decimals = 18) {
+  return (0, import_ethers3.formatUnits)(BigInt(wei), decimals);
+}
+function clampGasPrice(wei, { minGwei = 0.01, maxGwei = 10 } = {}) {
+  let v = BigInt(wei);
+  const max2 = toWei(maxGwei);
+  const min = toWei(minGwei);
+  if (min > max2) return max2;
+  if (v > max2) v = max2;
+  if (v < min) v = min;
+  return v;
+}
+function computeLegacyGasPrice({ baseGasPriceWei = null, fixedGwei = null, minGwei = 0.01, maxGwei = 10, mult = 1.25, accelerate = false, attempt = 1 } = {}) {
+  let gp;
+  if (fixedGwei !== null && fixedGwei !== void 0 && fixedGwei !== "" && Number(fixedGwei) > 0) {
+    gp = toWei(fixedGwei);
+  } else {
+    const base = baseGasPriceWei !== null && baseGasPriceWei !== void 0 ? BigInt(baseGasPriceWei) : GWEI;
+    gp = base * BigInt(Math.round(Number(mult) * 100)) / 100n;
+  }
+  if (accelerate && Number(attempt) > 1) gp = gp * 130n / 100n;
+  return clampGasPrice(gp, { minGwei, maxGwei });
+}
+function computeEip1559Fees({ baseFeeWei = 0n, priorityFeeWei = null, priorityMaxGwei = 1.5, minGwei = 0.01, maxGwei = 10, mult = 1.25, fixedGwei = null, accelerate = false, attempt = 1 } = {}) {
+  const prioMax = toWei(priorityMaxGwei);
+  const bump = accelerate && Number(attempt) > 1 ? 130n : 100n;
+  let prio = priorityFeeWei !== null && priorityFeeWei !== void 0 ? BigInt(priorityFeeWei) : toWei("0.5");
+  prio = prio * bump / 100n;
+  if (prio > prioMax) prio = prioMax;
+  let maxFee = (BigInt(baseFeeWei || 0n) * 2n + prio) * BigInt(Math.round(Number(mult) * 100)) * bump / 10000n;
+  if (maxFee === 0n) maxFee = GWEI;
+  maxFee = clampGasPrice(maxFee, { minGwei, maxGwei });
+  if (fixedGwei !== null && fixedGwei !== void 0 && fixedGwei !== "" && Number(fixedGwei) > 0) {
+    const g = clampGasPrice(toWei(fixedGwei), { minGwei, maxGwei });
+    maxFee = g;
+    prio = g > prioMax ? prioMax : g;
+  }
+  if (prio > maxFee) prio = maxFee;
+  return { maxFeePerGas: maxFee, maxPriorityFeePerGas: prio };
+}
+function computeGasLimit(estimate, { bufferPct = 105, cap = 8e5 } = {}) {
+  const est = BigInt(estimate);
+  let g = est * BigInt(Math.round(Number(bufferPct) || 105)) / 100n;
+  if (g < est) g = est;
+  const capB = BigInt(cap);
+  if (capB > 0n && g > capB) g = capB;
+  return g;
+}
+function txGasWei({ gasUsed, effectiveGasPrice }) {
+  return BigInt(gasUsed || 0) * BigInt(effectiveGasPrice || 0);
+}
+function evaluateGasAlert({ spentTodayWei = 0n, dailyLimitWei = 0n, txGasWei: txWei = 0n, prevAvgTxWei = 0n, spikeFactor = 5 } = {}) {
+  const reasons = [];
+  const limit = BigInt(dailyLimitWei || 0);
+  if (limit > 0n && BigInt(spentTodayWei || 0) >= limit) reasons.push("daily-limit-exceeded");
+  const avg = BigInt(prevAvgTxWei || 0);
+  const factor = BigInt(Math.max(1, Math.round(Number(spikeFactor) * 100)));
+  if (avg > 0n && BigInt(txWei || 0) > avg * factor / 100n) reasons.push("spike");
+  return { alert: reasons.length > 0, reasons };
+}
+function dayKeyCn(ts = Date.now()) {
+  return new Date(Number(ts) + 8 * 3600 * 1e3).toISOString().slice(0, 10);
+}
+var GasLedger = class {
+  constructor({ now = () => Date.now(), dayKeyFn = dayKeyCn } = {}) {
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.dayKeyFn = dayKeyFn;
+    this.days = /* @__PURE__ */ new Map();
+  }
+  _day(day) {
+    if (!this.days.has(day)) this.days.set(day, { wallets: /* @__PURE__ */ new Map(), totalGasUsed: 0n, totalWei: 0n });
+    return this.days.get(day);
+  }
+  record({ address, gasUsed, effectiveGasPrice = 0n, at = null } = {}) {
+    const ts = at === null || at === void 0 ? this.now() : Number(at);
+    const day = this.dayKeyFn(ts);
+    const d = this._day(day);
+    const addr = String(address || "").toLowerCase();
+    if (!d.wallets.has(addr)) d.wallets.set(addr, { txCount: 0, gasUsed: 0n, gasWei: 0n });
+    const w = d.wallets.get(addr);
+    const prevAvgTxWei = w.txCount > 0 ? w.gasWei / BigInt(w.txCount) : 0n;
+    const used = BigInt(gasUsed || 0);
+    const wei = used * BigInt(effectiveGasPrice || 0);
+    w.txCount++;
+    w.gasUsed += used;
+    w.gasWei += wei;
+    d.totalGasUsed += used;
+    d.totalWei += wei;
+    return {
+      day,
+      address: addr,
+      txGasWei: wei,
+      prevAvgTxWei,
+      walletDay: { txCount: w.txCount, gasUsed: w.gasUsed, gasWei: w.gasWei },
+      dayTotalWei: d.totalWei
+    };
+  }
+  walletDay(address, day = null) {
+    const k = day || this.dayKeyFn(this.now());
+    const d = this.days.get(k);
+    if (!d) return { txCount: 0, gasUsed: 0n, gasWei: 0n };
+    return d.wallets.get(String(address || "").toLowerCase()) || { txCount: 0, gasUsed: 0n, gasWei: 0n };
+  }
+  dayTotals(day = null) {
+    const k = day || this.dayKeyFn(this.now());
+    const d = this.days.get(k);
+    return d ? { totalGasUsed: d.totalGasUsed, totalWei: d.totalWei } : { totalGasUsed: 0n, totalWei: 0n };
+  }
+  toJSON() {
+    const out = { version: 1, days: {} };
+    for (const [day, d] of this.days) {
+      const wallets = {};
+      for (const [addr, w] of d.wallets) wallets[addr] = { txCount: w.txCount, gasUsed: w.gasUsed.toString(), gasWei: w.gasWei.toString() };
+      out.days[day] = { wallets, totalGasUsed: d.totalGasUsed.toString(), totalWei: d.totalWei.toString() };
+    }
+    return out;
+  }
+  load(obj) {
+    if (!obj || typeof obj !== "object" || !obj.days) return this;
+    this.days = /* @__PURE__ */ new Map();
+    for (const [day, d] of Object.entries(obj.days)) {
+      const wallets = /* @__PURE__ */ new Map();
+      for (const [addr, w] of Object.entries(d && d.wallets || {})) {
+        wallets.set(addr, { txCount: Number(w.txCount) || 0, gasUsed: BigInt(w.gasUsed || 0), gasWei: BigInt(w.gasWei || 0) });
+      }
+      this.days.set(day, { wallets, totalGasUsed: BigInt(d.totalGasUsed || 0), totalWei: BigInt(d.totalWei || 0) });
+    }
+    return this;
+  }
+};
+
+// src/v9/ops/proxy-transport.mjs
+var import_node_net = __toESM(require("node:net"), 1);
+var import_node_tls = __toESM(require("node:tls"), 1);
+var import_node_http2 = __toESM(require("node:http"), 1);
+var import_node_https2 = __toESM(require("node:https"), 1);
+init_errors();
+function parseProxyEndpoint(raw) {
+  let u;
+  try {
+    u = new URL(String(raw));
+  } catch {
+    throw new FatrisError("PROXY_URL_INVALID", "代理 URL 无效");
+  }
+  if (!["http:", "https:", "socks4:", "socks5:", "socks5h:"].includes(u.protocol)) throw new FatrisError("PROXY_URL_INVALID", "代理协议不受支持");
+  if (!u.hostname || !u.port) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机或端口");
+  const protocol = u.protocol.replace(":", "");
+  const username = u.username ? decodeURIComponent(u.username) : null;
+  const password = u.password ? decodeURIComponent(u.password) : null;
+  return { protocol, host: u.hostname, port: Number(u.port), username, password, hasCredentials: Boolean(username || password) };
+}
+function proxyErr(message, code) {
+  const e = new Error(message);
+  e.code = code;
+  e.proxyError = true;
+  return e;
+}
+var SocketReader = class {
+  constructor(socket) {
+    this.socket = socket;
+    this.buf = Buffer.alloc(0);
+    this.waiters = [];
+    this.ended = false;
+    this.error = null;
+    this._onData = (d) => {
+      this.buf = Buffer.concat([this.buf, d]);
+      this._flush();
+    };
+    this._onErr = (e) => {
+      this.error = e;
+      this._flush();
+    };
+    this._onClose = () => {
+      this.ended = true;
+      this._flush();
+    };
+    socket.on("data", this._onData);
+    socket.on("error", this._onErr);
+    socket.on("close", this._onClose);
+  }
+  _flush() {
+    while (this.waiters.length) {
+      const w = this.waiters[0];
+      if (this.buf.length >= w.n) {
+        this.waiters.shift();
+        const out = this.buf.subarray(0, w.n);
+        this.buf = this.buf.subarray(w.n);
+        w.resolve(out);
+      } else if (this.error) {
+        this.waiters.shift();
+        w.reject(this.error);
+      } else if (this.ended) {
+        this.waiters.shift();
+        w.reject(proxyErr("代理连接已关闭", "ECONNRESET"));
+      } else break;
+    }
+  }
+  read(n) {
+    if (this.buf.length >= n) {
+      const out = this.buf.subarray(0, n);
+      this.buf = this.buf.subarray(n);
+      return Promise.resolve(out);
+    }
+    if (this.error) return Promise.reject(this.error);
+    if (this.ended) return Promise.reject(proxyErr("代理连接已关闭", "ECONNRESET"));
+    return new Promise((resolve, reject) => this.waiters.push({ n, resolve, reject }));
+  }
+  detach() {
+    this.socket.removeListener("data", this._onData);
+    this.socket.removeListener("error", this._onErr);
+    this.socket.removeListener("close", this._onClose);
+    if (this.buf.length) {
+      try {
+        this.socket.unshift(this.buf);
+      } catch {
+      }
+    }
+    this.buf = Buffer.alloc(0);
+  }
+};
+function connectTcp(host, port, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const sock = import_node_net.default.connect({ host, port });
+    const timer = setTimeout(() => {
+      sock.destroy();
+      reject(proxyErr(`连接代理超时 ${host}:${port}`, "ETIMEDOUT"));
+    }, timeoutMs);
+    sock.once("connect", () => {
+      clearTimeout(timer);
+      resolve(sock);
+    });
+    sock.once("error", (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+}
+async function socks5Connect({ proxyHost, proxyPort, username = null, password = null, host, port, timeoutMs = 15e3 }) {
+  const sock = await connectTcp(proxyHost, proxyPort, timeoutMs);
+  const reader = new SocketReader(sock);
+  try {
+    const methods = [0];
+    if (username !== null || password !== null) methods.push(2);
+    sock.write(Buffer.from([5, methods.length, ...methods]));
+    const [ver, method] = await reader.read(2);
+    if (ver !== 5) throw proxyErr("SOCKS5 握手版本错误", "PROXY_CONNECT_FAILED");
+    if (method === 2) {
+      const u = Buffer.from(String(username || ""), "utf8");
+      const p = Buffer.from(String(password || ""), "utf8");
+      sock.write(Buffer.concat([Buffer.from([1, u.length]), u, Buffer.from([p.length]), p]));
+      const [av, st] = await reader.read(2);
+      if (av !== 1 || st !== 0) throw proxyErr("SOCKS5 用户名密码认证失败", "PROXY_AUTH_FAILED");
+    } else if (method !== 0) {
+      throw proxyErr("SOCKS5 代理不接受可用的认证方式", "PROXY_AUTH_FAILED");
+    }
+    const hb = Buffer.from(String(host), "utf8");
+    const portBuf = Buffer.from([Number(port) >> 8 & 255, Number(port) & 255]);
+    sock.write(Buffer.concat([Buffer.from([5, 1, 0, 3, hb.length]), hb, portBuf]));
+    const head = await reader.read(4);
+    if (head[0] !== 5) throw proxyErr("SOCKS5 响应版本错误", "PROXY_CONNECT_FAILED");
+    if (head[1] !== 0) throw proxyErr(`SOCKS5 CONNECT 失败 rep=${head[1]}`, "PROXY_CONNECT_FAILED");
+    let len = 0;
+    if (head[3] === 1) len = 4;
+    else if (head[3] === 3) {
+      const l = await reader.read(1);
+      len = l[0];
+    } else if (head[3] === 4) len = 16;
+    else throw proxyErr("SOCKS5 响应地址类型错误", "PROXY_CONNECT_FAILED");
+    if (len) await reader.read(len);
+    await reader.read(2);
+    reader.detach();
+    return sock;
+  } catch (e) {
+    try {
+      sock.destroy();
+    } catch {
+    }
+    throw e;
+  }
+}
+async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15e3 }) {
+  return new Promise((resolve, reject) => {
+    const headers = { Host: `${host}:${port}`, Connection: "keep-alive" };
+    if (proxy.hasCredentials) headers["Proxy-Authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
+    const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
+    const req = lib.request({ host: proxy.host, port: proxy.port, method: "CONNECT", path: `${host}:${port}`, headers, timeout: timeoutMs });
+    let settled = false;
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      fn(v);
+    };
+    req.once("connect", (res, socket, head) => {
+      if (res.statusCode !== 200) {
+        try {
+          socket.destroy();
+        } catch {
+        }
+        done(reject, proxyErr(`代理 CONNECT 返回 ${res.statusCode}`, res.statusCode === 407 ? "PROXY_AUTH_FAILED" : "PROXY_CONNECT_FAILED"));
+        return;
+      }
+      if (head && head.length) {
+        try {
+          socket.unshift(head);
+        } catch {
+        }
+      }
+      done(resolve, socket);
+    });
+    req.once("timeout", () => {
+      req.destroy();
+      done(reject, proxyErr("代理 CONNECT 超时", "ETIMEDOUT"));
+    });
+    req.once("error", (e) => done(reject, e));
+    req.end();
+  });
+}
+function normalizeHeaders(headers) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) out[String(k).toLowerCase()] = v;
+  return out;
+}
+function requestOverSocket({ socket, isHttps, host, port, path: path7, method, headers, body, timeoutMs, servername }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let tlsSock = null;
+    const timer = setTimeout(() => {
+      try {
+        socket.destroy();
+      } catch {
+      }
+      try {
+        tlsSock && tlsSock.destroy();
+      } catch {
+      }
+      done(reject, proxyErr("代理请求超时", "ETIMEDOUT"));
+    }, timeoutMs);
+    const done = (fn, v) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      fn(v);
+    };
+    let conn;
+    if (isHttps) {
+      tlsSock = import_node_tls.default.connect({ socket, servername: servername || host, ALPNProtocols: ["http/1.1"] });
+      tlsSock.once("error", (e) => done(reject, e));
+      conn = () => tlsSock;
+    } else {
+      conn = () => socket;
+    }
+    const lib = isHttps ? import_node_https2.default : import_node_http2.default;
+    let req;
+    try {
+      req = lib.request({ host, port, path: path7, method, headers, createConnection: conn, agent: false }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const out = { status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") };
+          try {
+            socket.destroy();
+          } catch {
+          }
+          try {
+            tlsSock && tlsSock.destroy();
+          } catch {
+          }
+          done(resolve, out);
+        });
+        res.on("error", (e) => done(reject, e));
+      });
+    } catch (e) {
+      done(reject, e);
+      return;
+    }
+    req.once("error", (e) => done(reject, e));
+    req.end(body);
+  });
+}
+async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, body = "", timeoutMs = 2e4 } = {}) {
+  const proxy = parseProxyEndpoint(proxyUrl);
+  const target = new URL(url);
+  const isHttps = target.protocol === "https:";
+  const host = target.hostname;
+  const port = Number(target.port || (isHttps ? 443 : 80));
+  const bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(body === void 0 || body === null ? "" : String(body), "utf8");
+  const reqHeaders = normalizeHeaders(headers);
+  reqHeaders.host = target.host;
+  reqHeaders["content-length"] = String(bodyBuf.length);
+  if (!reqHeaders.connection) reqHeaders.connection = "close";
+  const path7 = (target.pathname || "/") + (target.search || "");
+  if (proxy.protocol.startsWith("socks")) {
+    const socket2 = await socks5Connect({
+      proxyHost: proxy.host,
+      proxyPort: proxy.port,
+      username: proxy.username,
+      password: proxy.password,
+      host,
+      port,
+      timeoutMs
+    });
+    return requestOverSocket({ socket: socket2, isHttps, host, port, path: path7, method, headers: reqHeaders, body: bodyBuf, timeoutMs, servername: host });
+  }
+  if (!isHttps) {
+    return new Promise((resolve, reject) => {
+      const h = { ...reqHeaders };
+      if (proxy.hasCredentials) h["proxy-authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
+      const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
+      let settled = false;
+      const done = (fn, v) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(v);
+      };
+      const timer = setTimeout(() => {
+        try {
+          req.destroy();
+        } catch {
+        }
+        done(reject, proxyErr("代理请求超时", "ETIMEDOUT"));
+      }, timeoutMs);
+      const req = lib.request({ host: proxy.host, port: proxy.port, method, path: target.href, headers: h }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => done(resolve, { status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", (e) => done(reject, e));
+      });
+      req.once("error", (e) => done(reject, e));
+      req.end(bodyBuf);
+    });
+  }
+  const socket = await httpConnectTunnel({ proxy, host, port, timeoutMs });
+  return requestOverSocket({ socket, isHttps: true, host, port, path: path7, method, headers: reqHeaders, body: bodyBuf, timeoutMs, servername: host });
+}
+function createProxyFetch({ proxyUrl, timeoutMs = 2e4 } = {}) {
+  return async function proxyFetch(url, init = {}) {
+    const r = await requestViaProxy({
+      proxyUrl,
+      url,
+      method: init.method || "GET",
+      headers: init.headers || {},
+      body: init.body ?? "",
+      timeoutMs: init.timeoutMs || timeoutMs
+    });
+    return { status: r.status, headers: r.headers, text: async () => r.text };
+  };
+}
+
 // src/v9/entry.mjs
 var CAPTCHA_MODES = /* @__PURE__ */ new Set(["manual", "local-command", "external", "disabled"]);
 var EXTENSION_MODES = /* @__PURE__ */ new Set(["auto", "on", "off"]);
@@ -3608,7 +5505,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.11.0"),
+    version: String(raw.version || "1.12.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -3931,7 +5828,43 @@ function pageTransportFor(acct) {
     }
   };
 }
-async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound } = {}) {
+function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = false, fallbackDirect = true, headersBuilder = null, logger = null }) {
+  const base = String(baseUrl).replace(/\/+$/, "");
+  return {
+    kind: "proxy",
+    async request({ path: requestPath, body, token = null }) {
+      const headers = headersBuilder ? headersBuilder({ path: requestPath, body, token }) : buildMinimalHeaders({ token });
+      const payload = JSON.stringify(body ?? {});
+      try {
+        const r = await requestViaProxy({ proxyUrl, url: `${base}${requestPath}`, method: "POST", headers, body: payload, timeoutMs });
+        let parsed = r.text;
+        try {
+          parsed = r.text ? JSON.parse(r.text) : {};
+        } catch {
+        }
+        return { status: r.status, body: parsed };
+      } catch (err2) {
+        if (strict || !fallbackDirect) {
+          throw new FatrisError("PROXY_NETWORK_ERROR", `代理请求失败（严格模式，不降级直连）：${String(err2?.message || err2).slice(0, 160)}`, { cause: err2, retryable: true });
+        }
+        logger?.warn?.("proxy_failed_direct_fallback", "代理请求失败，按默认策略降级直连并告警", { errorCode: err2?.code || "PROXY_ERROR", detail: String(err2?.message || err2).slice(0, 120) });
+        try {
+          const resp = await fetch(`${base}${requestPath}`, { method: "POST", headers, body: payload, signal: AbortSignal.timeout(timeoutMs) });
+          const text = await resp.text();
+          let parsed = text;
+          try {
+            parsed = text ? JSON.parse(text) : {};
+          } catch {
+          }
+          return { status: resp.status, body: parsed };
+        } catch (e2) {
+          throw new FatrisError("PERMIT_NETWORK_ERROR", `许可服务网络错误：${e2.message}`, { cause: e2, retryable: true });
+        }
+      }
+    }
+  };
+}
+async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = true } = {}) {
   if (!ctx) throw new FatrisError("V9_NOT_CONFIGURED", "V9/FStar 许可引擎尚未配置");
   const profileId = String(profile || "v9").toLowerCase();
   const star = ctx.profiles[profileId];
@@ -3955,9 +5888,18 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
   }
   const delay = deterministicDelay(`${profileId}|${walletKey}`, roomNumber, exp);
   if (delay > 0) await sleep(delay);
-  if (ctx.browser.auto) await ensureAccountPage(acct);
+  if (ctx.browser.auto && !proxyUrl) await ensureAccountPage(acct);
   let transport;
-  if (acct.page) transport = pageTransportFor(acct);
+  if (proxyUrl) transport = createProxiedTransport({
+    baseUrl: star.apiBase,
+    proxyUrl,
+    timeoutMs: 3e4,
+    strict: Boolean(proxyStrict),
+    fallbackDirect: proxyFallbackDirect !== false,
+    headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
+    logger: ctx.logger
+  });
+  else if (acct.page) transport = pageTransportFor(acct);
   else transport = createNodeTransport({
     baseUrl: star.apiBase,
     fetchImpl: fetch,
@@ -4052,23 +5994,28 @@ var _test = {
   createEnvironmentProfile,
   parseCaptchaDetails,
   validatePermit,
-  deterministicDelay: (...args) => deterministicDelay(...args)
+  deterministicDelay: (...args) => deterministicDelay(...args),
+  createProxiedTransport
 };
+var ops = ops_exports;
 globalThis.__FTSV9 = {
   configure,
   acquirePermit,
   getStatus,
   close,
+  ops: ops_exports,
   _test
 };
 var entry_default = globalThis.__FTSV9;
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  OPS,
   _test,
   acquirePermit,
   close,
   configure,
-  getStatus
+  getStatus,
+  ops
 });
 })();
 'use strict';
@@ -4109,8 +6056,8 @@ const MODE = process.argv[2] || 'run';
 const DRY_RUN = MODE === 'dry-run';
 const SELFTEST = MODE === 'selftest';
 // v1.7.1: 引擎日志版本与发行包版本统一，不再出现两套互不相同的版本号。
-// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.11.0。
-const APP_VERSION = process.env.FTS_APP_VERSION || '1.11.0';
+// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.12.0。
+const APP_VERSION = process.env.FTS_APP_VERSION || '1.12.0';
 const VERSION = APP_VERSION;
 // 提示文案里的启动命令: Windows 上应显示 .ps1 的写法
 const LAUNCH = process.env.FTS_LAUNCHER === 'ps1'
@@ -4268,10 +6215,10 @@ const CFG = {
   PROBE_TIMEOUT_MS: cfgNum(process.env.FTS_PROBE_TIMEOUT_MS ?? userCfg.PROBE_TIMEOUT_MS, 5000, 'PROBE_TIMEOUT_MS'),
   MAX_RPC_RETRY: cfgNum(process.env.FTS_RPC_RETRY, 3, 'MAX_RPC_RETRY'),
   TX_WAIT_MS: cfgNum(process.env.FTS_TX_WAIT_MS, 90000, 'TX_WAIT_MS'),
-  GAS_MULT: cfgNum(process.env.FTS_GAS_MULT, 1.25, 'GAS_MULT'),
+  GAS_MULT: cfgNum(process.env.FTS_GAS_MULT ?? userCfg.GAS_MULT, 1.25, 'GAS_MULT'),
   // 下限要低于默认的固定价(0.05)，否则 capGwei 会把 0.05 悄悄顶到下限
-  GAS_MIN_GWEI: cfgNum(process.env.FTS_GAS_MIN_GWEI, 0.01, 'GAS_MIN_GWEI'),
-  GAS_MAX_GWEI: cfgNum(process.env.FTS_GAS_MAX_GWEI, 10, 'GAS_MAX_GWEI'),
+  GAS_MIN_GWEI: cfgNum(process.env.FTS_GAS_MIN_GWEI ?? userCfg.GAS_MIN_GWEI, 0.01, 'GAS_MIN_GWEI'),
+  GAS_MAX_GWEI: cfgNum(process.env.FTS_GAS_MAX_GWEI ?? userCfg.GAS_MAX_GWEI, 10, 'GAS_MAX_GWEI'),
   // 手续费默认"固定 0.05 gwei"。
   // 约定: config.json 里 GAS_GWEI 缺省 = 用默认 0.05；显式写 null = 自动模式(按链上价上浮)
   GAS_FIXED_GWEI: (() => {
@@ -4509,7 +6456,76 @@ const CFG = {
   })(),
   FSTAR_DAILY_ENTRY_LIMIT: cfgNum(process.env.FTS_FSTAR_DAILY_ENTRY_LIMIT ?? userCfg.FSTAR_DAILY_ENTRY_LIMIT, 0, 'FSTAR_DAILY_ENTRY_LIMIT'),
   // 中奖 claimWin 的最小输出滑点(与官网默认一致 300 bps = 3%)
-  CLAIM_WIN_SLIPPAGE_BPS: cfgNum(process.env.FTS_CLAIM_WIN_SLIPPAGE_BPS ?? userCfg.CLAIM_WIN_SLIPPAGE_BPS, 300, 'CLAIM_WIN_SLIPPAGE_BPS')
+  CLAIM_WIN_SLIPPAGE_BPS: cfgNum(process.env.FTS_CLAIM_WIN_SLIPPAGE_BPS ?? userCfg.CLAIM_WIN_SLIPPAGE_BPS, 300, 'CLAIM_WIN_SLIPPAGE_BPS'),
+
+  // ================= v1.12.0: 多代理调度 / 封禁归因 / 静默失败 / 归集 / Gas =================
+  // PROXY_POOL: 元素可为 "http://user:pass@host:port" 或 { url, type:'residential'|'datacenter', region:'sg', rpcNodes:[...] }。
+  // 未配置(默认 []) = 直连单出口，行为与旧版完全一致（不启动代理调度）。
+  PROXY_POOL: (() => {
+    const raw = process.env.FTS_PROXY_POOL;
+    if (raw !== undefined && raw !== '') return String(raw).split(',').map(s => s.trim()).filter(Boolean);
+    const v = userCfg.PROXY_POOL;
+    if (v === undefined || v === null) return [];
+    if (Array.isArray(v)) return v;
+    if (typeof v === 'string') {
+      try { const p = JSON.parse(v); if (Array.isArray(p)) return p; } catch (e) { }
+      return v.split(',').map(s => s.trim()).filter(Boolean);
+    }
+    cfgProblems.push('config.json 的 PROXY_POOL 应该是数组或逗号分隔字符串，已忽略');
+    return [];
+  })(),
+  PROXY_CAPACITY_C: cfgNum(process.env.FTS_PROXY_CAPACITY_C ?? userCfg.PROXY_CAPACITY_C, 6, 'PROXY_CAPACITY_C'),
+  PROXY_WINDOW_MS: cfgNum(process.env.FTS_PROXY_WINDOW_MS ?? userCfg.PROXY_WINDOW_MS, 600000, 'PROXY_WINDOW_MS'),
+  PROXY_COOLDOWN_MS: cfgNum(process.env.FTS_PROXY_COOLDOWN_MS ?? userCfg.PROXY_COOLDOWN_MS, 300000, 'PROXY_COOLDOWN_MS'),
+  PROXY_BAN_COOLDOWN_MS: cfgNum(process.env.FTS_PROXY_BAN_COOLDOWN_MS ?? userCfg.PROXY_BAN_COOLDOWN_MS, 3600000, 'PROXY_BAN_COOLDOWN_MS'),
+  PROXY_STRICT: cfgBool(process.env.FTS_PROXY_STRICT ?? userCfg.PROXY_STRICT, false, 'PROXY_STRICT'),
+  PROXY_FALLBACK_DIRECT: cfgBool(process.env.FTS_PROXY_FALLBACK_DIRECT ?? userCfg.PROXY_FALLBACK_DIRECT, true, 'PROXY_FALLBACK_DIRECT'),
+  PROXY_ATTRIBUTION: cfgBool(process.env.FTS_PROXY_ATTRIBUTION ?? userCfg.PROXY_ATTRIBUTION, true, 'PROXY_ATTRIBUTION'),
+  PROXY_BAN_MIN_WALLETS: cfgNum(process.env.FTS_PROXY_BAN_MIN_WALLETS ?? userCfg.PROXY_BAN_MIN_WALLETS, 2, 'PROXY_BAN_MIN_WALLETS'),
+  PROXY_WALLET_BAN_PROXIES: cfgNum(process.env.FTS_PROXY_WALLET_BAN_PROXIES ?? userCfg.PROXY_WALLET_BAN_PROXIES, 2, 'PROXY_WALLET_BAN_PROXIES'),
+  PROXY_ATTRIBUTION_WINDOW_MS: cfgNum(process.env.FTS_PROXY_ATTRIBUTION_WINDOW_MS ?? userCfg.PROXY_ATTRIBUTION_WINDOW_MS, 900000, 'PROXY_ATTRIBUTION_WINDOW_MS'),
+  RPC_REGION_MAP: (userCfg.RPC_REGION_MAP && typeof userCfg.RPC_REGION_MAP === 'object' && !Array.isArray(userCfg.RPC_REGION_MAP)) ? userCfg.RPC_REGION_MAP : {},
+  CAPACITY_POLICY: String(process.env.FTS_CAPACITY_POLICY || userCfg.CAPACITY_POLICY || 'warn').toLowerCase(),
+  CAPACITY_WINDOW_DEMAND: cfgNum(process.env.FTS_CAPACITY_WINDOW_DEMAND ?? userCfg.CAPACITY_WINDOW_DEMAND, 0, 'CAPACITY_WINDOW_DEMAND'),
+  CAPACITY_ACK: cfgBool(process.env.FTS_CAPACITY_ACK ?? userCfg.CAPACITY_ACK, false, 'CAPACITY_ACK'),
+  // ---- 新钱包自动创建 + 最小运营资金 ----
+  WALLET_AUTO_CREATE: cfgBool(process.env.FTS_WALLET_AUTO_CREATE ?? userCfg.WALLET_AUTO_CREATE, false, 'WALLET_AUTO_CREATE'),
+  WALLET_PARENT_ACCOUNT: cfgStr(process.env.FTS_WALLET_PARENT_ACCOUNT ?? userCfg.WALLET_PARENT_ACCOUNT, '', 'WALLET_PARENT_ACCOUNT'),
+  WALLET_AUTO_FUND: cfgBool(process.env.FTS_WALLET_AUTO_FUND ?? userCfg.WALLET_AUTO_FUND, true, 'WALLET_AUTO_FUND'),
+  WALLET_FUND_BNB: cfgNum(process.env.FTS_WALLET_FUND_BNB ?? userCfg.WALLET_FUND_BNB, 0.003, 'WALLET_FUND_BNB'),
+  WALLET_FUND_USDT: cfgNum(process.env.FTS_WALLET_FUND_USDT ?? userCfg.WALLET_FUND_USDT, 10, 'WALLET_FUND_USDT'),
+  // ---- 日终资金归集 ----
+  SWEEP_ENABLED: cfgBool(process.env.FTS_SWEEP_ENABLED ?? userCfg.SWEEP_ENABLED, false, 'SWEEP_ENABLED'),
+  SWEEP_ACCOUNT: cfgStr(process.env.FTS_SWEEP_ACCOUNT ?? userCfg.SWEEP_ACCOUNT, '', 'SWEEP_ACCOUNT'),
+  SWEEP_WHITELIST: (() => {
+    const v = process.env.FTS_SWEEP_WHITELIST !== undefined ? process.env.FTS_SWEEP_WHITELIST : userCfg.SWEEP_WHITELIST;
+    if (v === undefined || v === null || v === '') return [];
+    if (Array.isArray(v)) return v.map(String);
+    if (typeof v === 'string') return v.split(',').map(s => s.trim()).filter(Boolean);
+    return [];
+  })(),
+  SWEEP_TOKENS: cfgArr(process.env.FTS_SWEEP_TOKENS ? String(process.env.FTS_SWEEP_TOKENS).split(',') : userCfg.SWEEP_TOKENS, ['USDT', 'FTS', 'FSTAR'], 'SWEEP_TOKENS').map(s => String(s).trim()).filter(Boolean),
+  SWEEP_DUST: (userCfg.SWEEP_DUST && typeof userCfg.SWEEP_DUST === 'object' && !Array.isArray(userCfg.SWEEP_DUST)) ? userCfg.SWEEP_DUST : {},
+  SWEEP_GAS_RESERVE_PCT: cfgNum(process.env.FTS_SWEEP_GAS_RESERVE_PCT ?? userCfg.SWEEP_GAS_RESERVE_PCT, 130, 'SWEEP_GAS_RESERVE_PCT'),
+  SWEEP_TIME: cfgStr(process.env.FTS_SWEEP_TIME ?? userCfg.SWEEP_TIME, '23:55', 'SWEEP_TIME'),
+  SWEEP_CHECK_MS: cfgNum(process.env.FTS_SWEEP_CHECK_MS ?? userCfg.SWEEP_CHECK_MS, 30000, 'SWEEP_CHECK_MS'),
+  // ---- 节点静默失败检测 ----
+  SILENT_FAIL_DETECT: cfgBool(process.env.FTS_SILENT_FAIL_DETECT ?? userCfg.SILENT_FAIL_DETECT, true, 'SILENT_FAIL_DETECT'),
+  SILENT_FAIL_THRESHOLD: cfgNum(process.env.FTS_SILENT_FAIL_THRESHOLD ?? userCfg.SILENT_FAIL_THRESHOLD, 2, 'SILENT_FAIL_THRESHOLD'),
+  SILENT_FAIL_COOLDOWN_MS: cfgNum(process.env.FTS_SILENT_FAIL_COOLDOWN_MS ?? userCfg.SILENT_FAIL_COOLDOWN_MS, 60000, 'SILENT_FAIL_COOLDOWN_MS'),
+  // ---- Gas 节省 / 统计 ----
+  // GAS_ACCELERATE 默认 false: 重试(attempt>1)不加价；开启后仅在重试时加价 30% 且仍受 GAS_MAX_GWEI 上限约束。
+  GAS_ACCELERATE: cfgBool(process.env.FTS_GAS_ACCELERATE ?? userCfg.GAS_ACCELERATE, false, 'GAS_ACCELERATE'),
+  GAS_DAILY_ALERT_WEI: (() => {
+    const v = process.env.FTS_GAS_DAILY_ALERT_WEI ?? userCfg.GAS_DAILY_ALERT_WEI;
+    if (v === undefined || v === null || v === '') {
+      const b = Number(process.env.FTS_GAS_DAILY_ALERT_BNB ?? userCfg.GAS_DAILY_ALERT_BNB ?? 0);
+      return Number.isFinite(b) && b > 0 ? ethers.parseEther(String(b)) : 0n;
+    }
+    try { return BigInt(v); } catch (e) { return 0n; }
+  })(),
+  GAS_SPIKE_FACTOR: cfgNum(process.env.FTS_GAS_SPIKE_FACTOR ?? userCfg.GAS_SPIKE_FACTOR, 5, 'GAS_SPIKE_FACTOR'),
+  GAS_STATS_FILE: cfgStr(process.env.FTS_GAS_STATS_FILE ?? userCfg.GAS_STATS_FILE, 'gas-stats.json', 'GAS_STATS_FILE')
 };
 
 // ---------------- 配置自检 ----------------
@@ -4687,6 +6703,29 @@ function validateCfg() {
     p.push(`CLAIM_WIN_SLIPPAGE_BPS(${CFG.CLAIM_WIN_SLIPPAGE_BPS}) 超出 0~5000，已改为 300`);
     CFG.CLAIM_WIN_SLIPPAGE_BPS = 300;
   }
+  // ---- v1.12.0 多代理 / 容量 / 归集 / 静默失败 / Gas 边界 ----
+  if (!Number.isFinite(CFG.PROXY_CAPACITY_C) || CFG.PROXY_CAPACITY_C < 1 || CFG.PROXY_CAPACITY_C > 100) {
+    p.push(`PROXY_CAPACITY_C(${CFG.PROXY_CAPACITY_C}) 应为 1~100 的整数，已改为 6`);
+    CFG.PROXY_CAPACITY_C = 6;
+  }
+  CFG.PROXY_CAPACITY_C = Math.floor(CFG.PROXY_CAPACITY_C);
+  const __durDefaults = { PROXY_WINDOW_MS: 600000, PROXY_COOLDOWN_MS: 300000, PROXY_BAN_COOLDOWN_MS: 3600000, PROXY_ATTRIBUTION_WINDOW_MS: 900000 };
+  for (const k of Object.keys(__durDefaults)) {
+    if (!Number.isFinite(CFG[k]) || CFG[k] < 1000) { p.push(`${k}(${CFG[k]}) 无效(<1000ms)，已改为 ${__durDefaults[k]}`); CFG[k] = __durDefaults[k]; }
+  }
+  if (!['warn', 'throttle', 'block'].includes(CFG.CAPACITY_POLICY)) { p.push(`CAPACITY_POLICY 只能是 warn/throttle/block，当前 "${CFG.CAPACITY_POLICY}"，已改为 warn`); CFG.CAPACITY_POLICY = 'warn'; }
+  if (!(Number(CFG.CAPACITY_WINDOW_DEMAND) >= 0)) CFG.CAPACITY_WINDOW_DEMAND = 0;
+  if (!Number.isFinite(CFG.PROXY_BAN_MIN_WALLETS) || CFG.PROXY_BAN_MIN_WALLETS < 2) CFG.PROXY_BAN_MIN_WALLETS = 2;
+  if (!Number.isFinite(CFG.PROXY_WALLET_BAN_PROXIES) || CFG.PROXY_WALLET_BAN_PROXIES < 2) CFG.PROXY_WALLET_BAN_PROXIES = 2;
+  if (!Number.isFinite(CFG.SILENT_FAIL_THRESHOLD) || CFG.SILENT_FAIL_THRESHOLD < 1) CFG.SILENT_FAIL_THRESHOLD = 2;
+  CFG.SILENT_FAIL_THRESHOLD = Math.floor(CFG.SILENT_FAIL_THRESHOLD);
+  if (!Number.isFinite(CFG.SILENT_FAIL_COOLDOWN_MS) || CFG.SILENT_FAIL_COOLDOWN_MS < 1000) CFG.SILENT_FAIL_COOLDOWN_MS = 60000;
+  if (!Number.isFinite(CFG.SWEEP_GAS_RESERVE_PCT) || CFG.SWEEP_GAS_RESERVE_PCT < 100 || CFG.SWEEP_GAS_RESERVE_PCT > 300) { p.push(`SWEEP_GAS_RESERVE_PCT(${CFG.SWEEP_GAS_RESERVE_PCT}) 应为 100~300，已改为 130`); CFG.SWEEP_GAS_RESERVE_PCT = 130; }
+  if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(String(CFG.SWEEP_TIME || ''))) { p.push(`SWEEP_TIME(${CFG.SWEEP_TIME}) 应为 HH:MM(UTC+8)，已改为 23:55`); CFG.SWEEP_TIME = '23:55'; }
+  if (!Number.isFinite(CFG.SWEEP_CHECK_MS) || CFG.SWEEP_CHECK_MS < 1000) CFG.SWEEP_CHECK_MS = 30000;
+  if (!Number.isFinite(CFG.WALLET_FUND_BNB) || CFG.WALLET_FUND_BNB < 0) CFG.WALLET_FUND_BNB = 0.003;
+  if (!Number.isFinite(CFG.WALLET_FUND_USDT) || CFG.WALLET_FUND_USDT < 0) CFG.WALLET_FUND_USDT = 10;
+  if (!Number.isFinite(CFG.GAS_SPIKE_FACTOR) || CFG.GAS_SPIKE_FACTOR < 1.5) CFG.GAS_SPIKE_FACTOR = 5;
   return p.concat(cfgProblems);
 }
 
@@ -5307,6 +7346,633 @@ class RpcManager {
 const mgr = new RpcManager(CFG.HTTP_POOL);
 const instances = [];
 
+// ================= v1.12.0: 运维调度层（多代理池 / 归因 / 容量 / 静默失败 / 归集 / Gas） =================
+// 说明: 这些能力由 V9 引擎包内的 ops 模块提供纯逻辑，这里只做与主引擎的接线。
+//       未配置 PROXY_POOL 时 = 直连单出口，旧行为完全不变（旧回归场景全部走这条路径）。
+const V9OPS = (V9ENGINE && V9ENGINE.ops) || null;
+const OPS = {
+  pool: null,          // ProxyPool
+  affinity: null,      // AffinityScheduler
+  attributor: null,    // BanAttributor
+  silent: null,        // SilentFailureTracker
+  gas: null,           // GasLedger
+  admitted: null,      // Set<addr>  throttle 策略下放行的钱包
+  appliedVerdicts: new Set(),
+  alertLastAt: 0,
+  alertLastMsg: '',
+  rr: 0,
+  pkByAddr: new Map(), // address(lower) -> privateKey（归集/新钱包用，绝不落日志）
+  inited: false,
+};
+
+function opsAvailable() { return !!(V9OPS && typeof V9OPS.ProxyPool === 'function'); }
+
+function loadGasStats() {
+  try {
+    const f = path.join(ROOT, CFG.GAS_STATS_FILE || 'gas-stats.json');
+    if (fs.existsSync(f)) OPS.gas.load(JSON.parse(fs.readFileSync(f, 'utf8')));
+  } catch (e) { /* 统计文件损坏不影响主流程 */ }
+}
+function saveGasStats() {
+  try {
+    const f = path.join(ROOT, CFG.GAS_STATS_FILE || 'gas-stats.json');
+    const tmp = f + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(OPS.gas.toJSON()));
+    fs.renameSync(tmp, f);
+  } catch (e) { /* ignore */ }
+}
+
+function opsInit() {
+  if (!opsAvailable() || OPS.inited) return;
+  OPS.inited = true;
+  OPS.silent = new V9OPS.SilentFailureTracker({ threshold: CFG.SILENT_FAIL_THRESHOLD, cooldownMs: CFG.SILENT_FAIL_COOLDOWN_MS });
+  OPS.gas = new V9OPS.GasLedger();
+  loadGasStats();
+  if (Array.isArray(CFG.PROXY_POOL) && CFG.PROXY_POOL.length) {
+    OPS.pool = new V9OPS.ProxyPool({
+      capacity: CFG.PROXY_CAPACITY_C, windowMs: CFG.PROXY_WINDOW_MS,
+      cooldownMs: CFG.PROXY_COOLDOWN_MS, banCooldownMs: CFG.PROXY_BAN_COOLDOWN_MS,
+    });
+    for (const e of CFG.PROXY_POOL) {
+      const before = OPS.pool.invalid.length;
+      OPS.pool.add(e);
+      if (OPS.pool.invalid.length > before) {
+        const inv = OPS.pool.invalid[OPS.pool.invalid.length - 1];
+        warn('SYS', `[代理池] 忽略无效代理 ${inv.label}: ${inv.error}`);
+      }
+    }
+    if (OPS.pool.size) {
+      const nodes = (nodePool.enabled ? nodePool.nodes : []).map(n => ({ url: n.url, latencyMs: n.latency || Infinity, region: CFG.RPC_REGION_MAP[n.url] || null }));
+      if (!nodes.length) for (const u of CFG.HTTP_POOL) nodes.push({ url: u, latencyMs: Infinity, region: CFG.RPC_REGION_MAP[u] || null });
+      OPS.affinity = new V9OPS.AffinityScheduler({ pool: OPS.pool, rpcNodes: nodes, regionRpcMap: CFG.RPC_REGION_MAP });
+      const snap = OPS.pool.snapshot();
+      const resi = snap.proxies.filter(p => p.type === 'residential').length, dc = snap.proxies.filter(p => p.type === 'datacenter').length;
+      info('SYS', `[代理池] 已加载 ${snap.total} 个代理(住宅=${resi} 机房=${dc} 未知=${snap.total - resi - dc}); 每代理安全容量 C=${CFG.PROXY_CAPACITY_C}/${Math.round(CFG.PROXY_WINDOW_MS / 1000)}s; 冷却=${Math.round(CFG.PROXY_COOLDOWN_MS / 1000)}s; 封禁冷却=${Math.round(CFG.PROXY_BAN_COOLDOWN_MS / 1000)}s; 严格模式=${CFG.PROXY_STRICT ? '开' : '关'}; 封禁归因=${CFG.PROXY_ATTRIBUTION ? '开' : '关'}; 容量策略=${CFG.CAPACITY_POLICY}`);
+    } else {
+      warn('SYS', '[代理池] PROXY_POOL 中没有有效代理，按直连模式运行');
+    }
+    OPS.attributor = new V9OPS.BanAttributor({
+      windowMs: CFG.PROXY_ATTRIBUTION_WINDOW_MS, minWalletsForIpBan: CFG.PROXY_BAN_MIN_WALLETS,
+      minProxiesForWalletBan: CFG.PROXY_WALLET_BAN_PROXIES,
+    });
+  }
+}
+
+function proxyLabelOf(proxyId) {
+  const p = OPS.pool && OPS.pool.get(proxyId);
+  return p ? p.label : String(proxyId || '-');
+}
+
+// ---- 资源提醒: P × C vs W ----
+function activeSchedWallets() {
+  return instances.filter(i => i && !i.quarantined && !i.swept);
+}
+function capacitySnapshot() {
+  let proxies;
+  if (OPS.pool && OPS.pool.size) {
+    const now = Date.now();
+    proxies = OPS.pool.list().map(p => ({ usable: OPS.pool.isUsable(p.id, now) }));
+  } else {
+    proxies = [{ usable: true }];   // 直连: 单个出口
+  }
+  return V9OPS.evaluateCapacity({
+    wallets: activeSchedWallets().length, proxies, capacity: CFG.PROXY_CAPACITY_C,
+    policy: CFG.CAPACITY_POLICY, windowDemand: CFG.CAPACITY_WINDOW_DEMAND,
+  });
+}
+function reassessCapacity(reason = 'init') {
+  if (!V9OPS || typeof V9OPS.evaluateCapacity !== 'function') return null;
+  const ev = capacitySnapshot();
+  const changed = ev.message !== OPS.alertLastMsg;
+  if (ev.insufficient) {
+    if (changed || Date.now() - OPS.alertLastAt > 60000) {
+      warn('SYS', `[ALERT][CAPACITY] ${ev.message} (触发: ${reason})`);
+      try {
+        if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+        fs.appendFileSync(path.join(LOG_DIR, 'alerts.jsonl'), JSON.stringify(Object.assign({ ts: new Date().toISOString(), type: 'capacity', reason }, ev)) + '\n');
+      } catch (e) { /* 告警文件写失败不影响主流程 */ }
+      OPS.alertLastAt = Date.now();
+      OPS.alertLastMsg = ev.message;
+    }
+  } else {
+    if (OPS.alertLastMsg && changed) info('SYS', `[CAPACITY] 资源恢复充足: P=${ev.P} W=${ev.W} C=${ev.C} 承载=${ev.totalCapacity} (触发: ${reason})`);
+    OPS.alertLastMsg = ev.message;
+  }
+  if (CFG.CAPACITY_POLICY === 'throttle') {
+    const list = activeSchedWallets();
+    const admitted = new Set(list.slice(0, ev.activeLimit).map(i => i.address.toLowerCase()));
+    if (OPS.admitted) {
+      for (const i of list) {
+        const a = i.address.toLowerCase();
+        if (!OPS.admitted.has(a) && admitted.has(a)) info(i.address, `[CAPACITY] 排队结束，按代理容量放行 (P=${ev.P} C=${ev.C})`);
+      }
+    }
+    OPS.admitted = admitted;
+    for (const i of list) {
+      if (!admitted.has(i.address.toLowerCase())) warnOnce(i.address, `[CAPACITY] 代理容量不足: 该钱包排队等待 (P=${ev.P} C=${ev.C} W=${ev.W}; 策略=throttle)，不会在同一 IP 超额发证`, 60000);
+    }
+  } else {
+    OPS.admitted = null;
+  }
+  return ev;
+}
+
+/**
+ * 发证闸门: 每代理滑动时间窗令牌计数（C 次/窗口）。返回 { allowed, proxyId, proxyUrl } 或 { allowed:false, reason }。
+ * 未配置代理池 → 直接放行（旧行为）。
+ */
+function permitGate(inst) {
+  if (!OPS.pool || !OPS.pool.size) return { allowed: true, proxyId: null, proxyUrl: null };
+  const w = inst.address.toLowerCase();
+  if (OPS.admitted && !OPS.admitted.has(w)) return { allowed: false, reason: 'throttle-queued' };
+  const tried = [];
+  let proxyId = OPS.affinity.bindWallet(w, { exclude: tried });
+  while (proxyId) {
+    if (OPS.pool.tryAcquirePermit(proxyId)) {
+      inst.proxyId = proxyId;
+      return { allowed: true, proxyId, proxyUrl: OPS.pool.get(proxyId).url };
+    }
+    tried.push(proxyId);
+    proxyId = OPS.affinity.rebindWallet(w, { exclude: tried });
+  }
+  warnOnce(inst.address, `[代理调度] 可用代理时间窗发证容量已满 (C=${CFG.PROXY_CAPACITY_C}/${Math.round(CFG.PROXY_WINDOW_MS / 1000)}s; 可用代理 ${OPS.pool.usableIds().length}/${OPS.pool.size})，本轮排队等待冷却/轮换，不会在同一 IP 超额发证`, 15000);
+  return { allowed: false, reason: 'capacity' };
+}
+
+function recordPermitEvidence(inst, ctx) {
+  if (!OPS.attributor || !CFG.PROXY_ATTRIBUTION) return;
+  const base = { wallet: inst.address, proxyId: ctx.proxyId || inst.proxyId || null, channel: ctx.channel };
+  if (!base.proxyId) return;
+  if (ctx.ok) {
+    OPS.attributor.record(Object.assign(base, { kind: V9OPS.OUTCOME.SUCCESS }));
+    if (OPS.pool) OPS.pool.onSuccess(base.proxyId, ctx.latencyMs != null ? { latencyMs: ctx.latencyMs } : {});
+    processAttribution();
+    return;
+  }
+  const cls = V9OPS.classifyPermitError(ctx.error);
+  OPS.attributor.record(Object.assign(base, { kind: cls.kind, status: cls.status, code: cls.code, detail: String(ctx.error && ctx.error.message || '').slice(0, 200) }));
+  if (cls.kind === V9OPS.OUTCOME.NGINX_403) {
+    if (OPS.pool) OPS.pool.markBanned(base.proxyId, 'nginx403');
+    warn('SYS', `[归因] IP 封禁(高置信度): 代理 ${proxyLabelOf(base.proxyId)} 返回 nginx 裸 403 → 标记 banned 并停用；受影响钱包迁移到新代理`);
+  } else if (cls.kind === V9OPS.OUTCOME.CAPTCHA_REQUIRED) {
+    if (OPS.pool) OPS.pool.onCaptcha(base.proxyId);
+    warnOnce('SYS', `[归因] CAPTCHA_REQUIRED → IP 级频控信号: 代理 ${proxyLabelOf(base.proxyId)} 冷却 ${Math.round(CFG.PROXY_COOLDOWN_MS / 1000)}s 并轮换; 不判为钱包封禁, 不废弃钱包 (code=${cls.code || '-'})`, 30000);
+  } else if (cls.kind === V9OPS.OUTCOME.NETWORK || cls.kind === V9OPS.OUTCOME.TRANSIENT) {
+    if (OPS.pool) OPS.pool.onFailure(base.proxyId, cls.code || cls.kind);
+  } else if (cls.kind === V9OPS.OUTCOME.APP_ERROR) {
+    // 应用层拒绝(非 CAPTCHA / 非 nginx 裸 403): 不立即定罪。换一个干净代理复核:
+    //   换代理后恢复 → 支持 IP 侧问题(多钱包同代理失败+干净代理恢复)；多个干净代理仍被拒 → 钱包受限证据。
+    if (OPS.pool && OPS.affinity) {
+      const cur = base.proxyId;
+      const np = OPS.affinity.rebindWallet(inst.address, { exclude: [cur] });
+      if (np) warnOnce(inst.address, `[归因] 应用层拒绝(code=${cls.code || cls.status || '-'}) → 换干净代理复核: ${proxyLabelOf(cur)} → ${proxyLabelOf(np)}`, 30000);
+      else warnOnce(inst.address, `[归因] 应用层拒绝(code=${cls.code || cls.status || '-'})，暂无其它可用代理可复核(不据此判钱包封禁)`, 30000);
+    }
+  }
+  processAttribution();
+}
+
+/** Evaluate attribution rules over collected evidence and apply high-confidence verdicts only. */
+function processAttribution() {
+  if (!OPS.attributor || !V9OPS || typeof V9OPS.verdictKey !== 'function') return;
+  let res;
+  try { res = OPS.attributor.evaluate(); } catch (e) { return; }
+  for (const v of res.ipBans || []) {
+    const key = V9OPS.verdictKey(v);
+    if (OPS.appliedVerdicts.has(key)) continue;
+    OPS.appliedVerdicts.add(key);
+    if (OPS.pool && OPS.pool.get(v.proxyId) && !OPS.pool.get(v.proxyId).banned) OPS.pool.markBanned(v.proxyId, v.reason);
+    warn('SYS', `[归因] IP 封禁/限频(高置信度) → 代理 ${proxyLabelOf(v.proxyId)} 标记 banned 并停用; 原因=${v.reason}; 证据=${JSON.stringify(v.evidence)}; 迁移 ${v.wallets.length} 个受影响钱包到新代理`);
+    for (const w of v.wallets) {
+      OPS.affinity.releaseWallet(w);
+      const it = instances.find(i => i && i.address.toLowerCase() === w);
+      const np = OPS.affinity.bindWallet(w, { exclude: [v.proxyId] });
+      if (it) it.proxyId = np;
+      if (it) info(it.address, np ? `[归因] 钱包已迁移到新代理 ${proxyLabelOf(np)}` : '[归因] 暂无可用干净代理，钱包排队等待');
+    }
+    reassessCapacity('proxy-banned');
+  }
+  for (const v of res.walletBans || []) {
+    const key = V9OPS.verdictKey(v);
+    if (OPS.appliedVerdicts.has(key)) continue;
+    OPS.appliedVerdicts.add(key);
+    handleWalletBanVerdict(v).catch(e => warn('SYS', `[归因] 钱包受限处理异常: ${formatError(e)}`));
+  }
+}
+
+function markWalletRecord(address, patch) {
+  try {
+    const r = readWalletsPlain();
+    if (!r.exists) return false;
+    let hit = false;
+    for (const w of r.plain.wallets || []) {
+      if (String(w.ADDRESS || '').toLowerCase() === String(address || '').toLowerCase()) { Object.assign(w, patch); hit = true; }
+    }
+    if (hit) writeWalletsPlain(r.plain, { quiet: true });
+    return hit;
+  } catch (e) { warnOnce('SYS', '更新 wallets.json 记录失败: ' + formatError(e).slice(0, 120), 60000); return false; }
+}
+
+async function handleWalletBanVerdict(v) {
+  const it = instances.find(i => i && i.address.toLowerCase() === v.wallet);
+  warn('SYS', `[归因] 钱包封禁/受限(高置信度) → 钱包 ${v.wallet} 在 ${v.proxies.length} 个干净代理上被拒且其它钱包在同代理正常: 停用/观察旧钱包; 证据=${JSON.stringify(v.evidence)}`);
+  if (it) {
+    it.quarantined = true; it.quarantinedAt = Date.now(); it.quarantineReason = v.reason;
+    if (OPS.affinity) OPS.affinity.releaseWallet(v.wallet);
+    markWalletRecord(v.wallet, { STATUS: 'quarantined', QUARANTINE_REASON: v.reason, QUARANTINED_AT: new Date().toISOString() });
+    info(it.address, '[归因] 旧钱包已停用并标记 quarantined(保留私钥与资产，待人工处理)');
+  }
+  if (CFG.WALLET_AUTO_CREATE) {
+    try { await createAndFundWorkingWallet({ reason: 'wallet-banned', replaced: v.wallet }); }
+    catch (e) { warn('SYS', '[新钱包] 自动创建失败: ' + formatError(e)); }
+  } else {
+    warn('SYS', '[归因] WALLET_AUTO_CREATE=false: 未自动创建新钱包(可在 config.json 开启 WALLET_AUTO_CREATE + WALLET_PARENT_ACCOUNT)');
+  }
+  reassessCapacity('wallet-quarantined');
+}
+
+/**
+ * 带代理闸门 + 证据归因的许可申请: 先过 permitGate(每代理滑动窗口容量 C), 再经该代理出口调用 V9 引擎；
+ * 成功/失败都记录证据供封禁归因（nginx 403 → IP 封禁；CAPTCHA → IP 冷却；应用层拒绝 → 多代理证据才判钱包）。
+ */
+async function acquirePermitViaOps(inst, { profile = 'v9', room, expectedRound, tag = '' } = {}) {
+  if (!initV9Engine()) return { ok: false, error: new Error('V9/FStar 许可引擎未加载') };
+  const gate = permitGate(inst);
+  if (!gate.allowed) return { ok: false, queued: true, reason: gate.reason };
+  const t0 = Date.now();
+  try {
+    const raw = await V9ENGINE.acquirePermit({
+      profile, address: inst.address, privateKey: inst.pk, room, expectedRound: String(expectedRound),
+      proxyUrl: gate.proxyUrl || undefined, proxyStrict: CFG.PROXY_STRICT, proxyFallbackDirect: CFG.PROXY_FALLBACK_DIRECT,
+    });
+    recordPermitEvidence(inst, { proxyId: gate.proxyId, channel: profile, ok: true, latencyMs: Date.now() - t0 });
+    return { ok: true, permit: raw && raw.permit, signature: raw && raw.signature, proxyId: gate.proxyId };
+  } catch (e) {
+    recordPermitEvidence(inst, { proxyId: gate.proxyId, channel: profile, ok: false, error: e });
+    return { ok: false, error: e, proxyId: gate.proxyId };
+  }
+}
+
+/** 由 wallets.json 记录构造运行时实例（主循环与自动创建的新钱包共用）。 */
+function buildInstance(w) {
+  const inst = {
+    conf: w, pk: w.pk, address: w.wallet.address, wallet: null, provider: null, queue: null, usdt: null,
+    referrer: w.REFERRER,
+    min: num(w.SNIPE_MIN_COUNT, CFG.SNIPE_MIN_COUNT),
+    max: num(w.SNIPE_MAX_COUNT, CFG.SNIPE_MAX_COUNT),
+    delayMs: num(w.SNIPE_DELAY_MS, CFG.SNIPE_DELAY_MS),
+    mutex: new (class { constructor() { this.q = Promise.resolve(); } async acquire() { let rel; const next = new Promise(r => rel = r); const prev = this.q; this.q = this.q.then(() => next); await prev; return rel; } })(),
+    acted: new Set(), fstarActed: new Set(), claimed: new Set(), fstarClaimed: new Set(), nonce: null, busy: false,
+    bnbCache: null,
+    stats: { sent: 0, failed: 0 }
+  };
+  const node = mgr.nodeFor(instances.length);
+  bind(inst, node ? node.provider : mgr.provider, node);
+  return inst;
+}
+
+/**
+ * 自动创建/派生新钱包: 本地生成私钥 → 加密登记 wallets.json(来源母账户/列表账户) →
+ * 从母账户下发最小运营资金(少量 BNB gas + 必要 USDT 门票额度) → 进入调度。
+ */
+async function createAndFundWorkingWallet({ reason = 'auto', replaced = null } = {}) {
+  if (DRY_RUN) { info('SYS', `[新钱包] DRY-RUN: 跳过创建(${reason})`); return null; }
+  const parentAddr = String(CFG.WALLET_PARENT_ACCOUNT || '').trim();
+  if (!/^0x[a-fA-F0-9]{40}$/.test(parentAddr)) { warn('SYS', '[新钱包] 未配置 WALLET_PARENT_ACCOUNT(母账户/列表账户)，无法自动创建并下发'); return null; }
+  const parentInst = instances.find(i => i && i.address.toLowerCase() === parentAddr.toLowerCase() && !i.quarantined);
+  if (!parentInst) { warn('SYS', `[新钱包] 母账户 ${parentAddr} 不在当前已加载钱包列表中，无法下发资金`); return null; }
+  const wl = ethers.Wallet.createRandom();
+  const rec = {
+    PRIVATE_KEY: wl.privateKey.replace(/^0x/, ''), ADDRESS: wl.address, REFERRER: parentInst.referrer || ZERO_ADDR,
+    SOURCE: parentInst.address, ORIGIN: 'auto-created', MANAGED: true, CREATED_AT: new Date().toISOString(),
+    REASON: String(reason).slice(0, 80), STATUS: 'active',
+  };
+  if (replaced) rec.REPLACED = replaced;
+  const r = readWalletsPlain();
+  if (r.plain.wallets.some(x => String(x.ADDRESS || '').toLowerCase() === wl.address.toLowerCase())) throw new Error('新钱包地址冲突');
+  r.plain.wallets.push(rec);
+  writeWalletsPlain(r.plain, { quiet: true });
+  OPS.pkByAddr.set(wl.address.toLowerCase(), wl.privateKey);
+  ok('SYS', `[新钱包] 已创建并加密登记: ${wl.address} (来源母账户 ${parentInst.address}; 原因 ${reason}); 私钥不落日志`);
+  if (CFG.WALLET_AUTO_FUND) {
+    try {
+      const bnb = ethers.parseEther(String(CFG.WALLET_FUND_BNB));
+      if (bnb > 0n) {
+        const r1 = await sendTxResult(parentInst, { label: `[新钱包] 下发 gas ${CFG.WALLET_FUND_BNB} BNB → ${wl.address.slice(0, 10)}…`, native: true, to: wl.address, value: bnb });
+        if (r1.ok) ok('SYS', `[新钱包] 已下发最小运营 BNB gas: ${CFG.WALLET_FUND_BNB} BNB`); else warn('SYS', `[新钱包] 下发 gas 失败: ${r1.failure || 'unknown'}`);
+      }
+      const usdt = ethers.parseUnits(String(CFG.WALLET_FUND_USDT), 18);
+      if (usdt > 0n) {
+        const r2 = await sendTxResult(parentInst, { label: `[新钱包] 下发门票额度 ${CFG.WALLET_FUND_USDT} USDT → ${wl.address.slice(0, 10)}…`, contract: parentInst.usdt, method: 'transfer', args: [wl.address, usdt] });
+        if (r2.ok) ok('SYS', `[新钱包] 已下发必要门票资金: ${CFG.WALLET_FUND_USDT} USDT`); else warn('SYS', `[新钱包] 下发 USDT 失败: ${r2.failure || 'unknown'}`);
+      }
+    } catch (e) { warn('SYS', '[新钱包] 下发运营资金异常: ' + formatError(e)); }
+  }
+  const w = Object.assign({}, rec, { pk: wl.privateKey, wallet: wl });
+  const inst = buildInstance(w);
+  instances.push(inst);
+  const np = OPS.affinity ? OPS.affinity.bindWallet(wl.address) : null;
+  inst.proxyId = np;
+  startGapFixer(inst);
+  claimLoop(inst); if (CFG.FSTAR_ENABLED) fstarClaimLoop(inst); if (CFG.MINER_ENABLED) minerLoop(inst); if (CFG.MINING_CLAIM) miningClaimLoop(inst);
+  ok(inst.address, `[新钱包] 已进入调度${np ? ' → 代理 ' + proxyLabelOf(np) : ''}`);
+  reassessCapacity('wallet-added');
+  return inst;
+}
+
+// ---- 日终资金归集 ----
+function sweepTokenAddress(token) {
+  const t = String(token || '').trim();
+  if (/^0x[a-fA-F0-9]{40}$/.test(t)) return t;
+  const up = t.toUpperCase();
+  if (up === 'USDT') return CFG.USDT_ADDR;
+  if (up === 'FTS') return CFG.FSTAR_FTS_ADDR;
+  if (up === 'FSTAR') return CFG.FSTAR_TOKEN_ADDR;
+  return null;
+}
+function sweepDustWeiMap() {
+  const out = {};
+  for (const [k, v] of Object.entries(CFG.SWEEP_DUST || {})) {
+    try { out[String(k).toUpperCase()] = (v === null || v === undefined || v === '') ? 0n : ethers.parseUnits(String(v), 18); } catch (e) { /* ignore bad dust value */ }
+  }
+  if (!out.BNB) out.BNB = ethers.parseUnits('0.0001', 18);
+  return out;
+}
+function isManagedWorkingWallet(w, protectedSet) {
+  if (!w || !/^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || ''))) return false;
+  if (!/^(0x)?[0-9a-fA-F]{64}$/.test(String(w.PRIVATE_KEY || ''))) return false;
+  const addr = String(w.ADDRESS).toLowerCase();
+  if (protectedSet && protectedSet.has(addr)) return false;
+  if (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main' || w.PROTECTED === true) return false;
+  return w.MANAGED === true || w.ORIGIN === 'auto-created' || w.SWEEPABLE === true;
+}
+function makeSweepChain() {
+  const erc20 = new ethers.Interface(FSTAR_ERC20_ABI);
+  const providerForSend = () => mgr.provider || new ethers.JsonRpcProvider(CFG.HTTP_POOL[0], CFG.CHAIN_ID, PROVIDER_OPTS);
+  const sendVia = async ({ pk, to, data, value, gasLimit }) => {
+    const wallet = new ethers.Wallet(pk, providerForSend());
+    const fee = await buildFeeParams(1);
+    // 注意: 用原始 p.send('eth_getTransactionCount') 绕过 ethers v6 的 250ms 同请求缓存(#performCache)，
+    // 否则连续多笔归集(USDT→FTS→FSTAR→BNB, 间隔 <250ms)会读到同一个旧 nonce 而报 nonce has already been used。
+    const nonce = Number(await mgr.rpc(p => p.send('eth_getTransactionCount', [wallet.address, 'pending'])));
+    const tx = await withTimeout(wallet.sendTransaction(Object.assign({ to, data, value, gasLimit, nonce }, fee.tx)), 30000, 'sweep-send');
+    return tx.hash;
+  };
+  const pkOf = (from) => OPS.pkByAddr.get(String(from || '').toLowerCase());
+  // 归集链上读全部走原始 p.send：绕过 ethers v6 的 250ms 同请求缓存(#performCache)。
+  // 归集交易间隔很短(<250ms)，用 ethers 封装读会拿到发送前的旧余额/旧 nonce，导致
+  // "nonce has already been used" 或回执后余额核验读到旧值(state-not-verified) 的假失败。
+  const rawCall = async (to, data) => mgr.rpc(p => p.send('eth_call', [{ to, data }, 'latest']));
+  return {
+    pollMs: 300, receiptTimeoutMs: Math.min(CFG.TX_WAIT_MS, 30000), retryDelayMs: 150,
+    async getNativeBalance(addr) { return BigInt(await mgr.rpc(p => p.send('eth_getBalance', [addr, 'latest']))); },
+    async getTokenBalance(token, addr) {
+      const ta = sweepTokenAddress(token);
+      if (!ta) throw new Error('未知代币: ' + token);
+      const res = await rawCall(ta, erc20.encodeFunctionData('balanceOf', [addr]));
+      return BigInt(erc20.decodeFunctionResult('balanceOf', res)[0]);
+    },
+    async getGasPrice() { const fee = await buildFeeParams(1); return BigInt(fee.gasPrice); },
+    async sendNative({ from, to, value, gasLimit }) {
+      const pk = pkOf(from); if (!pk) throw new Error('缺少该钱包私钥');
+      return sendVia({ pk, to, data: '0x', value, gasLimit });
+    },
+    async sendToken({ token, from, to, amount, gasLimit }) {
+      const pk = pkOf(from); if (!pk) throw new Error('缺少该钱包私钥');
+      const ta = sweepTokenAddress(token); if (!ta) throw new Error('未知代币: ' + token);
+      return sendVia({ pk, to: ta, data: erc20.encodeFunctionData('transfer', [to, amount]), value: 0n, gasLimit });
+    },
+    async getReceipt(hash) { try { const r = await mgr.rpc(p => p.send('eth_getTransactionReceipt', [hash])); return r || null; } catch (e) { return null; } },
+    async getTransaction(hash) { try { const t = await mgr.rpc(p => p.send('eth_getTransactionByHash', [hash])); return t || null; } catch (e) { return null; } },
+    async waitReceipt(hash) {
+      const deadline = Date.now() + Math.min(CFG.TX_WAIT_MS, 30000);
+      for (;;) {
+        const r = await this.getReceipt(hash);
+        if (r) return r;
+        if (Date.now() >= deadline) return null;
+        await sleep(300);
+      }
+    },
+    async failover(reason) { warnOnce('SYS', `[归集] 换节点重试(原因 ${reason})`, 5000); await mgr.rotate(); },
+  };
+}
+
+/** 日终归集: 把脚本创建/轮换出的工作钱包剩余资产转回指定列表账户/母账户（先代币，后 BNB，预留 gas）。 */
+async function sweepAllWallets({ trigger = 'manual' } = {}) {
+  if (!V9OPS || typeof V9OPS.runWalletSweep !== 'function') { warn('SYS', '[归集] 归集模块未加载，放弃'); return { ok: false, results: [], reason: 'ops-missing' }; }
+  const target = String(CFG.SWEEP_ACCOUNT || CFG.WALLET_PARENT_ACCOUNT || '').trim();
+  if (!/^0x[a-fA-F0-9]{40}$/.test(target)) { warn('SYS', '[归集] 未配置 SWEEP_ACCOUNT(归集目标: 列表账户/母账户地址)，已放弃归集'); return { ok: false, results: [], reason: 'no-target' }; }
+  let plain;
+  try { plain = readWalletsPlain().plain; } catch (e) { warn('SYS', '[归集] 读取 wallets.json 失败: ' + e.message); return { ok: false, results: [], reason: 'wallets-unreadable' }; }
+  const all = plain.wallets || [];
+  const protectedAddrs = [target, CFG.WALLET_PARENT_ACCOUNT, ...(CFG.SWEEP_WHITELIST || [])].filter(a => /^0x[a-fA-F0-9]{40}$/.test(String(a || '')));
+  const protSet = new Set(protectedAddrs.map(a => a.toLowerCase()));
+  for (const w of all) if (w && (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main' || w.PROTECTED === true)) protSet.add(String(w.ADDRESS || '').toLowerCase());
+  const whitelist = (CFG.SWEEP_WHITELIST || []).map(String).filter(Boolean);
+  const working = all.filter(w => isManagedWorkingWallet(w, protSet));
+  info('SYS', `[归集] 触发=${trigger} 目标=${target} 工作钱包=${working.length} 个; 受保护账户(列表/母账户/主账户)=${protSet.size} 个: 其资产永不被归集`);
+  if (!working.length) return { ok: true, results: [] };
+  for (const w of all) if (w && /^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || '')) && /^(0x)?[0-9a-fA-F]{64}$/.test(String(w.PRIVATE_KEY || ''))) {
+    OPS.pkByAddr.set(String(w.ADDRESS).toLowerCase(), String(w.PRIVATE_KEY).startsWith('0x') ? w.PRIVATE_KEY : '0x' + w.PRIVATE_KEY);
+  }
+  const chain = makeSweepChain();
+  const dust = sweepDustWeiMap();
+  const nativeDust = dust.BNB || 0n;
+  const results = [];
+  for (const w of working) {
+    const addr = ethers.getAddress(String(w.ADDRESS).toLowerCase());
+    const safety = V9OPS.sweepSafety({ wallet: addr, target, whitelist, protectedAddresses: [...protSet] });
+    if (!safety.ok) { warn('SYS', `[归集] 拒绝 ${addr}: ${safety.code} ${safety.message || ''}`); results.push({ address: addr, ok: false, status: 'refused', reason: safety.code }); continue; }
+    if (!OPS.pkByAddr.has(addr.toLowerCase())) { warn('SYS', `[归集] 缺少 ${addr} 的私钥，跳过`); results.push({ address: addr, ok: false, status: 'no-key' }); continue; }
+    let res;
+    try {
+      res = await V9OPS.runWalletSweep({
+        wallet: addr, target, chain,
+        tokens: CFG.SWEEP_TOKENS.map(s => String(s).toUpperCase()),
+        whitelist, protectedAddresses: [...protSet], dustWei: dust, nativeDustWei: nativeDust,
+        bufferPct: CFG.SWEEP_GAS_RESERVE_PCT,
+        onEvent: (ev, d) => {
+          if (ev === 'swept') info(addr, `[归集] ${d.asset} 已归集 ${d.amount} → ${target} tx=${d.hash}`);
+          else if (ev === 'skipped') info(addr, `[归集] 跳过 ${d.asset}: ${d.reason}`);
+          else if (ev === 'failed' || ev === 'refused') warn(addr, `[归集] ${d.asset || ''} ${ev}: ${d.error || d.code || ''}`);
+          else if (ev === 'send-failed') warn(addr, `[归集] ${d.asset || ''} 发送失败(第 ${d.attempt} 次): ${d.error || ''} → 换节点重试`);
+        },
+      });
+    } catch (e) { res = { ok: false, status: 'failed', error: String(e && e.message || e), swept: [], skipped: [] }; }
+    results.push({ address: addr, ok: res.ok, status: res.status, swept: res.swept || [], skipped: res.skipped || [], error: res.error || res.reason || null });
+    if (res.ok) {
+      const rec = all.find(x => String(x.ADDRESS || '').toLowerCase() === addr.toLowerCase());
+      if (rec) { rec.STATUS = res.status === 'swept' ? 'swept' : 'empty'; rec.SWEPT_AT = new Date().toISOString(); rec.SWEPT_TRIGGER = trigger; rec.SWEPT_TARGET = target; }
+      const inst = instances.find(i => i && i.address.toLowerCase() === addr.toLowerCase());
+      if (inst) { inst.swept = true; if (OPS.affinity) OPS.affinity.releaseWallet(addr); }
+      ok(addr, `[归集] 完成: ${res.status} 归集 ${(res.swept || []).length} 笔[${(res.swept || []).map(x => x.asset).join(',') || '-'}], 跳过 ${(res.skipped || []).length} 项; 钱包标记 ${res.status === 'swept' ? '已归集(swept)' : '空(empty)'} 待回收`);
+    } else {
+      warn(addr, `[归集] 失败: ${res.status} ${res.error || res.reason || ''}`);
+    }
+  }
+  try { writeWalletsPlain({ wallets: all }, { quiet: true }); } catch (e) { warn('SYS', '[归集] 更新 wallets.json 失败: ' + e.message); }
+  reassessCapacity('wallet-swept');
+  const total = results.filter(r => r.ok).reduce((n, r) => n + (r.swept ? r.swept.length : 0), 0);
+  ok('SYS', `[归集] 结束(触发=${trigger}): ${results.filter(r => r.ok).length}/${results.length} 个钱包成功, 共 ${total} 笔归集(先代币后 BNB, 已预留 gas)`);
+  return { ok: results.every(r => r.ok), results, target, trigger };
+}
+
+async function cmdSweep() {
+  const cfgIssues = validateCfg();
+  if (cfgIssues.length) cfgIssues.forEach(s => warn('SYS', '[归集] 配置: ' + s));
+  autoEncryptWallets();
+  try {
+    const r = readWalletsPlain();
+    for (const w of r.plain.wallets || []) {
+      if (w && /^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || '')) && /^(0x)?[0-9a-fA-F]{64}$/.test(String(w.PRIVATE_KEY || ''))) {
+        OPS.pkByAddr.set(String(w.ADDRESS).toLowerCase(), String(w.PRIVATE_KEY).startsWith('0x') ? w.PRIVATE_KEY : '0x' + w.PRIVATE_KEY);
+      }
+    }
+  } catch (e) { fatal('SYS', '[归集] 读取 wallets.json 失败: ' + e.message); exitFlush(21); return; }
+  try { await mgr.pickBest(); } catch (e) { fatal('SYS', '[归集] RPC 初始化失败: ' + formatError(e)); exitFlush(22); return; }
+  opsInit();
+  await detectEip1559();
+  const out = await sweepAllWallets({ trigger: 'manual' });
+  try { logStream && logStream.end(); } catch (e) { }
+  exitFlush(out.ok ? 0 : 1);
+}
+
+function startSweepScheduler() {
+  if (!CFG.SWEEP_ENABLED || MODE !== 'run') return;
+  let lastRunDay = '';
+  const tick = async () => {
+    try {
+      const cn = new Date(Date.now() + 8 * 3600 * 1000);
+      const hhmm = String(cn.getUTCHours()).padStart(2, '0') + ':' + String(cn.getUTCMinutes()).padStart(2, '0');
+      const day = cn.toISOString().slice(0, 10);
+      if (hhmm === CFG.SWEEP_TIME && lastRunDay !== day) {
+        lastRunDay = day;
+        info('SYS', `[归集] 到达每日归集时间 ${CFG.SWEEP_TIME}(UTC+8)，开始日终归集`);
+        await sweepAllWallets({ trigger: 'schedule' });
+      }
+    } catch (e) { warnOnce('SYS', '[归集] 定时器异常: ' + formatError(e), 60000); }
+  };
+  setInterval(tick, Math.max(1000, CFG.SWEEP_CHECK_MS));
+  info('SYS', `[归集] 日终定时归集已开启: 每日 ${CFG.SWEEP_TIME}(UTC+8) → ${CFG.SWEEP_ACCOUNT || CFG.WALLET_PARENT_ACCOUNT || '(未配置目标)'}（也可随时手动: core.js sweep）`);
+}
+
+// ---- Gas 统计/告警 ----
+function recordTxGas(inst, receipt, label) {
+  if (!OPS.gas || !receipt || !V9OPS || typeof V9OPS.evaluateGasAlert !== 'function') return;
+  try {
+    const gasUsed = BigInt(receipt.gasUsed || 0);
+    const price = BigInt(receipt.effectiveGasPrice !== undefined && receipt.effectiveGasPrice !== null ? receipt.effectiveGasPrice : (receipt.gasPrice !== undefined && receipt.gasPrice !== null ? receipt.gasPrice : 0n));
+    if (gasUsed <= 0n) return;
+    const entry = OPS.gas.record({ address: inst.address, gasUsed, effectiveGasPrice: price });
+    saveGasStats();
+    const alert = V9OPS.evaluateGasAlert({
+      spentTodayWei: entry.walletDay.gasWei, dailyLimitWei: CFG.GAS_DAILY_ALERT_WEI,
+      txGasWei: entry.txGasWei, prevAvgTxWei: entry.prevAvgTxWei, spikeFactor: CFG.GAS_SPIKE_FACTOR,
+    });
+    if (alert.alert) {
+      warnOnce(inst.address, `[GAS-ALERT] 异常 gas 消耗(${alert.reasons.join(',')}): 本笔 ${ethers.formatEther(entry.txGasWei)} BNB, 今日该钱包累计 ${ethers.formatEther(entry.walletDay.gasWei)} BNB/${entry.walletDay.txCount} 笔; 日阈值=${CFG.GAS_DAILY_ALERT_WEI > 0n ? ethers.formatEther(CFG.GAS_DAILY_ALERT_WEI) + ' BNB' : '未设'}, 尖峰倍数=${CFG.GAS_SPIKE_FACTOR} | ${label || ''}`, 30000);
+    }
+  } catch (e) { /* 统计失败不影响业务 */ }
+}
+
+// ---- 节点静默失败: 标记/核验/对账 ----
+function markNodeSilent(node, kind, detail, label) {
+  if (!node) return;
+  const id = node.url || node.name || 'node';
+  try { if (OPS.silent) OPS.silent.report(id, kind, detail || ''); } catch (e) { }
+  try { nodePool.cooldown(node, CFG.SILENT_FAIL_COOLDOWN_MS); } catch (e) { }
+  try { markCooldown(id, CFG.SILENT_FAIL_COOLDOWN_MS); } catch (e) { }
+  warnOnce('SYS', `[静默失败] 节点 ${String(id).replace('https://', '')} ${kind}: ${String(detail || '').slice(0, 140)} → 记失败/降权并冷却 ${Math.round(CFG.SILENT_FAIL_COOLDOWN_MS / 1000)}s, 切换备用节点 (${label || ''})`, 15000);
+}
+
+/** 关键字段读取与第二节点交叉核验（expectedRound/currentRound/todayRounds/enable/余额/allowance/风控等）。 */
+function normReadValue(v) {
+  if (v === null || v === undefined) return String(v);
+  if (typeof v === 'bigint') return 'b:' + v.toString();
+  if (typeof v === 'boolean' || typeof v === 'number' || typeof v === 'string') return typeof v + ':' + String(v);
+  if (Array.isArray(v) || (typeof v === 'object' && typeof v.length === 'number')) return '[' + Array.from(v, normReadValue).join(',') + ']';
+  if (typeof v === 'object') { try { return JSON.stringify(v, (k, x) => (typeof x === 'bigint' ? 'b:' + x.toString() : x)); } catch (e) { return String(v); } }
+  return String(v);
+}
+async function readConsensus(fn, label, preferred) {
+  let usedNode = null;
+  const primary = await mgr.rpc((p, node) => { usedNode = node || null; return fn(p, node); }, label, preferred);
+  if (!CFG.SILENT_FAIL_DETECT || !V9OPS || !nodePool.enabled) return primary;
+  const healthy = nodePool.nodes.filter(n => n.available && n !== usedNode);
+  if (!healthy.length) return primary;
+  const other = healthy[(OPS.rr = (OPS.rr + 1) % healthy.length)];
+  let second;
+  try { second = await mgr.rpc(p => fn(p, other), String(label) + ':crosscheck', other); } catch (e) { return primary; }
+  if (normReadValue(primary) === normReadValue(second)) return primary;
+  // 不一致: 用区块高度判定谁滞后(读取滞后/陈旧状态)
+  try {
+    const hA = usedNode ? Number(await withTimeout(usedNode.provider.getBlockNumber(), 5000, 'hA')) : NaN;
+    const hB = Number(await withTimeout(other.provider.getBlockNumber(), 5000, 'hB'));
+    if (Number.isFinite(hA) && Number.isFinite(hB) && hA < hB) {
+      markNodeSilent(usedNode, V9OPS.SILENT_KINDS.STATE_STALE, `${label} 与第二节点不一致且块高落后(${hA} < ${hB})`, label);
+      await mgr.rotate();
+      return second;
+    }
+    if (Number.isFinite(hA) && Number.isFinite(hB) && hB < hA) {
+      markNodeSilent(other, V9OPS.SILENT_KINDS.STATE_STALE, `${label} 与主节点不一致且块高落后(${hB} < ${hA})`, label);
+      return primary;
+    }
+  } catch (e) { /* 高度读不到 → 不归因 */ }
+  warnOnce('SYS', `[静默失败] ${label} 两节点读取不一致且块高相同，无法归因(不封禁、不采信单边): 主=${normReadValue(primary).slice(0, 60)} 次=${normReadValue(second).slice(0, 60)}`, 30000);
+  return primary;
+}
+
+/** 发出后核验: 回执状态/块号 + 第二节点视角 + nonce 推进。 */
+async function verifyTxOnChain(inst, txHash, receipt, nonce, usedNode) {
+  if (!CFG.SILENT_FAIL_DETECT || !V9OPS || typeof V9OPS.verifyReceipt !== 'function') return { ok: true, receipt };
+  const v = V9OPS.verifyReceipt(receipt, { expectedStatus: 1, expectTxHash: txHash });
+  if (!v.ok) return { ok: false, kind: v.kind, detail: v.detail };
+  const others = nodePool.enabled ? nodePool.nodes.filter(n => n.available && n !== usedNode) : [];
+  if (others.length) {
+    const other = others[(OPS.rr = (OPS.rr + 1) % others.length)];
+    try {
+      // 注意: 用原始 p.send 绕过 ethers v6 的 250ms 同请求缓存(#performCache)，否则刚广播后的 nonce 读可能拿到旧值
+      const r2 = await mgr.rpc(p => p.send('eth_getTransactionReceipt', [txHash]), 'verify-receipt', other);
+      if (r2) {
+        const v2 = V9OPS.verifyReceipt(r2, { expectedStatus: 1, expectTxHash: txHash });
+        if (!v2.ok) return { ok: false, kind: v2.kind, detail: '第二节点回执异常: ' + v2.detail, node: other };
+      } else {
+        const latest = Number(await mgr.rpc(p => p.send('eth_getTransactionCount', [inst.address, 'latest']), 'verify-nonce', other));
+        if (!(latest > Number(nonce))) return { ok: false, kind: V9OPS.SILENT_KINDS.RECEIPT_MISSING, detail: '第二节点无回执且 nonce 未推进', node: other };
+      }
+    } catch (e) { /* 第二节点读失败: 不据此定罪 */ }
+  }
+  try {
+    const latest = Number(await mgr.rpc(p => p.send('eth_getTransactionCount', [inst.address, 'latest']), 'verify-nonce'));
+    if (!(latest > Number(nonce))) return { ok: false, kind: V9OPS.SILENT_KINDS.NONCE_NOT_ADVANCED, detail: `latest nonce=${latest} <= ${nonce}` };
+  } catch (e) { /* 读失败 → 不阻断 */ }
+  return { ok: true, receipt };
+}
+
+/** 超时/可疑后按 txHash + pending/latest nonce 对账（决定 confirmed/reverted/pending/dropped/unknown）。 */
+async function reconcileAfterConfirmTimeout(inst, txHash, nonce) {
+  try {
+    return await V9OPS.reconcilePendingTx({
+      txHash, nonce,
+      getReceipt: (h) => mgr.rpc(p => p.send('eth_getTransactionReceipt', [h])),
+      getTransaction: (h) => mgr.rpc(p => p.send('eth_getTransactionByHash', [h])),
+      getLatestNonce: () => mgr.rpc(p => p.send('eth_getTransactionCount', [inst.address, 'latest'])).then(Number),
+      getPendingNonce: () => mgr.rpc(p => p.send('eth_getTransactionCount', [inst.address, 'pending'])).then(Number),
+    });
+  } catch (e) { return { status: 'unknown', detail: String(e && e.message || e) }; }
+}
+
+/** 轮换后把 opt.contract 刷新为 inst 上绑定的新合约对象（避免重试仍打已冷却的旧节点）。 */
+function refreshOptContract(inst, opt) {
+  if (!opt || opt.native || !opt.contract || !opt.contract.target) return opt;
+  const t = String(opt.contract.target).toLowerCase();
+  for (const k of ['queue', 'usdt', 'fstarQueue', 'ftsToken', 'miner', 'mining', 'legacyMining']) {
+    const c = inst[k];
+    if (c && c.target && String(c.target).toLowerCase() === t) return Object.assign({}, opt, { contract: c });
+  }
+  return opt;
+}
+
 function bind(inst, provider, node) {
   // 多节点分层: 账号专属节点用于写交易(wallet/contract)；单节点模式退回主节点
   if (node) inst.node = node;
@@ -5888,7 +8554,7 @@ async function ensureFunds(inst, ticketPrice, room) {
   // 1) USDT 余额
   let bal = 0n;
   try {
-    bal = await mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node);
+    bal = await readConsensus(p => usdtOf(p).balanceOf(inst.address), 'usdtBalance', inst.node);
   } catch (e) {
     err(inst.address, `[${tag}] 读取 USDT 余额失败: ${formatError(e)}`);
     err(inst.address, `[${tag}] 排查: 检查 USDT 合约地址是否正确(FTS_USDT_ADDR)、该节点是否 ban 了 eth_call、换节点重试`);
@@ -5898,7 +8564,7 @@ async function ensureFunds(inst, ticketPrice, room) {
     // 仅"报资金不足"时才触发灵活决策(默认关闭=no-op): 尝试从富余账号凑 USDT，补后重读
     if (CFG.FLEX_ENABLED) {
       await tryFlexTopUp(inst, ticketPrice, 0n);
-      try { bal = await mgr.rpc(p => usdtOf(p).balanceOf(inst.address), null, inst.node); } catch (e) { }
+      try { bal = await readConsensus(p => usdtOf(p).balanceOf(inst.address), 'usdtBalance', inst.node); } catch (e) { }
     }
     if (bal < ticketPrice) {
       errOnce(inst.address, `[${tag}] USDT 余额不足: 本轮需要 ${ethers.formatUnits(ticketPrice, 18)}，钱包当前 ${ethers.formatUnits(bal, 18)} -> 跳过本轮，不会发交易(已节流，60s 内不重复打印)`);
@@ -5928,7 +8594,7 @@ async function ensureFunds(inst, ticketPrice, room) {
   // 3) 授权：必须以 USDT 合约为准（原版误用 QUEUE 合约，导致抢单静默失败）
   let allowance = 0n;
   try {
-    allowance = await mgr.rpc(p => usdtOf(p).allowance(inst.address, CFG.QUEUE_ADDR), null, inst.node);
+    allowance = await readConsensus(p => usdtOf(p).allowance(inst.address, CFG.QUEUE_ADDR), 'usdtAllowance', inst.node);
   } catch (e) {
     err(inst.address, `[${tag}] 读取 USDT 授权额度失败: ${formatError(e)}`);
     err(inst.address, `[${tag}] 排查: 确认 USDT 合约支持 allowance(view)；若该节点异常请换节点`);
@@ -5969,17 +8635,20 @@ function capGwei(v) {
   return v;
 }
 function scaled(base, attempt) {
-  const mult = BigInt(Math.round(CFG.GAS_MULT * 100)) * (attempt > 1 ? 130n : 100n) / 100n;
+  // v1.12.0: 默认不加速(低 gas 为常规档); 仅 GAS_ACCELERATE=true 时重试(attempt>1)加价 30%, 且仍受 GAS_MAX_GWEI 上限约束
+  const boost = CFG.GAS_ACCELERATE && attempt > 1 ? 130n : 100n;
+  const mult = BigInt(Math.round(CFG.GAS_MULT * 100)) * boost / 100n;
   return capGwei((base * mult) / 100n);
 }
 async function buildFeeParams(attempt) {
   const forced = CFG.TX_TYPE === '2' ? true : (CFG.TX_TYPE === '0' ? false : await detectEip1559());
-  const bump = attempt > 1 ? 1.3 : 1;
+  const bump = CFG.GAS_ACCELERATE && attempt > 1 ? 1.3 : 1;
 
   if (!forced) {
     let gasPrice;
     if (CFG.GAS_FIXED_GWEI) {
       gasPrice = capGwei(ethers.parseUnits(String(CFG.GAS_FIXED_GWEI), 'gwei'));
+      if (CFG.GAS_ACCELERATE && attempt > 1) gasPrice = capGwei((gasPrice * 130n) / 100n);
     } else {
       const fd = await mgr.rpc(p => withTimeout(p.getFeeData(), 8000, 'feeData'));
       gasPrice = scaled(fd.gasPrice || fd.maxFeePerGas || ethers.parseUnits('1', 'gwei'), attempt);
@@ -6023,6 +8692,7 @@ function confirmTxInBackground(inst, tx, opt, nonce) {
       const receipt = await withTimeout(tx.wait(1, CFG.TX_WAIT_MS), CFG.TX_WAIT_MS + 10000, 'wait');
       if (receipt && receipt.status === 1) {
         ok(inst.address, `${opt.label} 已确认! hash=${tx.hash} gasUsed=${receipt.gasUsed} block=${receipt.blockNumber}`);
+        recordTxGas(inst, receipt, opt.label);
         if (opt.onConfirmed) { try { opt.onConfirmed(); } catch (e) { } }
       } else {
         inst.stats.failed++;
@@ -6041,6 +8711,7 @@ function confirmTxInBackground(inst, tx, opt, nonce) {
         try {
           const rep = await withTimeout(inst.provider.waitForTransaction(reb, 1, CFG.TX_WAIT_MS), CFG.TX_WAIT_MS + 10000, 'replay-wait');
           if (rep && rep.status === 1) {
+            recordTxGas(inst, rep, opt.label);
             if (opt.onConfirmed) { try { opt.onConfirmed(); } catch (x) { } }
           } else {
             inst.stats.failed++;
@@ -6157,16 +8828,24 @@ async function sendTxInner(inst, opt) {
     // buildFeeParams(2) 想要的"同 nonce 加价替换"，白烧一笔 gas。
     let attemptNonce = null;
     for (let attempt = 1; attempt <= 2; attempt++) {
+      // v1.12.0: 轮换后 inst.queue/inst.wallet 已重绑到新节点，这里把传入的旧合约对象刷新为新绑定，
+      // 否则重试仍会打已冷却/静默失败的旧节点。
+      opt = refreshOptContract(inst, opt);   // 刷新为 inst 上重绑后的新合约对象(轮换后不再打旧节点)
       try {
         // ---- 手续费策略: 运行时探测链是否支持 EIP-1559，不硬编码交易类型 ----
         const fee = await buildFeeParams(attempt);
         const gasPrice = fee.gasPrice;
+        const targetDesc = opt.native ? '(native)' : String(opt.contract.target);
+        const methodName = opt.native ? 'transfer' : opt.method;
+        const argsDesc = opt.native ? [opt.to, String(opt.value)] : opt.args.map(String);
 
-        // gasLimit 预估(同时充当 revert 预检)
+        // gasLimit 预估(同时充当 revert 预检)。外部 RPC estimateGas + 安全余量；不依赖返回 403 的 /api/v9-rpc。
         let gasLimit;
         try {
           const est = await withTimeout(
-            opt.contract[opt.method].estimateGas(...opt.args, { from: inst.address }),
+            opt.native
+              ? inst.provider.estimateGas({ from: inst.address, to: opt.to, value: opt.value })
+              : opt.contract[opt.method].estimateGas(...opt.args, { from: inst.address }),
             12000, 'estimateGas'
           );
           // gasLimit 余量: BSC 正常交易只按 gasUsed 收费，gasLimit 高低不影响正常花费；
@@ -6184,7 +8863,7 @@ async function sendTxInner(inst, opt) {
           // 这里仍然打印 [DRY-RUN] 将发送并把预检原因附上，而不是把这次演练当成失败跳过。
           if (DRY_RUN && !isNetworkErr(e)) {
             const rv = `${decodeRevert(e) || ''} ${rpcDetail(e)}`.replace(/\s+/g, ' ').trim().slice(0, 140);
-            info(inst.address, `[DRY-RUN] 将发送 ${opt.label}: to=${opt.contract.target} fn=${opt.method}(${opt.args.map(String).join(',')}) gas=未估算(演练未发前置交易，预检未通过: ${rv || '未知'}，属正常)`);
+            info(inst.address, `[DRY-RUN] 将发送 ${opt.label}: to=${targetDesc} fn=${methodName}(${argsDesc.join(',')}) gas=未估算(演练未发前置交易，预检未通过: ${rv || '未知'}，属正常)`);
             return true;
           }
           // 业务 revert(人数已满/已入场/不在轮次) 很常见，直接放弃这一轮；
@@ -6193,6 +8872,7 @@ async function sendTxInner(inst, opt) {
           if (attempt === 1 && isNetworkErr(e)) {
             warnOnce(inst.address, `${opt.label} 预检遇到网络问题，换节点重试一次: ${formatError(e).slice(0, 120)}`, 30000);
             await mgr.rotate();
+            await sleep(400);
             continue;
           }
           // 业务状态(precheck revert)不是故障: 已入场/已满/今日场次用完/已领取等，降级为提醒
@@ -6215,12 +8895,16 @@ async function sendTxInner(inst, opt) {
         attemptNonce = nonce;   // 锁定，attempt 2 不再重读 pending
 
         if (DRY_RUN) {
-          info(inst.address, `[DRY-RUN] 将发送 ${opt.label}: to=${opt.contract.target} fn=${opt.method}(${opt.args.map(String).join(',')}) nonce=${nonce} gas=${gasLimit} gasPrice=${ethers.formatUnits(gasPrice, 'gwei')}gwei`);
+          info(inst.address, `[DRY-RUN] 将发送 ${opt.label}: to=${targetDesc} fn=${methodName}(${argsDesc.join(',')}) nonce=${nonce} gas=${gasLimit} gasPrice=${ethers.formatUnits(gasPrice, 'gwei')}gwei`);
           return true;
         }
 
+        // v1.12.0: 记录本次广播实际使用的节点（静默失败归因/冷却用）
+        const usedNode = inst.node || null;
         const tx = await withTimeout(
-          opt.contract[opt.method](...opt.args, Object.assign({ gasLimit, nonce }, fee.tx)),
+          opt.native
+            ? inst.wallet.sendTransaction(Object.assign({ to: opt.to, value: opt.value, gasLimit, nonce }, fee.tx))
+            : opt.contract[opt.method](...opt.args, Object.assign({ gasLimit, nonce }, fee.tx)),
           30000, 'send'
         );
         info(inst.address, `${opt.label} 交易已广播: ${tx.hash} (nonce=${nonce}, gas=${gasLimit}, ${fee.desc}, type=${fee.type})`);
@@ -6241,7 +8925,47 @@ async function sendTxInner(inst, opt) {
         try {
           receipt = await withTimeout(tx.wait(1, CFG.TX_WAIT_MS), CFG.TX_WAIT_MS + 10000, 'wait');
         } catch (e) {
-          // 这里和 confirmTxInBackground 的 wait 超时策略不同: 那边是"同 nonce 加价重播"，
+          // v1.12.0 静默失败核验: 确认超时 ≠ 失败。先按 txHash / pending+latest nonce 对账链上真实状态：
+          //   confirmed → 换节点核验成功(不重发)；reverted → 失败；pending → 在途不重发；
+          //   dropped(节点返回 hash 但链上无回执且 nonce 未推进) → 标记节点静默失败、冷却切换后同 nonce 重发。
+          if (CFG.SILENT_FAIL_DETECT && V9OPS && typeof V9OPS.reconcilePendingTx === 'function') {
+            const rec = await reconcileAfterConfirmTimeout(inst, tx.hash, nonce);
+            if (rec.status === 'confirmed') {
+              markNodeSilent(usedNode, V9OPS.SILENT_KINDS.RECEIPT_MISSING, 'tx.wait 超时但链上已确认(nonce 已推进/回执被节点隐藏)', opt.label);
+              await mgr.rotate();   // 先把静默节点冷却并切到备用节点, 再从新节点按 txHash 取回执
+              let rr = rec.receipt || null;
+              if (!rr) { try { rr = await mgr.rpc(p => p.send('eth_getTransactionReceipt', [tx.hash]), 'verify-receipt'); } catch (x) { rr = null; } }
+              inst.stats.sent++;
+              ok(inst.address, `${opt.label} 已确认(按 txHash 换节点核验): hash=${tx.hash}${rr ? ' gasUsed=' + rr.gasUsed + ' block=' + rr.blockNumber : ' (回执暂不可得, 以 nonce 推进为准)'}`);
+              if (rr) recordTxGas(inst, rr, opt.label);
+              return true;
+            }
+            if (rec.status === 'reverted') {
+              inst.nonce = null;
+              inst.stats.failed++;
+              err(inst.address, `${opt.label} 链上失败(status=0): ${tx.hash} gasUsed=${rec.receipt ? rec.receipt.gasUsed : '?'} -> 可能触发 revert，请到区块浏览器查看`);
+              return false;
+            }
+            if (rec.status === 'dropped') {
+              markNodeSilent(usedNode, V9OPS.SILENT_KINDS.RECEIPT_MISSING, `sendRaw 返回 hash 但链上无回执且 nonce 未推进(${rec.detail || ''})`, opt.label);
+              await mgr.rotate();
+              if (attempt < 2) {
+                warn(inst.address, `${opt.label} 节点静默失败(交易被丢弃) → 已按 txHash 核验链上无此交易，用同 nonce=${nonce} 重发到备用节点`);
+                continue;
+              }
+              inst.nonce = null;
+              return false;
+            }
+            if (rec.status === 'pending') {
+              warn(inst.address, `${opt.label} 等待确认超时，交易仍在途/pending(${rec.detail || ''}) → 不重发，交给 nonce 巡检`);
+              inst.nonce = null;
+              return false;
+            }
+            warn(inst.address, `${opt.label} 等待确认超时，链上状态未知 → 不盲目重发: ${tx.hash}`);
+            inst.nonce = null;
+            return false;
+          }
+          // 旧行为(静默失败检测关闭): 这里和 confirmTxInBackground 的 wait 超时策略不同: 那边是"同 nonce 加价重播"，
           // 这边直接放弃、下一轮重读 pending。原因是 sendTx 全程持有 inst.mutex，
           // 而 rebroadcastSameNonce 也要拿同一把锁(不可重入)，在这里调用会死锁。
           // 当前行为能闭环(gapFixer 兜底)，代价是最多多烧一笔 gas。
@@ -6250,8 +8974,39 @@ async function sendTxInner(inst, opt) {
           return false;
         }
         if (receipt && receipt.status === 1) {
+          // v1.12.0: 发出后核验 — 回执状态/块号/哈希 + 第二节点视角 + nonce 推进；链上真实生效才算成功
+          if (CFG.SILENT_FAIL_DETECT && V9OPS && typeof V9OPS.verifyReceipt === 'function') {
+            const vres = await verifyTxOnChain(inst, tx.hash, receipt, nonce, usedNode);
+            if (!vres.ok) {
+              markNodeSilent(vres.node || usedNode, vres.kind, vres.detail, opt.label);
+              await mgr.rotate();
+              const rec = await reconcileAfterConfirmTimeout(inst, tx.hash, nonce);
+              if (rec.status === 'confirmed') {
+                const rr = rec.receipt || receipt;
+                inst.stats.sent++;
+                ok(inst.address, `${opt.label} 已确认(换节点核验通过): hash=${tx.hash} gasUsed=${rr.gasUsed} block=${rr.blockNumber}`);
+                recordTxGas(inst, rr, opt.label);
+                return true;
+              }
+              if (rec.status === 'reverted') {
+                inst.nonce = null;
+                inst.stats.failed++;
+                err(inst.address, `${opt.label} 链上失败(status=0): ${tx.hash} -> 可能触发 revert，请到区块浏览器查看`);
+                return false;
+              }
+              if ((rec.status === 'dropped' || rec.status === 'unknown') && attempt < 2) {
+                warn(inst.address, `${opt.label} 核验未通过(${vres.kind}) → 已按 txHash 对账(${rec.status})，用同 nonce=${nonce} 重发到备用节点`);
+                continue;
+              }
+              warn(inst.address, `${opt.label} 核验未通过(${vres.kind})，对账状态=${rec.status} → 不盲目重发: ${tx.hash}`);
+              inst.nonce = null;
+              return false;
+            }
+            if (OPS.silent && usedNode) { try { OPS.silent.success(usedNode.url || usedNode.name || 'node'); } catch (x) { } }
+          }
           inst.stats.sent++;
           ok(inst.address, `${opt.label} 成功! hash=${tx.hash} gasUsed=${receipt.gasUsed} block=${receipt.blockNumber}`);
+          recordTxGas(inst, receipt, opt.label);
           return true;
         }
         inst.nonce = null;
@@ -6370,7 +9125,7 @@ const roomCfgCache = new Map();
 async function getRoomCfg(room, fresh = false) {
   const c = roomCfgCache.get(room);
   if (!fresh && c && Date.now() - c.at < 60000) return c.cfg;
-  const cfg = await mgr.rpc(p => queueOf(p).roomConfigs(room)).catch(() => null);
+  const cfg = await readConsensus(p => queueOf(p).roomConfigs(room), 'roomConfigs').catch(() => null);
   if (cfg) roomCfgCache.set(room, { at: Date.now(), cfg });
   return cfg || (c ? c.cfg : null);   // fresh 刷新失败时退回旧缓存(仅用于只读字段)
 }
@@ -6391,10 +9146,10 @@ async function getSharedState(height) {
     try {
       // v1.9.0: V9 入场许可绑定 expectedRound(room)，不再是 currentRound。
       // roundInfo(expectedRound) 才是本轮入场人数/状态/开始时间；expected=0 说明尚无开放轮次。
-      const rId = Number(await mgr.rpc(p => queueOf(p).expectedRound(room)));
+      const rId = Number(await readConsensus(p => queueOf(p).expectedRound(room), 'expectedRound'));
       if (rId === 0) return null;
       const [info2, cfg0] = await Promise.all([
-        mgr.rpc(p => queueOf(p).roundInfo(room, rId)).catch(() => null),
+        readConsensus(p => queueOf(p).roundInfo(room, rId), 'roundInfo').catch(() => null),
         getRoomCfg(room)
       ]);
       if (!info2) {
@@ -6448,7 +9203,7 @@ async function isCircuitTripped(star = 'v9') {
   const c = __riskCache[key];
   if (c.at && Date.now() - c.at < 4000) return c.tripped;
   try {
-    const tripped = Boolean(await mgr.rpc(p => (key === 'fstar' ? fstarRiskOf(p) : riskOf(p)).circuitTripped()));
+    const tripped = Boolean(await readConsensus(p => (key === 'fstar' ? fstarRiskOf(p) : riskOf(p)).circuitTripped(), 'circuitTripped'));
     c.at = Date.now(); c.tripped = tripped;
     if (tripped) warnOnce('SYS', `${key === 'fstar' ? 'FStar' : 'V9'} 风控熔断(circuitTripped=true)，暂停新入场并等待官方恢复`, 60000);
     return tripped;
@@ -6474,7 +9229,7 @@ async function getFStarRoomCfg(room) {
   const c = fstarRoomCfgCache.get(room);
   if (c && Date.now() - c.at < 60000) return c.cfg;
   try {
-    const cfg = await mgr.rpc(p => fstarQueueOf(p).roomConfigs(room));
+    const cfg = await readConsensus(p => fstarQueueOf(p).roomConfigs(room), 'fstarRoomConfigs');
     if (cfg) { fstarRoomCfgCache.set(room, { at: Date.now(), cfg }); return cfg; }
   } catch (e) { /* room not configured / RPC jitter: 下面按不可用跳过 */ }
   return null;
@@ -6484,7 +9239,7 @@ async function getFStarSharedState(height) {
   const pairs = await Promise.all(CFG.FSTAR_ROOMS.map(async room => {
     try {
       const [expectedRaw, remainingRaw] = await Promise.all([
-        mgr.rpc(p => fstarQueueOf(p).expectedRound(room)),
+        readConsensus(p => fstarQueueOf(p).expectedRound(room), 'fstarExpectedRound'),
         mgr.rpc(p => fstarQueueOf(p).roundsRemainingToday(room)).catch(() => null)
       ]);
       const expected = Number(expectedRaw);
@@ -6492,7 +9247,7 @@ async function getFStarSharedState(height) {
       // 官方每日 3 个波次；今日额度用完时直接跳过，避免每块重复读必然 revert 的 getRoundInfo。
       if (remainingRaw !== null && Number(remainingRaw) <= 0) return null;
       const [info, cfg, remaining2] = await Promise.all([
-        mgr.rpc(p => fstarQueueOf(p).getRoundInfo(room, expected)).catch(() => null),
+        readConsensus(p => fstarQueueOf(p).getRoundInfo(room, expected), 'fstarRoundInfo').catch(() => null),
         getFStarRoomCfg(room),
         Promise.resolve(remainingRaw)
       ]);
@@ -6655,7 +9410,7 @@ function recordFStarEntry(inst) {
 // ---------------- 抢单 ----------------
 async function getExpectedRound(inst, room) {
   try {
-    const r = BigInt(await mgr.rpc(p => queueOf(p).expectedRound(room), null, inst.node));
+    const r = BigInt(await readConsensus(p => queueOf(p).expectedRound(room), 'expectedRound', inst.node));
     if (r <= 0n) {
       warnOnce(inst.address, `[房间${room}] expectedRound=0（本轮尚未开放），跳过`, 60000);
       return null;
@@ -6710,19 +9465,14 @@ async function snipeV9WithState(inst, rooms) {
     const expRound = await getExpectedRound(inst, room);
     if (expRound === null) continue;
     let v9permit = null;
-    try {
-      if (!initV9Engine()) throw new Error('V9 许可引擎未加载');
-      v9permit = await V9ENGINE.acquirePermit({
-        profile: 'v9',
-        address: inst.address,
-        privateKey: inst.pk,
-        room,
-        expectedRound: expRound.toString()
-      });
-    } catch (e) {
-      warnOnce(inst.address, `[${tag}] V9 许可申请失败，本轮跳过(未发交易): ${formatError(e).slice(0, 200)}`, 30000);
+    // v1.12.0: 代理容量闸门 + 经代理出口 + 证据归因（未配置代理池时 = 旧行为直连）
+    const pr = await acquirePermitViaOps(inst, { profile: 'v9', room, expectedRound: expRound.toString(), tag });
+    if (pr.queued) continue;   // 代理容量已满 → 本轮排队等待冷却/轮换（不会在同一 IP 超额发证）
+    if (!pr.ok) {
+      warnOnce(inst.address, `[${tag}] V9 许可申请失败，本轮跳过(未发交易): ${formatError(pr.error).slice(0, 200)}`, 30000);
       continue;
     }
+    v9permit = pr;
     if (!v9permit || !v9permit.permit || !v9permit.signature) {
       warnOnce(inst.address, `[${tag}] V9 许可响应不完整，本轮跳过`, 30000);
       continue;
@@ -6784,7 +9534,7 @@ async function ensureFStarFunds(inst, ticketFts, room) {
   const tag = fstarRoomLabel(room, ticketFts);
   let bal = 0n;
   try {
-    bal = BigInt(await mgr.rpc(p => fstarFtsOf(p).balanceOf(inst.address), null, inst.node));
+    bal = BigInt(await readConsensus(p => fstarFtsOf(p).balanceOf(inst.address), 'ftsBalance', inst.node));
   } catch (e) {
     warnOnce(inst.address, `[${tag}] 读取 FTS(母币门票)余额失败: ${formatError(e).slice(0, 140)}`, 60000);
     return false;
@@ -6793,7 +9543,7 @@ async function ensureFStarFunds(inst, ticketFts, room) {
     // v1.11.0: 灵活资金决策覆盖子币 FTS 流转 —— 打 FStar 缺 FTS 时同样从富余账号凑
     if (CFG.FLEX_ENABLED) {
       await tryFlexTopUp(inst, 0n, 0n, ticketFts);
-      try { bal = BigInt(await mgr.rpc(p => fstarFtsOf(p).balanceOf(inst.address), null, inst.node)); } catch (e) { }
+      try { bal = BigInt(await readConsensus(p => fstarFtsOf(p).balanceOf(inst.address), 'ftsBalance', inst.node)); } catch (e) { }
     }
     if (bal < ticketFts) {
       warnOnce(inst.address, `[${tag}] FTS 余额不足: 本轮需要 ${ethers.formatUnits(ticketFts, 18)} FTS，当前 ${ethers.formatUnits(bal, 18)} -> 跳过 FStar 本轮（不影响 V9 母币）`, 300000);
@@ -6816,7 +9566,7 @@ async function ensureFStarFunds(inst, ticketFts, room) {
   } catch (e) { /* 非致命 */ }
   let allowance = 0n;
   try {
-    allowance = BigInt(await mgr.rpc(p => fstarFtsOf(p).allowance(inst.address, CFG.FSTAR_QUEUE_ADDR), null, inst.node));
+    allowance = BigInt(await readConsensus(p => fstarFtsOf(p).allowance(inst.address, CFG.FSTAR_QUEUE_ADDR), 'ftsAllowance', inst.node));
   } catch (e) {
     warnOnce(inst.address, `[${tag}] 读取 FTS 授权失败: ${formatError(e).slice(0, 140)}`, 60000);
     return false;
@@ -6867,19 +9617,14 @@ async function snipeFStarWithState(inst, rooms) {
     if (!(await ensureFStarFunds(inst, ticketFts, room))) continue;
 
     let permit = null;
-    try {
-      if (!initV9Engine()) throw new Error('V9/FStar 许可引擎未加载');
-      permit = await V9ENGINE.acquirePermit({
-        profile: 'fstar',
-        address: inst.address,
-        privateKey: inst.pk,
-        room,
-        expectedRound: String(st.rId)
-      });
-    } catch (e) {
-      warnOnce(inst.address, `[${tag}] FStar 许可申请失败，本轮跳过(未发交易): ${formatError(e).slice(0, 200)}`, 30000);
+    // v1.12.0: 代理容量闸门 + 经代理出口 + 证据归因（与 V9 共用同一代理池/容量计数）
+    const fpr = await acquirePermitViaOps(inst, { profile: 'fstar', room, expectedRound: String(st.rId), tag });
+    if (fpr.queued) continue;
+    if (!fpr.ok) {
+      warnOnce(inst.address, `[${tag}] FStar 许可申请失败，本轮跳过(未发交易): ${formatError(fpr.error).slice(0, 200)}`, 30000);
       continue;
     }
+    permit = fpr;
     if (!permit || !permit.permit || !permit.signature) {
       warnOnce(inst.address, `[${tag}] FStar 许可响应不完整，本轮跳过`, 30000);
       continue;
@@ -8769,6 +11514,7 @@ function hookV9Shutdown() {
 // ---------------- 主流程 ----------------
 async function main() {
   if (MODE === 'autoencrypt' || MODE === 'encrypt') return cmdAutoEncrypt();
+  if (MODE === 'sweep') { await cmdSweep(); return; }   // v1.12.0: 手动日终归集（core.js sweep）
   if (MODE === 'wadmin') return cmdWalletAdmin();
   if (MODE === 'sync-web') {
     try {
@@ -8798,6 +11544,7 @@ async function main() {
   autoEncryptWallets();
   const wallets = loadWallets();
   if (!wallets.length) { fatal('SYS', '没有可用账号，退出(错误码 21)'); exitFlush(21); return; }
+  for (const w of wallets) OPS.pkByAddr.set(w.wallet.address.toLowerCase(), w.pk);
   try { fs.chmodSync(WALLETS_FILE, 0o600); } catch (e) { }
 
   if (SELFTEST) { selftestWallets = wallets; return selftest(); }
@@ -8821,6 +11568,8 @@ async function main() {
   // v1.9.0: 初始化 V9/FStar 许可与受管浏览器引擎(使用探测后的 CFG)。configure 不启动浏览器；首次入场时才懒加载。
   const v9Loaded = initV9Engine();
   hookV9Shutdown();
+  // v1.12.0: 运维调度层(多代理池/归因/静默失败/Gas 统计) — 未配置 PROXY_POOL 时仅初始化统计与静默失败检测
+  opsInit();
 
   const gasDesc = CFG.GAS_FIXED_GWEI
     ? `固定 ${CFG.GAS_FIXED_GWEI} gwei`
@@ -8835,6 +11584,7 @@ async function main() {
   info('SYS', `浏览器自动化=${CFG.BROWSER_AUTO ? `开(${CFG.BROWSER_HEADLESS ? '无头' : '有头'})` : '关(Node 最小请求头)'} | 自动安装=${CFG.BROWSER_AUTO_INSTALL ? '开' : '关'} | 扩展=${CFG.EXTENSION_MODE} | 验证码自动识别=${CFG.CAPTCHA_AUTO_SOLVE ? '开' : '关'}(最多${CFG.CAPTCHA_MAX_ATTEMPTS}次/暂停${Math.round(CFG.CAPTCHA_PAUSE_MS / 1000)}s)`);
   info('SYS', `队列合约=${CFG.QUEUE_ADDR} | 授权模式=${CFG.APPROVE_MODE} | 中奖自动领取=${CFG.CLAIM_WIN ? '开' : '关'} | 组矿机=${CFG.MINER_ENABLED ? `${CFG.MINER_MODE}(固定${CFG.MINER_USD}U/老队列 ${CFG.MINER_QUEUE_ADDR})` : '关'} | 矿机产出领取=${CFG.MINING_CLAIM ? `开(每${Math.round(CFG.MINING_CLAIM_MS / 1000)}s检测)` : '关'}`);
   info('SYS', `每日场次限制: V9=${CFG.DAILY_ENTRY_LIMIT_ENABLED ? `开(${CFG.DAILY_ENTRY_LIMIT} 场)` : '关(不限)'} | FStar=${CFG.FSTAR_DAILY_ENTRY_LIMIT_ENABLED ? `开(${CFG.FSTAR_DAILY_ENTRY_LIMIT} 场)` : '关(不限)'}`);
+  info('SYS', `[v1.12.0] 多代理调度=${OPS.pool && OPS.pool.size ? '开(' + OPS.pool.size + ' 个代理, 每代理容量 C=' + CFG.PROXY_CAPACITY_C + ')' : '关(未配置 PROXY_POOL, 直连)'} | 封禁归因=${CFG.PROXY_ATTRIBUTION ? '开' : '关'} | 容量策略=${CFG.CAPACITY_POLICY} | 静默失败检测=${CFG.SILENT_FAIL_DETECT ? '开' : '关'} | Gas 统计=开 | 自动建钱包=${CFG.WALLET_AUTO_CREATE ? '开' : '关'} | 日终归集=${CFG.SWEEP_ENABLED ? '开(' + CFG.SWEEP_TIME + ' UTC+8)' : '关(可手动 core.js sweep)'}`);
   // 网页合约写回(默认关闭 WEB_AUTO_SYNC=false): 开启后也只在链上校验通过且非资金字段时写回 config.json。
   if (CFG.WEB_AUTO_SYNC && MODE === 'run') {
     syncWebContracts(true, false)   // 启动用轻量扫描(不拖带宽)，--probe 开头的网页探测才是完整扫描
@@ -8844,27 +11594,29 @@ async function main() {
   await detectEip1559();
   let acctIdx = 0;
   for (const w of wallets) {
-    const inst = {
-      conf: w, pk: w.pk, address: w.wallet.address, wallet: null, provider: null, queue: null, usdt: null,
-      referrer: w.REFERRER,
-      min: num(w.SNIPE_MIN_COUNT, CFG.SNIPE_MIN_COUNT),
-      max: num(w.SNIPE_MAX_COUNT, CFG.SNIPE_MAX_COUNT),
-      delayMs: num(w.SNIPE_DELAY_MS, CFG.SNIPE_DELAY_MS),
-      mutex: new (class { constructor() { this.q = Promise.resolve(); } async acquire() { let rel; const next = new Promise(r => rel = r); const prev = this.q; this.q = this.q.then(() => next); await prev; return rel; } })(),
-      acted: new Set(), fstarActed: new Set(), claimed: new Set(), fstarClaimed: new Set(), nonce: null, busy: false,
-      bnbCache: null,
-      stats: { sent: 0, failed: 0 }
-    };
     // 账号平摊到节点: 节点数=账号数时一对一，多账号轮转。每个账号的读写优先走专属节点。
-    const node = mgr.nodeFor(acctIdx++);
-    bind(inst, node ? node.provider : mgr.provider, node);
+    const inst = buildInstance(w);
+    acctIdx++;
     instances.push(inst);
-    ok(inst.address, `账号加载完成${node ? ' → 节点 ' + node.url.replace('https://', '') : ''}`);
+    ok(inst.address, `账号加载完成${inst.node ? ' → 节点 ' + inst.node.url.replace('https://', '') : ''}`);
   }
 
   // 排水并行做: 串行时 10 个账号最坏要等 5 分钟才能开始抢第一单
   await Promise.all(instances.map(i => resolveReferrer(i)));
   await Promise.all(instances.map(i => drainPending(i)));
+
+  // v1.12.0: 启动前资源评估（P×C vs W）—— 按 CAPACITY_POLICY 告警 / 节流 / 阻止启动
+  const capStart = reassessCapacity('startup');
+  if (capStart && capStart.insufficient && CFG.CAPACITY_POLICY === 'block' && !CFG.CAPACITY_ACK) {
+    fatal('SYS', `[CAPACITY] 资源不足，按策略阻止启动 (CAPACITY_POLICY=block)。${capStart.message}。请补充代理或减少钱包后重试；确需继续请设 CAPACITY_ACK=true`);
+    try { logStream && logStream.end(); } catch (e) { }
+    exitFlush(31);
+    return;
+  }
+  if (OPS.pool && OPS.pool.size) {
+    const pv = OPS.pool.snapshot();
+    info('SYS', `[代理池] 当前可用 ${pv.usable}/${pv.total} 个代理 (每代理 C=${CFG.PROXY_CAPACITY_C}); 活跃钱包 ${activeSchedWallets().length} 个`);
+  }
 
   let loopIdx = 0;
   for (const inst of instances) {
@@ -8895,6 +11647,8 @@ async function main() {
 
   const stream = new BlockStream();
   stream.start();
+  // v1.12.0: 日终定时归集（SWEEP_ENABLED=true 时每日 SWEEP_TIME(UTC+8) 触发；手动: core.js sweep）
+  startSweepScheduler();
 
   // 崩溃自愈测试钩子
   if (process.env.FTS_CRASH_TEST === '1') {
@@ -9620,7 +12374,7 @@ fi
 # --update: 原地替换脚本（私有仓库需在向导里设置 GitHub Token，自动加密保存）
 if [ "$MODE" = "update" ]; then
   echo ""
-  node update.js --apply --current="1.11.0" --asset=autofts.sh
+  node update.js --apply --current="1.12.0" --asset=autofts.sh
   exit $?
 fi
 
@@ -11002,6 +13756,11 @@ echo "--------------------------------------------------------"
 
 if [ "$MODE" = "selftest" ]; then
   node core.js selftest
+  exit $?
+fi
+
+if [ "$MODE" = "sweep" ]; then
+  node core.js sweep
   exit $?
 fi
 

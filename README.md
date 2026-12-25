@@ -5,10 +5,111 @@
 > 帮你自动排队、自动领退款和 FTS 空投、自动处理中奖额度的本地小工具。
 > 不托管资金、不抽成、不联网上传私钥。
 >
-> **当前版本：v1.11.0**（FStar 子币自动领取；每日场次 0 = 0 场、不限改由开关控制；账号管理可删除单个账号；私钥/钱包地址/GitHub Token 免密码自动加密；验证码只保留一个开关并自动安装/调用 OCR；FStar 与 V9 统一设置并自动探测双币合约与许可方式；灵活资金决策覆盖 FTS；设置向导重排为 7 大分类；旧系统/缺 npm 时自动装好 Node/npm 与依赖；修复同钱包多浏览器同时登录导致的许可认证失败、授权改为无限优先+失败回落官网金额、V9 与 FStar 并行入场；修复添加账号写入失败与推荐人检测异常。详见 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）
+> **当前版本：v1.12.0**（多代理池与智能调度：每代理安全容量 C 令牌桶/时间窗计数、钱包-代理-RPC 亲和、住宅/机房类型、冷却与轮换；基于证据的封禁归因：nginx 裸 403 / 多钱包同代理失败+干净代理恢复 → IP 封禁，多干净代理仍被拒 → 钱包受限，CAPTCHA 只判 IP 冷却不废弃钱包；自动创建新钱包并从母/列表账户下发最小运营资金 BNB+USDT；日终归集：先代币后 BNB、预留 gas、精确余额、灰尘跳过、白名单/主账户永不被归集、`--sweep`；节点静默失败检测（空结果/丢交易/隐藏回执/状态滞后）与发出后核验、交叉核验、按 txHash 对账后同 nonce 重发；Gas 节省：默认不加速、动态 gasPrice 上限、estimateGas 预检零广播、跳过重复 approve、每日/每钱包统计与异常告警；资源不足提醒 P×C vs W：告警/自动排队节流/阻止启动。详见 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/0041995/FTS-Queue-Bot)](https://github.com/0041995/FTS-Queue-Bot/releases/latest)
+
+---
+
+## 🆕 v1.12.0 更新（2026-12-26，基于 v1.11.0）
+
+**原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1`；旧 `config.json` / `wallets.json` 自动兼容。**不配置 `PROXY_POOL` 时仍是直连单出口，行为与 v1.11.0 完全一致**；自动建钱包（`WALLET_AUTO_CREATE`）与日终归集（`SWEEP_ENABLED`）默认关闭。既有架构全部保留：许可签发链（challenge → personal_sign → session → permit → enterQueueWithPermit）、许可与链上交易解耦、节点池 / nonce 管理、验证码回落、安全护栏、三平台脚本（Windows / Linux / Termux）与可选 MV3 扩展（固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`）。
+
+> 记号：**已验证** = 本地模拟链 / 单元测试 / 本地回环 mock 实际通过；**推断 / 待验证** = 依据已确认事实基线或公开接口形态推断，未在真实环境核对（见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)）。全部测试不访问真实生产接口、不发真实交易、不花真钱。
+
+### 1）多代理池与智能调度（`PROXY_POOL`）
+
+- **配置**：`PROXY_POOL` 数组元素可为 `"http://user:pass@host:port"` / `https://…` / `socks5://[user:pass@]host:port`，或对象 `{ "url": "...", "type": "residential"|"datacenter", "region": "sg", "rpcNodes": ["https://..."] }`。未配置（默认 `[]`）= 直连单出口，不启用调度。无效条目忽略并告警；日志里代理只显示脱敏 label（**不含账号密码**）。
+- **每代理状态**：可用性 / 延迟(EWMA) / 失败计数 / 冷却(`PROXY_COOLDOWN_MS` 300s) / 封禁(`PROXY_BAN_COOLDOWN_MS` 3600s) / 时间窗发证计数 / 类型 / 地域。
+- **每代理安全容量 C**：滑动时间窗 `PROXY_WINDOW_MS`（600s）内每代理最多发 `PROXY_CAPACITY_C`（6）张许可（令牌桶）；用满自动换下一个健康代理；全部用满 → 本轮排队等待（`[代理调度] 可用代理时间窗发证容量已满 … 本轮排队等待冷却/轮换，不会在同一 IP 超额发证`），宁可不入场也不在同一 IP 超额发证。
+- **钱包-代理-RPC 亲和**：同一钱包粘在同一代理（按最少绑定 / 剩余容量摊开）；RPC 节点通过 `RPC_REGION_MAP`（节点 URL → 地域）与代理 `region`/`rpcNodes` 匹配：同地域优先，**绝不把某地域代理配到明确不同地域的 RPC**；代理被封后迁移钱包。
+- **传输层**：HTTP 代理（http 目标绝对 URI / https 目标 `CONNECT`+TLS）、HTTPS 代理、SOCKS5（RFC 1928/1929，含用户名密码认证），带超时；所有许可 API 请求经代理出口。
+- **失败策略**：默认 `PROXY_STRICT=false` + `PROXY_FALLBACK_DIRECT=true` → 代理网络失败告警并降级直连；`PROXY_STRICT=true` → 抛 `PROXY_NETWORK_ERROR` 停止本轮不直连。**推断 / 待验证**：真实代理供应商连通性、HTTPS 代理与带认证 SOCKS5 的真实可用性。
+
+### 2）基于证据的封禁归因（`PROXY_ATTRIBUTION=true`）
+
+| 证据 | 归因 | 动作 |
+|---|---|---|
+| 代理返回 **nginx 裸 403**（HTML/空体、无应用层 error code） | **IP 封禁（高置信度）** | 代理 `banned` + 停用；受影响钱包迁移新代理 |
+| 同代理 **≥2 个不同钱包失败** 且其中至少一个 **换干净代理后成功** | **IP 封禁/限频**（`multi-wallet-failure+recovery-on-clean-proxy`） | 同上 |
+| 同一钱包在 **≥2 个干净代理**（有其它钱包成功且未被判 IP 封禁）被拒、之后无成功记录、其它钱包正常 | **钱包封禁/受限（高置信度）** | 旧钱包标 `quarantined`（保留私钥与资产）；`WALLET_AUTO_CREATE=true` 时自动建新钱包 |
+| `CAPTCHA_REQUIRED` / `CAPTCHA_FAILED` | **IP 级频控信号**（非钱包封禁证据） | 代理冷却 + 轮换；**绝不因验证码废弃钱包** |
+| 应用层拒绝（非 CAPTCHA、非 nginx 裸 403） | 证据不足 | 换干净代理复核并记证据；规则凑齐前不判钱包 |
+| 网络 / 5xx / 瞬态 | 不归因 | 代理失败计数 +1 |
+
+阈值 `PROXY_BAN_MIN_WALLETS=2`、`PROXY_WALLET_BAN_PROXIES=2`、窗口 `PROXY_ATTRIBUTION_WINDOW_MS=900000`；同一判决不重复执行；证据不足不输出任何封禁结论。**推断 / 待验证**：fatris 线上真实“应用层拒绝 / 钱包受限”的状态码与响应体未公开——模拟链的 `403 {"error":"ACCESS_DENIED"}` 与 `403 {"error":"WALLET_REJECTED"}` 为**合成夹具（非 fatris 已验证错误码）**。
+
+### 3）新钱包自动创建 + 最小运营资金（默认关闭）
+
+- `WALLET_AUTO_CREATE=true` + `WALLET_PARENT_ACCOUNT`（母账户/列表账户，须在已加载钱包中）：钱包受限判决后自动生成新钱包（`ethers.Wallet.createRandom()`，**私钥不落日志**）→ 加密登记 `wallets.json`（`SOURCE/SOURCE 母账户、ORIGIN='auto-created'、MANAGED=true、CREATED_AT、REASON、REPLACED、STATUS='active'`）→ 从母账户下发 **最小运营资金**：`WALLET_FUND_BNB`（默认 0.003 BNB，仅够 gas）+ `WALLET_FUND_USDT`（默认 10 USDT，仅够一场门票）→ 立即进入调度（领取/抢单/nonce 自愈/代理亲和绑定），下一块正常授权 + 许可 + 入场。旧钱包资产保留不动。
+- 日志：`[新钱包] 已创建并加密登记 … 私钥不落日志`、`[新钱包] 已下发最小运营 BNB gas: …`、`[新钱包] 已下发必要门票资金: …`、`[新钱包] 已进入调度 → 代理 …`。
+
+### 4）日终资金归集（`SWEEP_ENABLED` / `core.js sweep` / `--sweep`）
+
+- 目标：`SWEEP_ACCOUNT`（留空用 `WALLET_PARENT_ACCOUNT`）；`SWEEP_WHITELIST` 非空时目标须在白名单内。
+- **只归集托管工作钱包**（`MANAGED=true` / `ORIGIN='auto-created'` / `SWEEPABLE=true` 且有私钥）；**主账户 / 列表账户 / 母账户 / 白名单 / `ROLE=list|parent|main` / `PROTECTED=true` 永不被归集**；未标记托管的手动账号默认不动。
+- **顺序**：先代币（`SWEEP_TOKENS` 默认 `USDT → FTS → FSTAR`，按精确余额全额 transfer），**后原生 BNB**：`余额 − 21000 × gasPrice × SWEEP_GAS_RESERVE_PCT%(默认 130)`，不把钱包榨干。
+- **灰尘跳过**：`SWEEP_DUST`（`USDT 0.0001 / FTS 0.01 / FSTAR 0.01 / BNB 0.0001`）；≤ 阈值、低于 gas 成本、余额不足 gas 预留 → 跳过；无可归集资产 → 标记 `empty`。
+- **发送后校验 + 重试**：回执 `status=1` + txHash + 目标余额变化；`maxAttempts=3` 换节点重试，重试前按 txHash 查回执/tx：已上链 → 不再发；在途 → 不重发；查无 → 才重发（防双花）；`status=0` revert 不重发。
+- **回写**：`STATUS='swept'|'empty' / SWEPT_AT / SWEPT_TRIGGER / SWEPT_TARGET`；运行时移出活跃调度并释放代理亲和，资源评估随之重算。
+- **触发**：`SWEEP_ENABLED=true` 时每日 `SWEEP_TIME`（默认 `23:55` UTC+8）自动执行；手动 `node core.js sweep` / `bash autofts.sh --sweep` / `autofts.ps1 --sweep`。**推断 / 待验证**：真实链归集未发送真实交易；固定 gasLimit（代币 65000 / BNB 21000）与 1.3× gas 预留是否足够属推断。
+
+### 5）节点静默失败检测与切换（`SILENT_FAIL_DETECT=true`）
+
+- **类型**：`empty-result`（200 但 result 为空/`0x`/null）、`malformed-result`、`rate-limit-as-success`（200 限流/error 对象）、`receipt-missing`、`receipt-status-zero`、`nonce-not-advanced`、`state-stale`、`state-mismatch`、`tx-hash-mismatch`。
+- **发出后核验**：回执 `status=1` + txHash + 第二节点复核 + 本节点 `latest nonce > 交易 nonce`（原始 `eth_getTransactionCount`，绕过 ethers 250ms 请求缓存）；不通过 → 标记节点静默 + 冷却（`SILENT_FAIL_COOLDOWN_MS` 60s）+ 切换 + 对账。
+- **确认超时对账**（`tx.wait` 超时 ≠ 失败）：按 txHash 回执 → `latest/pending` nonce → `eth_getTransactionByHash`：`confirmed`（回执被隐藏但 nonce 已推进）→ 换节点按 txHash 取回执记成功、**绝不重发**；`reverted` → 失败；`dropped`（无回执、nonce 未推进、无此 tx）→ 冷却切换后**用同 nonce 重发到备用节点**；`pending/unknown` → 不重发。
+- **读取交叉核验**：`expectedRound / roomConfigs / roundInfo / circuitTripped / 余额与授权` 等关键读主节点 + 第二健康节点复核；不一致时比较块高，落后一方标 `state-stale` 并冷却切换（主节点滞后则 `mgr.rotate()`），采用较新结果；块高相同只告警不封禁。
+- 日志：`[静默失败] 节点 … receipt-missing: sendRaw 返回 hash 但链上无回执且 nonce 未推进 …`、`… tx.wait 超时但链上已确认(nonce 已推进/回执被节点隐藏) …`、`已确认(按 txHash 换节点核验)`、`[静默失败] 节点 … state-stale: expectedRound …块高落后 …`、`已切换节点: …`。
+
+### 6）Gas 节省、统计与异常告警
+
+- **默认不加速**：`GAS_ACCELERATE=false` → 重试不加价；仅显式开启时重试加价 30% 且仍受 `GAS_MAX_GWEI` 封顶。
+- **动态 / 保守 gasPrice**：`GAS_GWEI=null`（自动）= `min(链上 eth_gasPrice × GAS_MULT, GAS_MAX_GWEI)` 且 ≥ `GAS_MIN_GWEI`；固定 `GAS_GWEI=0.05` 为默认，同样受上下限约束；`GAS_MULT / GAS_MIN_GWEI / GAS_MAX_GWEI` 现可从 `config.json` 或环境变量设置。
+- **精确 gasLimit**：只用外部 RPC `estimateGas`（不依赖返回 403 的 `/api/v9-rpc`）：`estimateGas × GAS_LIMIT_BUFFER%(105)` 封顶 `GAS_LIMIT_CAP`(800000)。
+- **不重复 approve**：`allowance ≥ 门票` 直接跳过授权；`estimateGas` 预检业务 revert（已入场/已满/每日上限）→ `预检未通过(业务状态，正常)`，**零广播不白烧 gas**。
+- **统计 / 告警**：每笔确认成功的交易记入 `gas-stats.json`（`{days:{'YYYY-MM-DD'(UTC+8):{wallets:{addr:{txCount,gasUsed,gasWei}}, totalGasUsed, totalWei}}}`）；日阈值 `GAS_DAILY_ALERT_BNB`（默认 0.01，或 `GAS_DAILY_ALERT_WEI`）与尖峰倍数 `GAS_SPIKE_FACTOR`(5) 触发 `[GAS-ALERT] 异常 gas 消耗(daily-limit-exceeded|spike): …`。
+
+### 7）资源不足提醒与容量策略（P × C vs W）
+
+- `P` = 可用代理数（未配置代理池按直连单出口 P=1）、`C` = `PROXY_CAPACITY_C`(6)、`W` = 活跃钱包数；`P × C < W`（或 `CAPACITY_WINDOW_DEMAND > P × C`）→ 告警：
+  `[ALERT][CAPACITY] 资源不足: 可用代理 P=…, 活跃钱包 W=…, 每代理安全容量 C=… -> 承载上限 … < 需求 …; 缺口 N 个发证位(需再补 X 个代理 或 减少 Y 个钱包); …风险说明… (触发: startup|proxy-banned|wallet-quarantined|wallet-swept)`，同时写入 `logs/alerts.jsonl`（含 P/W/C/缺口/建议/策略/动作/消息全文）。
+- **策略 `CAPACITY_POLICY`**：`warn`（默认，仅告警继续；调度器仍按 C 排队不超额）/ `throttle`（只放行前 P×C 个钱包，其余排队 `[CAPACITY] 代理容量不足: 该钱包排队等待 (P=… C=… W=…; 策略=throttle)`，容量恢复自动放行）/ `block`（启动资源不足 → `[CAPACITY] 资源不足，按策略阻止启动 (CAPACITY_POLICY=block)` 并 **exit 31**，零交易零许可；`CAPACITY_ACK=true` 可确认继续）。
+- 启动 / 代理被封 / 钱包隔离 / 钱包归集时动态重估；资源恢复输出 `[CAPACITY] 资源恢复充足: …`。
+
+### 8）v1.12.0 新增配置项（`config.example.json` 已含默认值）
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `PROXY_POOL` | `[]` | 代理数组（字符串或 `{url,type,region,rpcNodes}`）；空 = 直连 |
+| `PROXY_CAPACITY_C` / `PROXY_WINDOW_MS` | `6` / `600000` | 每代理时间窗安全容量 C 与窗口 |
+| `PROXY_COOLDOWN_MS` / `PROXY_BAN_COOLDOWN_MS` | `300000` / `3600000` | 代理冷却 / 封禁冷却 |
+| `PROXY_STRICT` / `PROXY_FALLBACK_DIRECT` | `false` / `true` | 代理网络失败：严格停止 / 告警后直连回退 |
+| `PROXY_ATTRIBUTION` / `PROXY_BAN_MIN_WALLETS` / `PROXY_WALLET_BAN_PROXIES` / `PROXY_ATTRIBUTION_WINDOW_MS` | `true` / `2` / `2` / `900000` | 封禁归因开关、阈值与窗口 |
+| `RPC_REGION_MAP` | `{}` | RPC 节点 URL → 地域（与代理 region/rpcNodes 匹配） |
+| `CAPACITY_POLICY` / `CAPACITY_WINDOW_DEMAND` / `CAPACITY_ACK` | `'warn'` / `0` / `false` | 资源不足策略（warn/throttle/block）、窗口需求、block 确认 |
+| `WALLET_AUTO_CREATE` / `WALLET_PARENT_ACCOUNT` / `WALLET_AUTO_FUND` / `WALLET_FUND_BNB` / `WALLET_FUND_USDT` | `false` / `''` / `true` / `0.003` / `10` | 自动建钱包与最小运营资金 |
+| `SWEEP_ENABLED` / `SWEEP_ACCOUNT` / `SWEEP_WHITELIST` / `SWEEP_TOKENS` / `SWEEP_DUST` / `SWEEP_GAS_RESERVE_PCT` / `SWEEP_TIME` / `SWEEP_CHECK_MS` | `false` / `''` / `[]` / `['USDT','FTS','FSTAR']` / `{...}` / `130` / `'23:55'` / `30000` | 日终归集 |
+| `SILENT_FAIL_DETECT` / `SILENT_FAIL_THRESHOLD` / `SILENT_FAIL_COOLDOWN_MS` | `true` / `2` / `60000` | 静默失败检测 / 阈值 / 节点冷却 |
+| `GAS_ACCELERATE` / `GAS_DAILY_ALERT_BNB` / `GAS_SPIKE_FACTOR` / `GAS_STATS_FILE` | `false` / `0.01` / `5` / `'gas-stats.json'` | Gas 加速、异常告警与统计文件 |
+| `GAS_MULT` / `GAS_MIN_GWEI` / `GAS_MAX_GWEI` | `1.25` / `0.01` / `10` | 动态 gas 系数与上下限（`config.json` 或 env 均可设） |
+
+启动摘要新增：`[v1.12.0] 多代理调度=… | 封禁归因=… | 容量策略=… | 静默失败检测=… | Gas 统计=开 | 自动建钱包=… | 日终归集=…`；`validateCfg` 对全部新字段做边界校验。
+
+### 9）v1.12.0 测试（本地回环，不联网、不花钱）
+
+- `node test/ops-modules.test.mjs`（26 项）：ProxyPool / AffinityScheduler / BanAttributor / evaluateCapacity / 静默失败分类·Tracker·交叉核验·对账 / 归集规划·执行器 / Gas 策略·Ledger·告警 / HTTP 代理·SOCKS5(含认证) 传输 / v9 ops 导出。
+- `node test/ops-sim-e2e.js`（S38–S45，8 个场景、92 项断言，约 73 秒）：多代理调度（C=1 时间窗 + 排队 + 粘性）、IP 封禁归因（nginx 403 / 多钱包+恢复）、钱包受限归因 + 自动建钱包下发资金入场、节点静默失败（silentDrop 同 nonce 重发 / silentHiddenReceipt 不重发 / staleState 交叉核验切换）、Gas 节省与告警、资源不足 throttle 告警 + 动态重估、block/warn 策略、日终归集 `core.js sweep`。
+- `node test/run-all.js` 扩到 **24 项**（新增 `ops-modules.test.mjs`、`ops-sim-e2e.js`）；模拟链场景扩展为 S1–S45；扩展测试 37/37（版本 1.12.0）。覆盖率：`src/v9/ops/*` 行覆盖 88.1%–100%，扩展 background.js 84.5% / protocol.js 100%（all files 93.9% 行）。
+- 详见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md) 与 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)。
+
+### 10）v1.12.0 发行 / CI
+
+- Release 附件新增 `README.md`（随发行版发布并纳入 `SHA256SUMS.txt`，共 12 个附件：`autofts.sh` / `autofts.ps1` / `update.sh` / `update.ps1` / `update.js` / `README.md` / `autofts-extension-1.12.0.crx` / `autofts-extension-1.12.0.zip` / `extension-id.txt` / `extension-id.json` / `extension-public-key.pem` / `SHA256SUMS.txt`）。
+- 模板（`autofts.sh` / `autofts.ps1`）新增 `--sweep` 模式（手动日终归集，执行后退出，不进重启循环）。
+- 新增根目录 `package.json`（`version=1.12.0`）；发版工作流新增 `校验版本一致（VERSION / package.json / extension manifest.json）` 步骤，回归清单扩为 24 项。
+- 扩展版本同步 `1.12.0`（公钥与固定 ID `ngpbbjlfpnheagpianioeohabfhgheld` 不变）。
 
 ---
 
@@ -133,14 +234,14 @@
 
 ## v1.9.0 更新要点
 
-> 历史章节：以下为 v1.9.0（2026-12-19）发布时的内容；v1.10.0 / v1.11.0 的变化以顶部 v1.11.0 章与 v1.10.0 章为准（例如：验证码已是单开关自动识别、向导已重排为 7 大分类、FStar 已自动领取、授权默认无限优先、扩展附件名为 `autofts-extension-1.11.0.*`）。
+> 历史章节：以下为 v1.9.0（2026-12-19）发布时的内容；v1.10.0 / v1.11.0 的变化以顶部 v1.11.0 章与 v1.10.0 章为准（例如：验证码已是单开关自动识别、向导已重排为 7 大分类、FStar 已自动领取、授权默认无限优先、扩展附件名为 `autofts-extension-1.12.0.*`）。
 
 这一版是**V9 入场升级 + FStar 入场接入**：在不改变原仓库形态的前提下，把入场从 V8 的 `enterQueue` 升级为 V9 的 `enterQueueWithPermit` 许可入场，并接入已上线的 FStar / FTS STAR 子币入场；同时新增受管浏览器自动化、可选扩展、验证码兜底。**原向导 1–17 项、`wallets.json` 格式与加密方式、`--probe / --init / --selftest / --dry-run / --run / --update / --install / --help` 命令和旧模块都保留**；`--run` 仍会发送真实入场交易。
 
 - **V9 许可链入场**：`challenge → personal_sign（EIP-191）→ session → permit → enterQueueWithPermit`。默认队列 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`，许可验证器 entryVerifier `0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942`，风控合约 `0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb`，permit API 默认 `https://fatris.fans/api/entry-permit`。许可由官方接口签发、绑定 `player / room / round / expiry / nonce`；脚本不伪造、不绕过，也不把旧 V8 地址当作入场默认。
 - **受管浏览器自动化（新增）**：`BROWSER_AUTO=true` 时优先使用 `BROWSER_PATH` 或系统 Chrome / Edge / Chromium；找不到浏览器且 `BROWSER_AUTO_INSTALL=true` 时，Windows / Linux（x64）自动下载 Chrome for Testing 到脚本目录 `browser-cache/` 并解压，Termux 尝试 `pkg install -y chromium`。安装失败或 `BROWSER_AUTO=false` 时**告警并降级为 Node 最小请求头**继续核心流程；`BROWSER_AUTO=false` 即完全不使用浏览器。`BROWSER_HEADLESS=true` 默认无头；`BROWSER_PROXY` 只作用于受管浏览器，可选，代理失败默认降级直连并告警。
 - **按账号确定性的环境差异化**：`BROWSER_ENV_VARY=true` 时按账号稳定生成 UA、语言、时区、视口、DPR、触摸、硬件与 WebGL 画像（同一账号每次一致、字段之间自洽），`BROWSER_STAGGER_MS=1200` 控制多账号启动错峰。
-- **可选 MV3 扩展**：源码在 `extension/`，构建产物为 `dist/autofts-extension-1.11.0.zip` / `.crx` 与 `dist/extension/`（固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`）。`EXTENSION_MODE=auto` 自动尝试加载，没有扩展文件或加载失败时**明确降级为 CDP-only**；`on` 要求加载成功，加载失败会告警/记录、停用本进程受管浏览器并降级 Node 最小请求头（不假装成功）；`off` 禁用。`EXTENSION_DIR` 可指定解压目录；Termux 强制禁用。扩展不持私钥、不签名、不广播，只提供页面状态线索与白名单同源页面上下文请求，请求头由浏览器自然产生（只显式设置 `content-type` / `authorization`）。
+- **可选 MV3 扩展**：源码在 `extension/`，构建产物为 `dist/autofts-extension-1.12.0.zip` / `.crx` 与 `dist/extension/`（固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`）。`EXTENSION_MODE=auto` 自动尝试加载，没有扩展文件或加载失败时**明确降级为 CDP-only**；`on` 要求加载成功，加载失败会告警/记录、停用本进程受管浏览器并降级 Node 最小请求头（不假装成功）；`off` 禁用。`EXTENSION_DIR` 可指定解压目录；Termux 强制禁用。扩展不持私钥、不签名、不广播，只提供页面状态线索与白名单同源页面上下文请求，请求头由浏览器自然产生（只显式设置 `content-type` / `authorization`）。
 - **验证码兜底（不会卡死）**：`CAPTCHA_MODE=manual`（默认）在 TTY 下把图片写到临时文件并按提示输入；无 TTY 时把图片写盘并把答案文件路径打到告警（`logs/captcha-answer-<通道>-<地址前 6 位>.txt`，写 `r` 换图、`q` 取消），最多等待 180 秒，超时/取消则暂停该账号而不是卡死。`local-command` 调用 `CAPTCHA_COMMAND`（临时图片路径作为参数，stdout 最后一行作为答案）；`external` 需 `CAPTCHA_MODE=external` 且配置 `CAPTCHA_EXTERNAL_URL`（高级项，默认关闭）；`disabled` 立即暂停。`CAPTCHA_MAX_ATTEMPTS=3`、`CAPTCHA_PAUSE_MS=300000`、`CAPTCHA_BACKOFF_MS=1500` 控制尝试与退避；答案读取后即删，不写入日志或状态文件。
 - **FStar / FTS STAR 子币入场（已上线，同一脚本同时支持）**：官方独立门户 `https://fatris.fans/fstar/` 已上线（`portal-live.json` 为 `live:true`，`launchedAt=2026-12-16T23:11:11+08:00`）。FStar 入场走 `/api/fstar-permit` 的 `challenge → personal_sign → session → permit`，再调用 FStar lotteryQueue 的 `enterQueueWithPermit(room, permit, signature)`（**无 referrer 参数**，与 V9 不同）；门票用 FTS 支付，先 `approve` FTS 给 FStar 队列。`FSTAR_ENABLED=true` 默认开启，与 V9 共用同一个受管浏览器与 `BROWSER_*` / `CAPTCHA_*` 设置，FStar 使用自己的 `FSTAR_ROOMS`（默认 `0,1,2`）；`FSTAR_DAILY_ENTRY_LIMIT=0` 表示不额外限制本地次数，计数与 V9 的 `DAILY_ENTRY_LIMIT` 分开。FTS 不足、FStar 熔断、未开场、已满会自动跳过，不影响 V9 母币。`FSTAR_QUEUE_ADDR` / `FSTAR_API_BASE` 默认官方地址与接口；**FStar 只自动处理入场**，其矿机 / 分红 / claim / 推荐绑定等不在自动范围。
 - **向导只追加、不改旧流程**：原 1–17 项、流程、文案风格保持原样；菜单末尾追加 **[18] 浏览器自动化**、**[19] 验证码兜底**、**[20] 子币 / FStar（星辰计划）**。全部新增设置与默认值见“设置项说明”。
@@ -258,7 +359,7 @@ Fatris 是 BSC 上的排队抽奖游戏：房间分 **10U / 50U / 100U**，每�
 |---|---|
 | Windows | `autofts.ps1` |
 | Linux / macOS / Termux | `autofts.sh` |
-| 可选扩展（浏览器页面上下文辅助） | `autofts-extension-1.11.0.zip` / `autofts-extension-1.11.0.crx`（源码在仓库 `extension/`；不装扩展也能运行） |
+| 可选扩展（浏览器页面上下文辅助） | `autofts-extension-1.12.0.zip` / `autofts-extension-1.12.0.crx`（源码在仓库 `extension/`；不装扩展也能运行） |
 
 放进一个**空文件夹**。需要 **Node.js 18+ 与 npm**：v1.11.0 起主脚本与更新脚本会在缺失、无法运行或版本过低时**自动安装/修复**（Termux `pkg`；Linux 走系统包管理器并更新软件源，仍不行则从国内镜像下载官方 Node 到 `runtime/node`；Windows 走 winget 或 Node zip 到 `runtime\node`），无需手动装。手动安装仍可用 `winget install OpenJS.NodeJS.LTS` 或系统包管理器。
 
@@ -291,13 +392,14 @@ v1.9.0 的旧编号（1–17 项 + [18] 浏览器 / [19] 验证码 / [20] FStar�
 --init       配置向导（分组菜单：账号/入场/FStar/资金/市场/网站自动化/Gas），配完退出；改设置也用它
 --selftest   只读体检：节点、合约、余额、授权、交易预演
 --dry-run    全流程演练：交易不上链
+--sweep      日终归集（手动）：把托管工作钱包剩余资产先代币后 BNB（预留 gas）转回归集目标账户，完成后退出
 --run        正式运行（V9/FStar 入场会申请许可、按需启动受管浏览器/验证码自动识别；交易真实上链）
 --update     手动一键更新（自动装好 Node/npm，解密加密保存的 Token）
 --install    仅安装/修复依赖(自动切换国内镜像)，装完退出
 --help       查看帮助
 ```
 
-一共 8 个命令。停止运行直接 **Ctrl+C**。第一次请按 `--probe → --init → --selftest → --dry-run → --run` 走一遍。
+一共 9 个命令（v1.12.0 新增 `--sweep`）。停止运行直接 **Ctrl+C**。第一次请按 `--probe → --init → --selftest → --dry-run → --run` 走一遍。
 
 > 验证码默认自动识别（`CAPTCHA_AUTO_SOLVE=true`），不需要交互终端：首次遇到官方验证码时脚本会自动准备求解器（ddddocr 优先，tesseract.js 兜底，约需联网安装一次）。`--dry-run` 不上链；真实入场前请确认链上 `todayRounds / dailyRoundLimit / currentRound / expectedRound / circuitTripped` 等时点状态。
 
@@ -631,7 +733,7 @@ node test/real/bench.js             # 节点并发-延迟曲线 / 429 触发点 
 node test/real/stress-real.js       # 100 账号 × 真实主网 selftest/dry-run/run 压测
 ```
 
-> v1.11.0 的最终测试清单、通过数字与未验证项见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md) 与 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)。`fflate` 仅测试/扩展构建需要，运行时不需要。
+> v1.12.0 的最终测试清单、通过数字与未验证项见 [docs/TEST-REPORT.md](docs/TEST-REPORT.md) 与 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)。`fflate` 仅测试/扩展构建需要，运行时不需要。
 
 关键配置：`GAME_URL` / `SITE_DISCOVERY`（站点自动探测，默认开）、`QUEUE_ADDR`（V9 队列默认 `0xABD0BBBcaBeBbe6D7E346828d7f7C455cbFeEc4E`；旧 config 显式旧值不会被自动覆盖）、`PERMIT_API_BASE`、`RISK_CONTROL_ADDR`、`APPROVE_MODE`（默认 `infinite`）、`MINER_MODE`（old/new/both）、`MINER_USD`、`CLAIM_WIN`、`CLAIM_WIN_SLIPPAGE_BPS`、`DAILY_ENTRY_LIMIT_ENABLED` / `DAILY_ENTRY_LIMIT`、`FSTAR_DAILY_ENTRY_LIMIT_ENABLED` / `FSTAR_DAILY_ENTRY_LIMIT`、`FLEX_DECISION`（灵活资金决策，默认 false，支持 USDT/BNB/FTS）、`WEB_AUTO_SYNC`（默认 false）/ `WEB_SYNC_ALLOW_FUNDS_KEYS`（默认 false）、`TRADE_BUY_ENABLED` / `TRADE_SELL_ENABLED`（默认 false）、`AUTO_UPDATE`（默认 false），以及 `BROWSER_*` / `EXTENSION_*` / `CAPTCHA_AUTO_SOLVE` / `CAPTCHA_MAX_ATTEMPTS` / `CAPTCHA_PAUSE_MS` / `FSTAR_*`（默认值见上文设置表）。完整字段见 `config.example.json`。
 

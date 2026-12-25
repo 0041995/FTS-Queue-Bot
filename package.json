@@ -1,0 +1,23 @@
+{
+  "name": "fts-queue-bot",
+  "version": "1.12.0",
+  "private": true,
+  "description": "FTS-Queue-Bot (fatris.fans V9/FStar 自动排队助手) — 单文件 Node 脚本 + 可选 MV3 扩展",
+  "license": "MIT",
+  "scripts": {
+    "test": "node test/run-all.js",
+    "test:ops": "node test/ops-modules.test.mjs && node test/ops-sim-e2e.js",
+    "test:e2e": "node test/ops-sim-e2e.js",
+    "build:v9": "node build/build-v9.mjs",
+    "build:ext": "node build/build-extension.mjs",
+    "build": "node build/build-v9.mjs && node build/build-extension.mjs && python build/build.py"
+  },
+  "dependencies": {
+    "ethers": "6.15.0",
+    "ws": "8.18.0",
+    "fflate": "0.8.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

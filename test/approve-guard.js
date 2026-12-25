@@ -149,6 +149,7 @@ function makeEnsure(cfg, balOverride, opts = {}) {
     ethers,
     mgr: { rpc: async (fn) => fn({ getBalance: async () => ethers.parseEther('1') }) },
     usdtOf: () => inst.usdt,
+    readConsensus: async (fn) => fn({ getBalance: async () => ethers.parseEther('1') }),   // v1.12.0: 关键读走双节点交叉核验，桩直接单次执行
     info: () => { }, err: () => { }, errOnce: () => { }, warnOnce: () => { },
     formatError: (e) => e.message || String(e),
     roomLabel: () => '房间0',

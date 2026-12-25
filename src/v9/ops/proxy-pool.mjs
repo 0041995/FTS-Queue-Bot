@@ -1,0 +1,277 @@
+/**
+ * v1.12.0 多代理池（纯逻辑，无网络 I/O）。
+ *
+ * 设计依据（已确认事实）:
+ *   - 发证网关不是纯 TLS 白名单；机房 IP 下补齐浏览器头可返回 200；
+ *   - 单机房 IP 短时间窗累计约 6–8 次 permit 会触发 CAPTCHA_REQUIRED（IP 级频控，不是钱包/headless 特征）。
+ * 因此每一个代理出口按「每代理安全容量 C（默认 6，保守） + 滑动时间窗」做令牌计数：
+ *   - 达到 C 后本窗口内不再发证（自动冷却/轮换到其它代理，由 AffinityScheduler 决定）；
+ *   - 被 nginx 裸 403 / 多钱包同代理同时失败 → 标记 banned（带冷却时间与证据）；
+ *   - CAPTCHA_REQUIRED → 代理冷却（不判钱包）。
+ *
+ * 所有日志/快照只使用 label（protocol://host:port），不输出带凭证的原始 URL。
+ */
+import crypto from 'node:crypto';
+import { parseProxyUrl } from '../network/proxy.mjs';
+
+export const DEFAULT_PROXY_CAPACITY = 6;
+export const DEFAULT_PROXY_WINDOW_MS = 10 * 60 * 1000;
+export const DEFAULT_PROXY_COOLDOWN_MS = 5 * 60 * 1000;
+export const DEFAULT_PROXY_BAN_COOLDOWN_MS = 60 * 60 * 1000;
+export const PROXY_TYPES = Object.freeze(['residential', 'datacenter', 'mobile', 'unknown']);
+
+export function maskProxyRaw(raw) {
+  const s = String(raw || '').trim();
+  try {
+    const u = new URL(s);
+    const host = u.hostname + (u.port ? ':' + u.port : '');
+    return `${u.protocol}//${u.username || u.password ? '***@' : ''}${host}`;
+  } catch {
+    return s.replace(/\/\/[^/@]*@/, '//***@').slice(0, 80);
+  }
+}
+
+function normalizeType(t) {
+  const s = String(t || '').trim().toLowerCase();
+  if (s === 'residential' || s === 'res' || s === '住宅') return 'residential';
+  if (s === 'datacenter' || s === 'dc' || s === 'idc' || s === '机房') return 'datacenter';
+  if (s === 'mobile' || s === 'mobile4g' || s === '移动') return 'mobile';
+  return 'unknown';
+}
+
+/** Stable, credential-free proxy id derived from protocol|host|port. */
+export function proxyIdFor(rawUrl) {
+  let parsed;
+  try { parsed = parseProxyUrl(String(rawUrl)); } catch { return null; }
+  return 'px_' + crypto.createHash('sha256')
+    .update(`${parsed.protocol}|${parsed.host}|${parsed.port}`)
+    .digest('hex').slice(0, 10);
+}
+
+/**
+ * Accepts a string ("http://user:pass@host:port") or an object
+ *   { url, type: 'residential'|'datacenter', region: 'sg', label?, rpcNodes?: [url] }
+ * Returns null for empty input, or { error } for an invalid URL (never throws).
+ */
+export function normalizeProxyEntry(entry) {
+  if (entry === null || entry === undefined) return null;
+  const isObj = typeof entry === 'object';
+  const raw = isObj ? (entry.url || entry.proxy || entry.server) : entry;
+  if (!raw || !String(raw).trim()) return null;
+  let p;
+  try {
+    p = parseProxyUrl(String(raw).trim());
+  } catch (e) {
+    return { error: e.code || 'PROXY_URL_INVALID', label: maskProxyRaw(raw), type: isObj ? normalizeType(entry.type) : 'unknown', region: null };
+  }
+  const type = normalizeType(isObj ? entry.type : '');
+  const regionRaw = isObj ? (entry.region || entry.geo || '') : '';
+  const region = String(regionRaw || '').trim().toLowerCase() || null;
+  const rpcNodes = isObj && Array.isArray(entry.rpcNodes) ? entry.rpcNodes.map(String).filter(Boolean) : null;
+  return {
+    id: proxyIdFor(raw),
+    url: String(raw).trim(),
+    protocol: p.protocol,
+    host: p.host,
+    port: p.port,
+    username: p.username,
+    password: p.password,
+    hasCredentials: p.hasCredentials,
+    label: `${p.protocol}://${p.host}:${p.port}`,
+    type,
+    region,
+    rpcNodes,
+    name: isObj && entry.name ? String(entry.name).slice(0, 40) : null,
+  };
+}
+
+export class ProxyPool {
+  /**
+   * @param {object} opts
+   * @param {number} [opts.capacity=6]   per-proxy safe permit capacity in one sliding window (C)
+   * @param {number} [opts.windowMs]     sliding window length
+   * @param {number} [opts.cooldownMs]   cooldown after CAPTCHA / failure threshold
+   * @param {number} [opts.banCooldownMs] cooldown after an IP-ban verdict
+   * @param {number} [opts.maxFailures=3] consecutive transport failures before auto cooldown
+   * @param {Function} [opts.now]
+   */
+  constructor({
+    capacity = DEFAULT_PROXY_CAPACITY,
+    windowMs = DEFAULT_PROXY_WINDOW_MS,
+    cooldownMs = DEFAULT_PROXY_COOLDOWN_MS,
+    banCooldownMs = DEFAULT_PROXY_BAN_COOLDOWN_MS,
+    maxFailures = 3,
+    now = () => Date.now(),
+  } = {}) {
+    this.capacity = Math.max(1, Math.floor(Number(capacity) || DEFAULT_PROXY_CAPACITY));
+    this.windowMs = Math.max(1000, Number(windowMs) || DEFAULT_PROXY_WINDOW_MS);
+    this.cooldownMs = Math.max(0, Number(cooldownMs) || 0);
+    this.banCooldownMs = Math.max(0, Number(banCooldownMs) || 0);
+    this.maxFailures = Math.max(1, Math.floor(Number(maxFailures) || 3));
+    this.now = typeof now === 'function' ? now : () => Date.now();
+    this.proxies = new Map();
+    this.invalid = [];
+  }
+
+  add(entry) {
+    const norm = normalizeProxyEntry(entry);
+    if (!norm) return null;
+    if (norm.error) { this.invalid.push({ label: norm.label, error: norm.error }); return null; }
+    const existing = this.proxies.get(norm.id);
+    if (existing) {
+      // Metadata refresh only; usage counters/cooldowns are preserved.
+      existing.type = norm.type; existing.region = norm.region; existing.label = norm.label;
+      existing.rpcNodes = norm.rpcNodes; existing.name = norm.name;
+      return existing;
+    }
+    const state = {
+      ...norm,
+      addedAt: this.now(),
+      failures: 0, successes: 0, latencyMs: 0,
+      windowPermits: [], captchaEvents: [],
+      cooldownUntil: 0,
+      banned: false, bannedAt: 0, banReason: null,
+      captchaCount: 0, permitCount: 0, lastError: null,
+    };
+    this.proxies.set(norm.id, state);
+    return state;
+  }
+
+  addMany(entries) {
+    for (const e of entries || []) this.add(e);
+    return this;
+  }
+
+  get(id) { return this.proxies.get(id) || null; }
+  has(id) { return this.proxies.has(id); }
+  list() { return [...this.proxies.values()]; }
+  get size() { return this.proxies.size; }
+
+  _prune(p, now) {
+    if (p.windowPermits.length && now - p.windowPermits[0] >= this.windowMs) {
+      p.windowPermits = p.windowPermits.filter((t) => now - t < this.windowMs);
+    }
+    if (p.captchaEvents.length && now - p.captchaEvents[0] >= this.windowMs) {
+      p.captchaEvents = p.captchaEvents.filter((t) => now - t < this.windowMs);
+    }
+  }
+
+  permitsInWindow(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return 0;
+    this._prune(p, now);
+    return p.windowPermits.length;
+  }
+
+  remaining(id, now = this.now()) {
+    return Math.max(0, this.capacity - this.permitsInWindow(id, now));
+  }
+
+  /** usable = not banned, cooldown over, and window still has permit capacity. */
+  isUsable(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return false;
+    if (p.banned) return false;
+    if (p.cooldownUntil > now) return false;
+    return this.permitsInWindow(id, now) < this.capacity;
+  }
+
+  /** Usable and not at capacity (alias used by callers that check "can accept permits"). */
+  canAccept(id, now = this.now()) { return this.isUsable(id, now); }
+
+  usableIds(now = this.now()) {
+    return this.list().filter((p) => this.isUsable(p.id, now)).map((p) => p.id);
+  }
+
+  /** Reserve one permit slot in this proxy's sliding window. False = must queue/rotate. */
+  tryAcquirePermit(id, now = this.now()) {
+    const p = this.get(id);
+    if (!p) return false;
+    if (p.banned) return false;
+    if (p.cooldownUntil > now) return false;
+    this._prune(p, now);
+    if (p.windowPermits.length >= this.capacity) return false;
+    p.windowPermits.push(now);
+    p.permitCount++;
+    return true;
+  }
+
+  onSuccess(id, { latencyMs = null } = {}) {
+    const p = this.get(id);
+    if (!p) return;
+    p.successes++;
+    p.failures = 0;
+    p.lastError = null;
+    if (latencyMs !== null && Number.isFinite(Number(latencyMs))) {
+      p.latencyMs = Math.round(p.latencyMs ? p.latencyMs * 0.7 + Number(latencyMs) * 0.3 : Number(latencyMs));
+    }
+  }
+
+  onFailure(id, kind = 'failure') {
+    const p = this.get(id);
+    if (!p) return null;
+    p.failures++;
+    p.lastError = String(kind).slice(0, 120);
+    if (p.failures >= this.maxFailures) {
+      p.cooldownUntil = Math.max(p.cooldownUntil, this.now() + this.cooldownMs);
+    }
+    return p.cooldownUntil;
+  }
+
+  /** CAPTCHA_REQUIRED is an IP-level rate signal → cool the proxy down, never the wallet. */
+  onCaptcha(id, { cooldownMs = this.cooldownMs } = {}) {
+    const p = this.get(id);
+    if (!p) return 0;
+    const now = this.now();
+    p.captchaEvents.push(now);
+    p.captchaCount++;
+    p.cooldownUntil = Math.max(p.cooldownUntil, now + Math.max(0, Number(cooldownMs) || 0));
+    return p.cooldownUntil;
+  }
+
+  markCooldown(id, ms = this.cooldownMs) {
+    const p = this.get(id);
+    if (!p) return 0;
+    p.cooldownUntil = Math.max(p.cooldownUntil, this.now() + Math.max(0, Number(ms) || 0));
+    return p.cooldownUntil;
+  }
+
+  markBanned(id, reason = 'ip-ban') {
+    const p = this.get(id);
+    if (!p) return null;
+    const now = this.now();
+    p.banned = true;
+    p.bannedAt = now;
+    p.banReason = String(reason || 'ip-ban').slice(0, 200);
+    p.cooldownUntil = Math.max(p.cooldownUntil, now + this.banCooldownMs);
+    return p;
+  }
+
+  unban(id) {
+    const p = this.get(id);
+    if (!p) return null;
+    p.banned = false; p.bannedAt = 0; p.banReason = null; p.cooldownUntil = 0; p.failures = 0;
+    return p;
+  }
+
+  /** Credential-free snapshot for logs / UI / alerts. */
+  snapshot(now = this.now()) {
+    const proxies = this.list().map((p) => {
+      this._prune(p, now);
+      return {
+        id: p.id, label: p.label, type: p.type, region: p.region,
+        usable: this.isUsable(p.id, now), banned: p.banned, banReason: p.banReason, bannedAt: p.bannedAt || null,
+        cooldownUntil: p.cooldownUntil > now ? p.cooldownUntil : 0,
+        inWindow: p.windowPermits.length, remaining: Math.max(0, this.capacity - p.windowPermits.length),
+        latencyMs: p.latencyMs, failures: p.failures, successes: p.successes,
+        captchaCount: p.captchaCount, permitCount: p.permitCount,
+      };
+    });
+    return {
+      capacity: this.capacity, windowMs: this.windowMs,
+      total: proxies.length, usable: proxies.filter((x) => x.usable).length,
+      banned: proxies.filter((x) => x.banned).length,
+      proxies, invalid: this.invalid.slice(),
+    };
+  }
+}

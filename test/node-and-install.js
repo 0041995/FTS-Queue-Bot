@@ -98,9 +98,10 @@ check('selftest 无固化 const qRead/uRead', !/const qRead = new ethers\.Contra
 // 和实际收到请求的节点不一致(共享读全打主节点，每节点并发保护失效)。
 check('有 contractFor(p,addr,abi) 按 provider 缓存只读合约', /function contractFor\(p, addr, abi\)/.test(core));
 check('有 queueOf/usdtOf 快捷绑定', /const queueOf = p =>/.test(core) && /const usdtOf = p =>/.test(core));
-check('共享状态读走选中节点(queueOf)', core.includes('mgr.rpc(p => queueOf(p).currentRound(room)') && core.includes('mgr.rpc(p => queueOf(p).roundInfo(room, rId))'));
+// v1.12.0: 关键状态读改为 readConsensus(p => queueOf(p).xxx) —— 内部仍走 mgr.rpc 并被选中节点的 provider 调用(且额外与第二节点交叉核验)
+check('共享状态读走选中节点(queueOf)', (core.includes('mgr.rpc(p => queueOf(p).currentRound(room)') || core.includes('readConsensus(p => queueOf(p).expectedRound(room)')) && (core.includes('mgr.rpc(p => queueOf(p).roundInfo(room, rId))') || core.includes('readConsensus(p => queueOf(p).roundInfo(room, rId)')) && /function readConsensus[\s\S]{0,400}mgr\.rpc\(\(p, node\) =>/.test(core));
 check('领取预检走选中节点(staticCall)', core.includes('queueOf(p).claimRefundAndAirdrop.staticCall') && core.includes('queueOf(p).claimWin.staticCall'));
-check('余额/授权读走选中节点(usdtOf)', core.includes('mgr.rpc(p => usdtOf(p).balanceOf(inst.address)') && core.includes('usdtOf(p).allowance(inst.address, CFG.QUEUE_ADDR)'));
+check('余额/授权读走选中节点(usdtOf)', (core.includes('mgr.rpc(p => usdtOf(p).balanceOf(inst.address)') || core.includes('readConsensus(p => usdtOf(p).balanceOf(inst.address)')) && core.includes('usdtOf(p).allowance(inst.address, CFG.QUEUE_ADDR)'));
 check('不再有忽略 p 的 inst 固化合约读', !/mgr\.rpc\(p => inst\.(queue|usdt|provider|mining|legacyMining)\./.test(core));
 check('readQueue 全局固化合约已移除', !/let readQueue/.test(core) && !/function bindRead/.test(core));
 check('账号级读取带 preferred=inst.node(账号专属节点优先)', core.includes('mgr.rpc(p => queueOf(p).currentRound(room), null, inst.node)'));

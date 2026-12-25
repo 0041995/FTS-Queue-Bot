@@ -12,7 +12,7 @@
 /entry-counter.json
 /.update-cache.json
 /node_modules/
-/package.json
+# v1.12.0: 根 package.json 入库(仅声明 version 与脚本；CI 校验 manifest.version == package.json.version)；package-lock 仍不入库
 /package-lock.json
 /logs-sim-*.log
 /logs-modes-*.log

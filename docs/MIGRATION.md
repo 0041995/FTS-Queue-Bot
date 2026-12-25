@@ -1,4 +1,26 @@
-# 迁移指南：v1.8.6 / v1.9.0 / v1.10.0 → v1.11.0
+# 迁移指南：v1.8.6 / v1.9.0 / v1.10.0 / v1.11.0 → v1.12.0
+
+## 0. 从 v1.11.0 升到 v1.12.0（2026-12-26，最短路径）
+
+- **原地升级，不需要改任何配置或钱包文件**：v1.12.0 新增配置全部有安全默认值 —— **不配置 `PROXY_POOL` 就是直连单出口，行为与 v1.11.0 完全一致**；`WALLET_AUTO_CREATE`、`SWEEP_ENABLED` 默认关闭；`CAPACITY_POLICY` 默认 `warn`；`SILENT_FAIL_DETECT` 默认开启（只多出核验/切换，不改变正常流程）。
+- **升级方式（任选其一）**：`--update`（自动装 Node/npm、解密 Token、校验 SHA256）；或从 Releases 下载 `autofts-extension-1.12.0.*` 与 `autofts.sh` / `autofts.ps1` 覆盖旧脚本（**不要拷贝旧运行目录的 `core.js` / `probe.js` / `update.js`**）；扩展使用同一固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`，可在 `chrome://extensions` 用 `dist/extension/` 重新加载或替换 `autofts-extension-1.12.0.crx/.zip`。
+- **首次运行自动发生的变化**：
+  1. `wallets.json` 现有记录保持原样可读（仍为 `secret.key` 自动加密 v2）；v1.12.0 只在**自动创建新钱包**时追加字段（`SOURCE / ORIGIN / MANAGED / CREATED_AT / REASON / STATUS`），在**归因/归集**时给对应记录写 `STATUS='quarantined' | 'swept' | 'empty'` 与 `QUARANTINE_REASON / QUARANTINED_AT / SWEPT_AT / SWEPT_TRIGGER / SWEPT_TARGET`。旧版本读到这些字段会忽略（可回滚）。
+  2. 新文件：`gas-stats.json`（每钱包/每日 gas 统计，`GAS_STATS_FILE` 可改）、`logs/alerts.jsonl`（容量告警 JSON 行）。
+  3. **Gas 行为变化**：v1.11.0 在重试（attempt>1）时默认加价 30%；v1.12.0 默认 **`GAS_ACCELERATE=false` → 重试不加价**（更省 gas）。需要旧行为请设 `GAS_ACCELERATE=true`；另外 `GAS_MULT / GAS_MIN_GWEI / GAS_MAX_GWEI` 现在也可以在 `config.json` 里设置（此前只读环境变量）。
+  4. 启动日志多出一行 `[v1.12.0] 多代理调度=… | 封禁归因=… | 容量策略=… | 静默失败检测=… | Gas 统计=开 | 自动建钱包=… | 日终归集=…`；`validateCfg` 对新字段做边界校验并给出提示。
+- **按需开启（全部可选）**：
+  - **多代理调度**：在 `config.json` 写 `PROXY_POOL`，如 `["http://user:pass@1.2.3.4:8080", {"url":"socks5://5.6.7.8:1080","type":"residential","region":"sg"}]`；`PROXY_CAPACITY_C`（默认 6）/ `PROXY_WINDOW_MS`（600000）控制每代理安全容量；有地域需求时用 `RPC_REGION_MAP: {"https://rpc.example/sg": "sg"}` 把 RPC 与代理地域对齐（也可在代理条目里写 `rpcNodes: [...]`）；`PROXY_STRICT=true` 时代理网络失败直接停止本轮（默认 `false` + 降级直连并告警）。
+  - **容量策略**：`CAPACITY_POLICY: "warn" | "throttle" | "block"`；`block` 在启动资源不足时 exit 31，确认继续需 `CAPACITY_ACK: true`。`CAPACITY_WINDOW_DEMAND` 可声明一个时间窗内的发证需求（0 = 不启用该项）。
+  - **自动创建新钱包**：`WALLET_AUTO_CREATE: true` + `WALLET_PARENT_ACCOUNT: "0x母账户或列表账户"`（必须在 `wallets.json` 中）；`WALLET_FUND_BNB`（默认 0.003）与 `WALLET_FUND_USDT`（默认 10）控制下发的“最小运营资金”。建议先保持关闭，观察 `[归因]` 日志后再启用。
+  - **日终归集**：设 `SWEEP_ACCOUNT`（或沿用 `WALLET_PARENT_ACCOUNT`）与 `SWEEP_WHITELIST`；`SWEEP_ENABLED: true` + `SWEEP_TIME`（默认 `23:55` UTC+8）开启每日自动，或手动 `node core.js sweep` / `bash autofts.sh --sweep` / `autofts.ps1 --sweep`。**注意**：只归集 `wallets.json` 中标记为托管的工作钱包（`MANAGED: true`、`ORIGIN: "auto-created"` 或 `SWEEPABLE: true`）；手动录入的普通账号默认不归集 —— 若要让某些手动账号参与归集，请在其记录里加 `"MANAGED": true`（或 `"SWEEPABLE": true`）。**主账户 / 列表账户 / 母账户 / 白名单 / `ROLE=list|parent|main` / `PROTECTED=true` 的记录永远不会被归集**。先用空钱包或小额钱包跑一次 `--sweep` 再启用定时。
+  - **静默失败检测**默认开启；如需关闭：`SILENT_FAIL_DETECT: false`（恢复 v1.11.0 行为）；`SILENT_FAIL_COOLDOWN_MS` 默认 60000。
+  - **Gas 告警**：`GAS_DAILY_ALERT_BNB`（默认 0.01）或 `GAS_DAILY_ALERT_WEI`、`GAS_SPIKE_FACTOR`（默认 5）。
+- **回滚**：用旧版 `autofts.sh` / `autofts.ps1` 覆盖即可；`config.json` 中未知的新键会被旧版忽略；`wallets.json` 仍可被旧版解密读取（除非其中存在 `STATUS=quarantined/swept` 的钱包 —— 旧版不会理解这些状态，回滚前请先人工确认这些钱包的数据）。
+- **兼容性**：旧版 `config.json` 不需要任何改动；不再使用的旧字段保持兼容；全部旧命令（`--probe/--init/--selftest/--dry-run/--run/--update/--install/--help`）与新增 `--sweep` 并存。
+
+---
+
 
 ## 0. 从 v1.10.0 升到 v1.11.0（2026-12-21，最短路径）
 

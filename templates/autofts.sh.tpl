@@ -30,12 +30,13 @@ usage() {
   cat << 'HELP'
 用法: bash autofts.sh [模式]
 
-模式(共 8 个):
+模式(共 9 个):
   --install    仅安装/修复依赖(自动依次尝试多个国内镜像，禁用官方源)，装完退出
   --probe      先探测网页合约，再链上只读探测: 验证合约地址/函数在不在(不需要私钥)
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
+  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -192,6 +193,7 @@ while [ $# -gt 0 ]; do
     --install)  MODE="install" ;;
     --selftest) MODE="selftest" ;;
     --dry-run)  MODE="dry-run" ;;
+    --sweep)    MODE="sweep" ;;
     --run)      MODE="run" ;;
     --init)     DO_INIT=1 ;;
     --update)   MODE="update" ;;
@@ -1844,6 +1846,11 @@ echo "--------------------------------------------------------"
 
 if [ "$MODE" = "selftest" ]; then
   node core.js selftest
+  exit $?
+fi
+
+if [ "$MODE" = "sweep" ]; then
+  node core.js sweep
   exit $?
 fi
 

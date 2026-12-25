@@ -1,4 +1,29 @@
-# 未验证项 / 推断项清单（v1.11.0）
+# 未验证项 / 推断项清单（v1.12.0）
+
+最后更新：2026-12-26（Asia/Shanghai）。本表把「直接验证过」「只读静态核对」「推断」「未验证」分开，避免把没有执行过的能力当成事实。它适用于原仓库 FTS-Queue-Bot。
+
+> v1.12.0 的新增未验证项见下面「0. v1.12.0 新增未验证项」；v1.11.0 及更早的清单（V1–V10、#1–#36）保留在后面，仍然有效（与 v1.12.0 变化的部分以本节为准）。
+
+## 0. v1.12.0 新增未验证项（先看这里）
+
+| # | 项目 | 状态 | 证据 / 原因 | 影响与复核方法 |
+|---|---|---|---|---|
+| W1 | **真实代理供应商可用性**（HTTP / HTTPS 代理、SOCKS5 无认证/有认证；住宅 / 机房类型） | **未验证（真实网络）** | 只用本地回环 `MockProxy`（forward / nginx403 / app403 / blackhole）与本地 SOCKS5 服务验证了协议实现（含 RFC 1929 用户名密码认证）、超时与错误分类（`ops-modules.test.mjs`）；真实供应商的连接稳定性、认证方式、限速、并发、IP 质量与归属地未测 | 影响 `PROXY_POOL` 实际效果。复核：在测试机填入真实代理，用 `OPS.requestViaProxy` 对许可 API 发一次只读/无效请求，观察返回与 `[代理池]`/`[代理调度]` 日志 |
+| W2 | **fatris 线上“应用层拒绝 / 钱包受限”的真实响应形态** | **推断 / 待验证** | 模拟链的 `403 {"error":"ACCESS_DENIED"}` 与 `403 {"error":"WALLET_REJECTED"}` 是**合成夹具（非 fatris 已验证错误码）**；已确认的只有 `CAPTCHA_REQUIRED` / `CAPTCHA_FAILED`、`CHALLENGE_EXPIRED`、`SESSION_EXPIRED` 与 nginx 裸 403 | 若真实响应是其它状态码/错误码：`classifyPermitError` 通常归为 APP_ERROR（更保守：需 ≥2 个干净代理证据才判钱包）或 NETWORK（不计入钱包证据）——**不会误删钱包**，但可能漏判/迟判；需要线上观察日志 `[归因]` |
+| W3 | **钱包受限归因阈值准确性**（`PROXY_WALLET_BAN_PROXIES=2`、`PROXY_BAN_MIN_WALLETS=2`、窗口 900s） | **推断 / 待验证** | 规则逻辑在 `ops-modules.test.mjs` 与 S39/S40 模拟链覆盖；真实环境中“多个钱包同代理被拒”是否必然与 IP 无关、阈值 2 是否足够，没有线上样本 | 建议首次上线保持 `WALLET_AUTO_CREATE=false`，只看 `[归因] 钱包封禁/受限` 日志与 `wallets.json` 的 `STATUS=quarantined` 记录，确认无误后再开启自动建钱包 |
+| W4 | **真实链上新钱包自动创建 + 最小运营资金下发** | **未验证（未发真实交易）** | 模拟链 S40（0.01 BNB + 20 USDT，新钱包入场）；真实 BSC 上 `ethers.Wallet.createRandom()` 与 `sendTxResult` 原生/ERC20 转账路径未实测 | 需确认 `WALLET_FUND_BNB`（默认 0.003）是否覆盖 approve + enter 的 gas，`WALLET_FUND_USDT`（默认 10）是否等于门票；复核：小额主网钱包试跑一次并看 `[新钱包]` 日志 |
+| W5 | **真实链日终归集（`core.js sweep` / `--sweep` / 定时）** | **未验证（未发真实交易）** | 模拟链 S45 + 单元测试（假链注入失败/丢回执/status 0 重试）；固定 `DEFAULT_TOKEN_GAS_LIMIT=65000` / `DEFAULT_NATIVE_GAS_LIMIT=21000` 与 `SWEEP_GAS_RESERVE_PCT=130` 是否足够属推断 | BSC 拥堵或代币非标准（transfer 更耗 gas）时 gasLimit 可能不足（回退为失败→按 txHash 对账后不重复转账）；复核：先给测试钱包少量余额执行 `--sweep` 看 `[归集]` 日志与余额 |
+| W6 | **真实 BSC 公共节点的静默失败形态与交叉核验效果** | **推断 / 待验证** | 用 mock 节点画像（`silentDrop` 返回真实 hash 但丢弃、`silentHiddenReceipt`、`staleState`）验证了检测/冷却/切换/同 nonce 重发；真实节点返回 200 空体、限流 JSON、旧块高、隐藏回执的出现频率与形态未实测 | `readConsensus` 用块高判定滞后；真实链上若两节点块高相同而状态不同则只告警不封禁（不会误伤）。复核：线上观察 `[静默失败]` 日志频率 |
+| W7 | **真实 `CAPTCHA_REQUIRED` 经代理出口的冷却/轮换，以及代理失败降级直连的影响** | **推断 / 待验证** | 仅逻辑/单元测试级（`onCaptcha` 冷却、轮换、不判钱包）；`PROXY_FALLBACK_DIRECT=true` 默认会在代理网络失败时直连并告警 | 若直连出口本身已被 IP 频控，回退直连可能触发 CAPTCHA；需要时设 `PROXY_STRICT=true` 停止本轮 |
+| W8 | **`--sweep` 与多代理在 Termux / Windows PowerShell 5.1 / Linux 下的实际运行** | **未验证（三平台手工）** | 模板已加 `--sweep` 分支（与 `--selftest` 同构，`bash -n` 通过）；本交付环境为 Windows 11 + Git Bash | 需三平台手动确认；`node core.js sweep` 本身平台无关 |
+| W9 | **`GAS_DAILY_ALERT_BNB` / `GAS_SPIKE_FACTOR` 告警阈值合理性** | **推断** | 告警逻辑单测 + S42（阈值 1 wei 触发） | 默认日阈值 0.01 BNB、尖峰 5 倍属保守默认，需按真实 gas 花费调整 |
+| W10 | **ethers v6 250ms 请求缓存的全部影响面** | 局部验证 | 已对发出后核验 / 对账 / 归集的 nonce、回执、余额、allowance 改用原始 `provider.send`；其它读（roomConfigs / roundInfo / 余额）仍走 ethers 包装（其读取对 250ms 内陈旧值不敏感或有 `readConsensus` 复核） | 若线上出现“刚发完读到旧值”的其它路径，同样改用原始 `p.send` |
+
+> 说明：`CAPTCHA_REQUIRED` / `CAPTCHA_FAILED`、`CHALLENGE_EXPIRED`、`SESSION_EXPIRED`、nginx 裸 403、链上 revert（如 `QueueV9: permit wallet`、`already joined`）等属于已确认事实基线；v1.12.0 的归因规则只把它们当证据使用，**证据不足不输出任何封禁结论**。
+
+---
+
+# 未验证项 / 推断项清单（v1.11.0 及更早）
 
 最后更新：2026-12-21（Asia/Shanghai）。本表把「直接验证过」「只读静态核对」「推断」「未验证」分开，避免把没有执行过的能力当成事实。它适用于原仓库 FTS-Queue-Bot **v1.11.0**（基于 v1.10.0）以及 v1.10.0 的 V9 / FStar 入场升级。**v1.11.0 本轮没有发送任何真实链上交易，也没有对真实生产接口做新的 POST 探测**（v1.10.0 记录的真实生产许可 POST / 真实受管浏览器结果保留在下方作为历史记录）；v1.11.0 的新功能全部在本地模拟链 / 单元 / 发行脚本模式测试中验证；发布后另对真实私有仓库 Release 做过一次 v1.10.0 → v1.11.0 的真实 `--update` 升级验证（见 V14）。
 

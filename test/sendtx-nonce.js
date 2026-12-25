@@ -57,13 +57,21 @@ const stubs = {
     type: 0
   }),
   ethers: { formatUnits: (v) => String(v) },
-  CFG: { GAS_LIMIT_CAP: 800000, TX_WAIT_MS: 50 },
+  CFG: { GAS_LIMIT_CAP: 800000, TX_WAIT_MS: 50, SILENT_FAIL_DETECT: false },
   withTimeout: (p) => p,
   DRY_RUN: false,
   info: () => { }, warn: () => { }, ok: () => { }, err: () => { }, errOnce: () => { },
   sleep: async () => { },
   confirmTxInBackground: () => { },
-  formatError: (e) => e.message || String(e)
+  formatError: (e) => e.message || String(e),
+  // v1.12.0: sendTxInner 新增的静默失败/核验/统计接线（本测试只验证 nonce 复用，这些均为 no-op 桩）
+  V9OPS: null,
+  OPS: {},
+  refreshOptContract: (inst, opt) => opt,
+  verifyTxOnChain: async () => ({ ok: true }),
+  markNodeSilent: () => { },
+  reconcileAfterConfirmTimeout: async () => ({ status: 'unknown' }),
+  recordTxGas: () => { }
 };
 
 const factory = new Function(...Object.keys(stubs), fnSrc + '\nreturn sendTx;');

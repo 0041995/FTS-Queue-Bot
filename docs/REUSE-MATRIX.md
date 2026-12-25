@@ -1,4 +1,4 @@
-# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.11.0
+# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.12.0（含 v1.11.0 基线）
 
 本文件回答一个问题：**v1.11.0 里哪些是原仓库 v1.8.6 已有的模式/代码，哪些是新增或改动的？** v1.11.0 是原仓库的原地升级（基于 v1.10.0），不是新项目：仍然是 `src/core.js` + 新增的 `src/v9.js`（V9 / FStar 入场、浏览器、验证码引擎，构建时内嵌）、`templates/`、`build/build.py`、`dist/` 的旧五个发行产物 + `SHA256SUMS.txt`，运行时仍是一个系统脚本。新增的 V9/FStar 模块是**原仓库的新增源码**，放在 `src/v9/` 并由 `build/build-v9.mjs` 打包成 `src/v9.js` 入库；不是另起一个 CLI、管理面板或仓库。
 
@@ -88,3 +88,23 @@ v1.11.0 仍然只改原仓库源码/模板/构建链/测试，没有新增仓库
 | 推荐人三级解析 | `src/core.js`（`detectReferrerFor`：`referrerOfV2` → `referralAdapterOf().referrerOf` → `fetchBindingReferrer` `/api/game-stats/bindings/user/`）、模板向导添加账号 | **改动检测顺序** | 与官网前端 `uC()` 一致；修“显示无关系/推荐人检测异常” | S36、S37、`alignment-fatris.js`（105 项） |
 | 旧脚本自动更新兼容 | `src/update.js`（`UPDATE_TOKEN_ENC` 解密、`FTS_GITHUB_API_BASE`）、`scripts/update.sh` / `update.ps1`（Node 引导 + Token 解密） | **兼容扩展** | 仍兼容明文 `UPDATE_TOKEN` / `FTS_UPDATE_TOKEN`；v1.10.0 可直接 `--update` | `update-mock.js`（27 项）、`update-vercmp.js`、M8 |
 | 模拟链 / 测试 | `test/sim/mock-chain.js`（Router、FStar referral adapter、buybackBps、claimWin 校验、approve 拒绝注入、MockPermitApi 生产同款挑战/竞态/过期/延迟/并发统计、MockSite）、`test/sim/scenarios.js`（S31–S37）、`test/sim/modes.js`（M10/M11）、`test/update-mock.js`（新增）、`test/run-all.js`（22 项） | **复用 + 新增** | 全部本地回环，不联网、不发真实交易 | 见 [TEST-REPORT.md](TEST-REPORT.md) |
+
+---
+
+## 6. v1.12.0 增量（基于 v1.11.0；2026-12-26）
+
+> v1.12.0 是在 v1.11.0 之上的原地增量：**既有架构全部复用**（许可签发链、许可/链上解耦、节点池/nonce、验证码回落、安全护栏、三平台脚本、可选 MV3 扩展），新增能力以独立模块 `src/v9/ops/*`（打进 `src/v9.js`，`globalThis.__FTSV9.ops`）提供纯逻辑，`src/core.js` 只做接线。
+
+| v1.12.0 能力 | 去处（文件 / 函数） | 复用 / 改动 / 新增 | 语义与边界 | 对应测试 |
+|---|---|---|---|---|
+| 多代理池 | `src/v9/ops/proxy-pool.mjs`（`ProxyPool` / `normalizeProxyEntry` / `proxyIdFor` / `maskProxyRaw`）、`src/core.js`（`opsInit`、`permitGate`、`[代理池]/[代理调度]` 日志） | **新增** | 每代理安全容量 C 令牌桶 + 滑动时间窗 + 冷却/封禁 + 类型/地域；未配置 `PROXY_POOL` = 直连旧行为 | `ops-modules.test.mjs`、S38、S43、S44 |
+| 代理传输层 | `src/v9/ops/proxy-transport.mjs`（`parseProxyEndpoint` / `socks5Connect` / `httpConnectTunnel` / `requestViaProxy`） | **新增** | HTTP/HTTPS 代理 + SOCKS5（含认证）；`entry.mjs` `createProxiedTransport` 严格/降级直连策略 | `ops-modules.test.mjs`（本地 HTTP 代理与 SOCKS5 回环）、S38–S40 |
+| 钱包-代理-RPC 亲和 | `src/v9/ops/affinity.mjs`（`AffinityScheduler`） | **新增** | 粘性、摊开、剩余容量优先、地域匹配绝不跨地域错配 | 单测、S38–S40 |
+| 封禁归因 | `src/v9/ops/attribution.mjs`（`BanAttributor` / `classifyPermitOutcome` / `classifyPermitError` / `verdictKey`）、`src/core.js`（`recordPermitEvidence` / `processAttribution` / `handleWalletBanVerdict`） | **新增** | nginx 403 → IP；多钱包失败+干净代理恢复 → IP；多干净代理仍被拒 → 钱包受限；CAPTCHA 仅 IP 冷却 | 单测、S39、S40 |
+| 新钱包自动创建 | `src/core.js`（`createAndFundWorkingWallet` / `buildInstance`）、`wallets.json` 新字段 | **新增（默认关闭）** | `WALLET_AUTO_CREATE + WALLET_PARENT_ACCOUNT`；私钥不落日志、加密登记、下发最小 BNB+USDT | S40 |
+| 日终归集 | `src/v9/ops/sweep.mjs`（`sweepSafety` / `planNativeStep` / `planWalletSweep` / `runWalletSweep`）、`src/core.js`（`makeSweepChain` / `sweepAllWallets` / `cmdSweep` / `startSweepScheduler` / `isManagedWorkingWallet`）、模板 `--sweep` | **新增（默认关闭）** | 先代币后 BNB 预留 1.3× gas、精确余额、灰尘跳过、白名单/主账户受保护、txHash 对账防重发、状态回写 | 单测、S45 |
+| 节点静默失败检测 | `src/v9/ops/silent-failure.mjs`（`classifyRpcOutcome` / `SilentFailureTracker` / `crossCheckRead` / `verifyReceipt` / `verifyTransaction` / `reconcilePendingTx` / `PendingTxRegistry`）、`src/core.js`（`markNodeSilent` / `readConsensus` / `verifyTxOnChain` / `reconcileAfterConfirmTimeout`） | **改动** `sendTxInner` 发送/确认路径 + 关键读 | `SILENT_FAIL_DETECT` 默认开；发出后核验、超时对账后同 nonce 重发、状态滞后交叉核验切换 | 单测、S41、S34 回归 |
+| Gas 节省 / 统计 | `src/v9/ops/gas-policy.mjs`（`computeLegacyGasPrice` / `computeGasLimit` / `evaluateGasAlert` / `GasLedger`）、`src/core.js`（`scaled` / `buildFeeParams` / `recordTxGas` / `loadGasStats` / `saveGasStats`） | **改动** `scaled/buildFeeParams`（`GAS_ACCELERATE` 默认 false）；**新增** 统计与告警 | `GAS_ACCELERATE=false` 默认不加价；`GAS_MULT / GAS_MIN_GWEI / GAS_MAX_GWEI` 可读 `config.json`；gasLimit 105% 封顶；预检零广播 | 单测、S42 |
+| 资源不足提醒 | `src/v9/ops/capacity.mjs`（`evaluateCapacity` / `formatCapacityAlert`）、`src/core.js`（`capacitySnapshot` / `reassessCapacity` / `OPS.admitted`） | **新增** | P×C<W 告警（P/W/C/缺口/建议/风险）+ `logs/alerts.jsonl`；warn / throttle / block（exit 31，`CAPACITY_ACK`） | 单测、S43、S44 |
+| 配置 / CI / 发行 | `config.example.json` 新增 30+ 字段、根 `package.json`、`.github/workflows/release.yml`（版本一致步骤 + 24 项测试）、`test/release-consistency.js` | **扩展** | `VERSION = package.json = extension/manifest.json`；附件名 `autofts-extension-1.12.0.*` | `release-consistency.js` |
+| 模拟链 / 测试 | `test/sim/mock-chain.js`（`MockProxy`、`silentDrop` 返回真实 hash、`silentHiddenReceipt`、`staleState`、`rejectWallet`）、`test/sim/scenarios.js`（S38–S45、`--ops`、`pumpBlocks`）、`test/ops-modules.test.mjs`、`test/ops-sim-e2e.js`、`test/run-all.js` | **扩展** | 全部本地回环；旧 22 套回归保留（4 套仅补桩/适配断言） | 24/24 套 PASS |
