@@ -112,3 +112,24 @@
 - 真实链上的新钱包自动创建 + 资金下发、日终归集（未发真实交易；gasLimit 固定值与 1.3× 预留是否足够属推断）；
 - 真实 BSC 公共节点的静默失败形态（空结果/丢交易/隐藏回执/状态滞后）与交叉核验效果；
 - 真实 `CAPTCHA_REQUIRED` 经代理出口的触发与冷却表现；真实 Termux / Windows PowerShell 5.1 / Linux 下 `--sweep` 与多代理运行。
+
+## 7. 发布后验证（GitHub Actions / Release）
+
+- 提交：`c4748f0`（main）+ tag `v1.12.0` 已推送至 `https://github.com/0041995/FTS-Queue-Bot`。
+- 工作流 **Build & Release** run `51828734162`（event: push tag `v1.12.0`，ubuntu-latest）：**completed / success**（2026-12-25T18:26 UTC 完成，即 2026-12-26 02:26 UTC+8）。CI 内执行的步骤包括：VERSION 与 tag 一致、**VERSION / package.json / extension manifest.json 版本一致**、`node build/build-extension.mjs --verify`、`python3 build/build.py`、`bash -n dist/autofts.sh`、PowerShell 语法解析、内嵌引擎语法检查、`node test/run-all.js`（24 项）、`sha256sum -c SHA256SUMS.txt`。
+- GitHub **Release `v1.12.0`** 已发布（draft=false, prerelease=false，2026-12-25T18:26:40Z），正文为 `RELEASE_NOTES.md`，附件 **12 个**（大小与 digest 前缀与本地 dist 一致）：
+
+| 附件 | 大小 (B) | sha256 前缀 |
+|---|---|---|
+| autofts.sh | 694,663 | `24bd484d5fe21b9f` |
+| autofts.ps1 | 722,931 | `5b6972b4d8713579` |
+| update.sh | 10,566 | `8bc4f4c2901aa2f7` |
+| update.ps1 | 10,853 | `97ff325fb1093a93` |
+| update.js | 13,002 | `b3fde3d8e0ac7cfe` |
+| README.md | 107,563 | `49a08c5c1d761c2d` |
+| autofts-extension-1.12.0.crx | 38,681 | `1b0d79ae6d26b88b` |
+| autofts-extension-1.12.0.zip | 38,088 | `7eb3124affa461ac` |
+| extension-id.txt | 33 | `928f8f6b31264775` |
+| extension-id.json | 630 | `a681055caf7acc22` |
+| extension-public-key.pem | 451 | `cae74ee4df7449b7` |
+| SHA256SUMS.txt | 908 | `c8fda34a066edaff` |
