@@ -5,13 +5,13 @@
   "manifestKeySha256": "d6f119b5fd7406f80d8e4e70157674b3aa0b15543eeafcb3f0e73a178d3a9324",
   "zip": {
     "file": "autofts-extension-1.14.0.zip",
-    "sha256": "4a1b24dc99b28c06edfe87b65cd242bc8b60ef7d724c83756e1026112aded3f9",
-    "bytes": 38213
+    "sha256": "ee036c4edc85dc1eb0dca1539e83596bbb08fe493667c7e4b59e5836091d271f",
+    "bytes": 38089
   },
   "crx": {
     "file": "autofts-extension-1.14.0.crx",
-    "sha256": "3a29e15d5f4300fdeb971f36af081b659f7927f670596fc336fbd1f4e15f8732",
-    "bytes": 38806,
+    "sha256": "fbeff5f3ceeeb9622ab7cc7edbfb0582d6a2888d95ccd95a7307bb5749723a2c",
+    "bytes": 38682,
     "crxId": "d6f119b5fd7406f80d8e4e70157674b3"
   }
 }

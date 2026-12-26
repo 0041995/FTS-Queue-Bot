@@ -10,9 +10,9 @@
 |---|---|---|
 | `node --check src/core.js` | **通过** | 语法检查 |
 | `node build/build-v9.mjs` | **成功**：`src/v9.js` 274.6kb | 打入新增 `wallet-lifecycle.mjs` / `ip-rotation.mjs` / `miners.mjs`，`__FTSV9.ops` 导出 |
-| `node build/build-extension.mjs` | **成功**：v1.14.0，固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；zip 38,213 B、sha256 `4a1b24dc…aded3f9`；crx 38,806 B、sha256 `3a29e15d…e15f8732`；CRX3 自校验通过 | 旧 `autofts-extension-1.13.0.*` 已从 dist 移除；源 `extension/manifest.json` 版本 1.14.0 |
+| `node build/build-extension.mjs` | **成功**：v1.14.0，固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；zip 38,089 B、sha256 `ee036c4e…091d271f`；crx 38,682 B、sha256 `fbeff5f3…49723a2c`；CRX3 自校验通过 | 旧 `autofts-extension-1.13.0.*` 已从 dist 移除；源 `extension/manifest.json` 版本 1.14.0 |
 | `node build/build-extension.mjs --verify` | **OK**：v1.14.0、固定 ID、zip/crx 哈希同上、无私钥材料 | 不需要签名私钥 |
-| `python build/build.py` | **成功**：`autofts.sh` 960,673 B（sha256 `b3edd36c…cbbd0e`）、`autofts.ps1` 994,741 B（`766f072f…2be71`）、`update.sh`（`8bc4f4c2…a0ba170`，未变）、`update.ps1`（`97ff325f…4ef7a`，未变）、`update.js`（`b3fde3d8…092151`，未变）；`README.md` 134,739 B（`c3030e60…696e38`） | 扩展附件 `autofts-extension-1.14.0.crx`（38,806 B，`3a29e15d…e15f8732`）/`.zip`（38,213 B，`4a1b24dc…aded3f9`）、`extension-id.txt/.json`、`extension-public-key.pem`、`SHA256SUMS.txt`（11 项） |
+| `python build/build.py` | **成功**：`autofts.sh` 960,673 B（sha256 `b3edd36c…cbbd0e`）、`autofts.ps1` 994,741 B（`766f072f…2be71`）、`update.sh`（`8bc4f4c2…a0ba170`，未变）、`update.ps1`（`97ff325f…4ef7a`，未变）、`update.js`（`b3fde3d8…092151`，未变）；`README.md` 134,739 B（`c3030e60…696e38`） | 扩展附件 `autofts-extension-1.14.0.crx`（38,682 B，`fbeff5f3…49723a2c`）/`.zip`（38,089 B，`ee036c4e…091d271f`）、`extension-id.txt/.json`、`extension-public-key.pem`、`SHA256SUMS.txt`（11 项） |
 | `bash -n dist/autofts.sh` | **通过** | 内嵌模板语法 |
 | PowerShell Parser `dist/autofts.ps1` | **通过** | 0 语法错误 |
 | `node --test extension/test/*.test.mjs` | **37/37 通过** | 扩展 background / manifest / protocol / content 断言同步到 v1.14.0 |
