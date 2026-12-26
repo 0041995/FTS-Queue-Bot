@@ -43,7 +43,20 @@
 - `cleanup` 删除前链上核实无矿机/无币/不可参加游戏，写 `logs/alerts.jsonl`；矿机保护/列表/储备/资金账户永不删除。
 - 本轮未使用任何真实私钥、真实资金钱包或真实生产许可写接口；不打印/不保存 GitHub Token；`test/e2e/` 为本地证据不入库。
 
-## 5. 未验证/推断项
+## 5. CI 与 GitHub Release（v1.14.0，2026-12-26）
+
+- 首次 tag 触发的 CI run `51941016212` 在「校验已入库的 1.14.0 扩展产物」失败：原因是 Windows 工作区构建时 `extension/README.md` 等为 CRLF，而 CI checkout 按 `.gitattributes eol=lf` 为 LF，导致 ZIP 条目与 `dist/extension/` 字节不一致。已把 `extension/` 文本源码规范化为 LF 后重新构建 zip/crx（zip 38,089 B / crx 38,682 B），并更新 `dist/SHA256SUMS.txt`、`extension-id.json`、本报告哈希；随后 force-update tag `v1.14.0` 指向修复提交 `93ccea3`（功能提交 `221fa15`）。
+- 新 CI run **51941726880**（tag v1.14.0，headSha `93ccea3`）→ **success**（2026-12-26T11:33:49Z 左右开始，2026-12-26T11:37:45Z completed；`node test/run-all.js` 24/24 通过、扩展 verify 通过、sha256sum -c 通过）。
+- GitHub Release **v1.14.0** 已发布（published 2026-12-26T11:37:40Z，非 draft / 非 prerelease），**12 个附件**，远端 digest 与本地 `dist/` 逐项一致：
+  - `autofts.sh` 960,673 B `sha256:b3edd36c…cbbd0e`
+  - `autofts.ps1` 994,741 B `sha256:766f072f…2be71`
+  - `README.md` 134,739 B `sha256:c3030e60…696e38`
+  - `autofts-extension-1.14.0.crx` 38,682 B `sha256:fbeff5f3…49723a2c`
+  - `autofts-extension-1.14.0.zip` 38,089 B `sha256:ee036c4e…091d271f`
+  - `update.sh` 10,566 B `sha256:8bc4f4c2…a0ba170`、`update.ps1` 10,853 B `sha256:97ff325f…4ef7a`、`update.js` 13,002 B `sha256:b3fde3d8…092151`
+  - `extension-id.txt` 33 B `sha256:928f8f6b…3495`、`extension-id.json` 630 B `sha256:a5b2a913…7d1dd`、`extension-public-key.pem` 451 B `sha256:cae74ee4…4032`、`SHA256SUMS.txt` 908 B `sha256:95c3f863…30b6`
+
+## 6. 未验证/推断项
 
 见 [UNVERIFIED.md](UNVERIFIED.md) 的 v1.14.0 新增 V14-1 ~ V14-7（真实链上撤仓 ABI/合约地址是否变化、真实代理 rotateUrl/VPN 换 IP 生效时间、官方每日限制新错误文案、1000 储备首次生成耗时/文件体积、真实清理预览等）。
 
