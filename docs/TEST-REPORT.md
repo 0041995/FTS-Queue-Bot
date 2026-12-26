@@ -75,7 +75,8 @@
 
 ## 7. 发布后验证
 
-- 本轮**未提交、未推送、未发 Release**（工作区为未提交改动）；发布后请按 v1.12.0 相同步骤在工作流 `Build & Release` 中确认 24/24、`dist` 校验和与 Release 附件（`autofts-extension-1.13.0.crx/.zip` 等 12 个附件）。
+- **已提交并推送**：commit `e4b7077`（`main` → `origin/main`，`c070147..e4b7077`）；tag `v1.13.0` 已推送，触发工作流 `Build & Release` run **51910128642** → **success**（2026-12-26 06:36:27Z → 06:39:28Z；CI 内 `node test/run-all.js` 24/24 通过）。
+- **GitHub Release v1.13.0 已发布**（published 2026-12-26T06:39:24Z，非 draft / 非 prerelease），**12 个附件**，digest 与本地 `dist/` 逐项一致：`autofts.sh` 773,151 B `sha256:4e87cde1…`、`autofts.ps1` 802,655 B `sha256:03ead281…`、`README.md` 120,535 B `sha256:2c126218…`、`autofts-extension-1.13.0.crx` 38,682 B `sha256:34d66618…`、`autofts-extension-1.13.0.zip` 38,089 B `sha256:e15651f7…`、`update.sh/.ps1/.js`、`extension-id.txt/.json`、`extension-public-key.pem`、`SHA256SUMS.txt`。
 
 ---
 
