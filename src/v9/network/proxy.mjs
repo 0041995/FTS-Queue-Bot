@@ -3,25 +3,29 @@ import http from 'node:http';
 import https from 'node:https';
 import { FatrisError } from '../errors.mjs';
 
+const PROXY_DEFAULT_PORTS = { http: 80, https: 443, socks4: 1080, socks4a: 1080, socks5: 1080, socks5h: 1080 };
+
 export function parseProxyUrl(raw) {
   let u;
   try { u = new URL(String(raw)); } catch { throw new FatrisError('PROXY_URL_INVALID', '代理 URL 无效'); }
-  if (!['http:', 'https:', 'socks4:', 'socks5:', 'socks5h:'].includes(u.protocol)) throw new FatrisError('PROXY_URL_INVALID', '代理协议不受支持');
-  if (!u.hostname || !u.port) throw new FatrisError('PROXY_URL_INVALID', '代理 URL 缺少主机或端口');
-  const protocol = u.protocol.replace(':', '');
+  const protocol = u.protocol.replace(':', '').toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(PROXY_DEFAULT_PORTS, protocol)) throw new FatrisError('PROXY_URL_INVALID', `代理协议不受支持: ${protocol}（支持 http/https/socks4/socks4a/socks5/socks5h）`);
+  if (!u.hostname) throw new FatrisError('PROXY_URL_INVALID', '代理 URL 缺少主机');
+  const port = u.port ? Number(u.port) : PROXY_DEFAULT_PORTS[protocol];
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new FatrisError('PROXY_URL_INVALID', '代理端口无效');
   const username = u.username ? decodeURIComponent(u.username) : null;
   const password = u.password ? decodeURIComponent(u.password) : null;
-  if (protocol.startsWith('socks') && (username || password)) throw new FatrisError('PROXY_AUTH_UNSUPPORTED', '当前仅支持无认证 SOCKS 代理；带认证请使用 HTTP 代理');
+  // v1.13.0: SOCKS 也允许带认证（本地中继负责认证；Chrome 只连中继）。socks4 只用 userid。
   return {
     raw: String(raw),
     protocol,
     host: u.hostname,
-    port: Number(u.port),
+    port,
     username,
     password,
-    hasCredentials: Boolean(username || password),
-    server: `${protocol.startsWith('socks') ? 'socks5' : 'http'}://${u.hostname}:${u.port}`,
-    label: `${protocol}://${u.hostname}:${u.port}`,
+    hasCredentials: Boolean(username !== null || password !== null),
+    server: `${protocol.startsWith('socks') ? 'socks5' : 'http'}://${u.hostname}:${port}`,
+    label: `${protocol}://${u.hostname}:${port}`,
   };
 }
 

@@ -1,6 +1,6 @@
 ﻿#Requires -Version 5.1
 <#
-    FTS 多账号自动打金脚本 - Windows 版 v1.12.0
+    FTS 多账号自动打金脚本 - Windows 版 v1.13.0
     同一个文件同时兼容 PowerShell 5.1 (Desktop) 与 PowerShell 7 (Core)
 
     用法:
@@ -139,7 +139,7 @@ function Show-Usage {
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
-  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出
+  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出（--init 向导 [10] 一键转回 同效）
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -255,7 +255,7 @@ $DoWizard  = $false
 $ProbeArgs = @()
 
 $Script:OrigArgs = @($args)
-$env:FTS_APP_VERSION = '1.12.0'
+$env:FTS_APP_VERSION = '1.13.0'
 for ($i = 0; $i -lt $args.Count; $i++) {
     $a = [string]$args[$i]
     if ($a -eq '--probe') {
@@ -2489,6 +2489,7 @@ function isExtensionId(value) {
 
 // src/v9/network/proxy.mjs
 init_errors();
+var PROXY_DEFAULT_PORTS = { http: 80, https: 443, socks4: 1080, socks4a: 1080, socks5: 1080, socks5h: 1080 };
 function parseProxyUrl(raw) {
   let u;
   try {
@@ -2496,22 +2497,23 @@ function parseProxyUrl(raw) {
   } catch {
     throw new FatrisError("PROXY_URL_INVALID", "代理 URL 无效");
   }
-  if (!["http:", "https:", "socks4:", "socks5:", "socks5h:"].includes(u.protocol)) throw new FatrisError("PROXY_URL_INVALID", "代理协议不受支持");
-  if (!u.hostname || !u.port) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机或端口");
-  const protocol = u.protocol.replace(":", "");
+  const protocol = u.protocol.replace(":", "").toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(PROXY_DEFAULT_PORTS, protocol)) throw new FatrisError("PROXY_URL_INVALID", `代理协议不受支持: ${protocol}（支持 http/https/socks4/socks4a/socks5/socks5h）`);
+  if (!u.hostname) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机");
+  const port = u.port ? Number(u.port) : PROXY_DEFAULT_PORTS[protocol];
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new FatrisError("PROXY_URL_INVALID", "代理端口无效");
   const username = u.username ? decodeURIComponent(u.username) : null;
   const password = u.password ? decodeURIComponent(u.password) : null;
-  if (protocol.startsWith("socks") && (username || password)) throw new FatrisError("PROXY_AUTH_UNSUPPORTED", "当前仅支持无认证 SOCKS 代理；带认证请使用 HTTP 代理");
   return {
     raw: String(raw),
     protocol,
     host: u.hostname,
-    port: Number(u.port),
+    port,
     username,
     password,
-    hasCredentials: Boolean(username || password),
-    server: `${protocol.startsWith("socks") ? "socks5" : "http"}://${u.hostname}:${u.port}`,
-    label: `${protocol}://${u.hostname}:${u.port}`
+    hasCredentials: Boolean(username !== null || password !== null),
+    server: `${protocol.startsWith("socks") ? "socks5" : "http"}://${u.hostname}:${port}`,
+    label: `${protocol}://${u.hostname}:${port}`
   };
 }
 
@@ -3650,11 +3652,14 @@ __export(ops_exports, {
   GWEI: () => GWEI,
   GasLedger: () => GasLedger,
   OUTCOME: () => OUTCOME,
+  PROXY_DEFAULT_PORTS: () => PROXY_DEFAULT_PORTS2,
+  PROXY_PROTOCOLS: () => PROXY_PROTOCOLS,
   PROXY_TYPES: () => PROXY_TYPES,
   PendingTxRegistry: () => PendingTxRegistry,
   ProxyPool: () => ProxyPool,
   SILENT_KINDS: () => SILENT_KINDS,
   SilentFailureTracker: () => SilentFailureTracker,
+  _splitHostPort: () => splitHostPort,
   clampGasPrice: () => clampGasPrice,
   classifyPermitError: () => classifyPermitError,
   classifyPermitOutcome: () => classifyPermitOutcome,
@@ -3677,14 +3682,18 @@ __export(ops_exports, {
   normalizeProxyEntry: () => normalizeProxyEntry,
   normalizeReceipt: () => normalizeReceipt,
   normalizeRpcNode: () => normalizeRpcNode,
+  openTunnelThroughProxy: () => openTunnelThroughProxy,
   parseProxyEndpoint: () => parseProxyEndpoint,
   planNativeStep: () => planNativeStep,
   planWalletSweep: () => planWalletSweep,
+  probeProxyTunnel: () => probeProxyTunnel,
   proxyIdFor: () => proxyIdFor,
   reconcilePendingTx: () => reconcilePendingTx,
   requestViaProxy: () => requestViaProxy,
   runWalletSweep: () => runWalletSweep,
+  socks4Connect: () => socks4Connect,
   socks5Connect: () => socks5Connect,
+  startLocalRelay: () => startLocalRelay,
   sweepSafety: () => sweepSafety,
   toWei: () => toWei,
   txGasWei: () => txGasWei,
@@ -3741,6 +3750,19 @@ function normalizeProxyEntry(entry) {
   const regionRaw = isObj ? entry.region || entry.geo || "" : "";
   const region = String(regionRaw || "").trim().toLowerCase() || null;
   const rpcNodes = isObj && Array.isArray(entry.rpcNodes) ? entry.rpcNodes.map(String).filter(Boolean) : null;
+  let q = null;
+  try {
+    q = new URL(String(raw).trim()).searchParams;
+  } catch {
+    q = null;
+  }
+  const pick2 = (a, b) => a !== void 0 && a !== null && a !== "" ? a : b;
+  const timeoutRaw = isObj ? pick2(pick2(entry.timeoutMs, entry.timeout), q && pick2(q.get("timeoutMs"), q.get("timeout"))) : q && pick2(q.get("timeoutMs"), q.get("timeout"));
+  const timeoutNum = Number(timeoutRaw);
+  const timeoutMs = Number.isFinite(timeoutNum) && timeoutNum > 0 ? Math.floor(timeoutNum) : null;
+  const boolRaw = isObj ? pick2(pick2(entry.tlsInsecure, entry.insecure), q && pick2(q.get("tlsInsecure"), q.get("insecure"))) : q && pick2(q.get("tlsInsecure"), q.get("insecure"));
+  const tlsInsecure = ["1", "true", "yes", "on"].includes(String(boolRaw || "").trim().toLowerCase());
+  const sni = isObj && entry.sni ? String(entry.sni) : q && q.get("sni") || null;
   return {
     id: proxyIdFor(raw),
     url: String(raw).trim(),
@@ -3754,7 +3776,10 @@ function normalizeProxyEntry(entry) {
     type,
     region,
     rpcNodes,
-    name: isObj && entry.name ? String(entry.name).slice(0, 40) : null
+    name: isObj && entry.name ? String(entry.name).slice(0, 40) : null,
+    timeoutMs,
+    tlsInsecure,
+    sni
   };
 }
 var ProxyPool = class {
@@ -3852,10 +3877,26 @@ var ProxyPool = class {
   remaining(id, now = this.now()) {
     return Math.max(0, this.capacity - this.permitsInWindow(id, now));
   }
+  /**
+   * v1.13.0: 封禁不是永久 —— 达到 banCooldownMs 后自动解封(住宅/轮换代理的出口 IP 可能已变)。
+   * 解封后首个请求若仍被封会立即再次 markBanned(新的冷却窗口)。
+   */
+  _maybeUnban(p, now) {
+    if (p.banned && p.bannedAt && this.banCooldownMs > 0 && now - p.bannedAt >= this.banCooldownMs) {
+      p.banned = false;
+      p.bannedAt = 0;
+      p.banReason = null;
+      p.cooldownUntil = 0;
+      p.failures = 0;
+      return true;
+    }
+    return false;
+  }
   /** usable = not banned, cooldown over, and window still has permit capacity. */
   isUsable(id, now = this.now()) {
     const p = this.get(id);
     if (!p) return false;
+    this._maybeUnban(p, now);
     if (p.banned) return false;
     if (p.cooldownUntil > now) return false;
     return this.permitsInWindow(id, now) < this.capacity;
@@ -3871,6 +3912,7 @@ var ProxyPool = class {
   tryAcquirePermit(id, now = this.now()) {
     const p = this.get(id);
     if (!p) return false;
+    this._maybeUnban(p, now);
     if (p.banned) return false;
     if (p.cooldownUntil > now) return false;
     this._prune(p, now);
@@ -3939,6 +3981,7 @@ var ProxyPool = class {
   snapshot(now = this.now()) {
     const proxies = this.list().map((p) => {
       this._prune(p, now);
+      this._maybeUnban(p, now);
       return {
         id: p.id,
         label: p.label,
@@ -4046,15 +4089,22 @@ var OUTCOME = Object.freeze({
   NGINX_403: "nginx403",
   CAPTCHA_REQUIRED: "captcha_required",
   CAPTCHA_FAILED: "captcha_failed",
+  RATE_LIMITED: "rate_limited",
+  // v1.13.0: HTTP 429 / 限流 → IP 级信号(冷却代理)，不是钱包证据
   APP_ERROR: "app_error",
+  // 应用层拒绝(未知/拒绝类 code)：候选证据，需隔离验证才定罪
   WALLET_REJECTED: "wallet_rejected",
+  // 明确的"钱包被拒"类 code(目前仅合成夹具/未来线上核实后加入)
   REVERT_WALLET: "revert_wallet",
+  // 链上钱包级 revert(调用方归类后传入)
+  BUSINESS: "business",
+  // v1.13.0: 正常业务/竞态结果(轮次变化、许可过期、房间无效、已入场…) —— 永远不是封禁证据
   NETWORK: "network",
   TRANSIENT: "transient"
 });
 var CAPTCHA_KINDS = /* @__PURE__ */ new Set([OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED]);
 var WALLET_EVIDENCE_KINDS = /* @__PURE__ */ new Set([OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED, OUTCOME.REVERT_WALLET]);
-var IP_FAIL_KINDS = /* @__PURE__ */ new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
+var IP_FAIL_KINDS = /* @__PURE__ */ new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.RATE_LIMITED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
 var CAPTCHA_ERR_CODES = /* @__PURE__ */ new Set([
   "CAPTCHA_REQUIRED",
   "CAPTCHA_FAILED",
@@ -4065,6 +4115,60 @@ var CAPTCHA_ERR_CODES = /* @__PURE__ */ new Set([
   "CAPTCHA_MAX_ATTEMPTS"
 ]);
 var TRANSIENT_ERR_CODES = /* @__PURE__ */ new Set(["PERMIT_NETWORK_ERROR", "PAGE_FETCH_FAILED", "PROXY_NETWORK_ERROR", "PROXY_UNAVAILABLE", "TIMEOUT"]);
+var RATE_LIMIT_ERR_CODES = /* @__PURE__ */ new Set(["RATE_LIMITED", "RATE_LIMIT", "TOO_MANY_REQUESTS", "RATE_LIMIT_EXCEEDED"]);
+var BUSINESS_CODES = /* @__PURE__ */ new Set([
+  "BAD_ROOM",
+  "ROOM_INVALID",
+  "ROOM_NOT_FOUND",
+  "ROOM_FULL",
+  "ROOM_CLOSED",
+  "ROOM_DISABLED",
+  "ROUND_CHANGED",
+  "ROUND_MISMATCH",
+  "ROUND_CLOSED",
+  "ROUND_ENDED",
+  "ROUND_NOT_OPEN",
+  "ROUND_AWAITING_VRF",
+  "INVALID_ROUND",
+  "DAILY_LIMIT",
+  "DAILY_ROUND_LIMIT",
+  "DAILY_LIMIT_REACHED",
+  "LIMIT_REACHED",
+  "ALREADY_JOINED",
+  "ALREADY_ENTERED",
+  "ALREADY_PLAYED",
+  "NOT_OPEN",
+  "NOT_STARTED",
+  "NOT_ELIGIBLE_ROUND",
+  // 本地 validatePermit / 登录竞态 / 配置类(FatrisError)
+  "PERMIT_ROUND_MISMATCH",
+  "PERMIT_EXPIRED",
+  "PERMIT_INVALID",
+  "PERMIT_BINDING_MISMATCH",
+  "CHALLENGE_EXPIRED",
+  "BAD_LOGIN_SIGNATURE",
+  "INVALID_SIGNATURE",
+  "CHALLENGE_RESPONSE_INVALID",
+  "SESSION_EXPIRED",
+  "session_expired",
+  "SESSION_RESPONSE_INVALID",
+  "SIGNATURE_INVALID",
+  "SIGN_FAILED",
+  "USER_CANCELLED",
+  "WALLET_REQUIRED",
+  "WALLET_ADDRESS_MISMATCH",
+  "PROFILE_INVALID",
+  "ROUND_REQUIRED",
+  "PERMIT_RESPONSE_INVALID",
+  "PERMIT_PATH_NOT_ALLOWED",
+  "PERMIT_BASE_URL_REQUIRED",
+  "PERMIT_TRANSPORT_REQUIRED",
+  "CHALLENGE_RESPONSE_INVALID",
+  // 2026-12-26 真实观测: FStar 许可 API 在 Node 最小请求头通道返回 403 {"error":"CLIENT_FORBIDDEN","message":"请通过官方 DApp 浏览器页面参与"}；
+  // 受管浏览器页面上下文通道正常签发(fatris.fans/fstar/)。属「客户端通道要求」，不是钱包/IP 封禁证据 → BUSINESS。
+  "CLIENT_FORBIDDEN"
+]);
+var WALLET_REJECT_ERR_CODES = /* @__PURE__ */ new Set(["WALLET_REJECTED", "WALLET_BANNED", "WALLET_BLOCKED", "WALLET_RESTRICTED", "WALLET_SUSPENDED", "ACCOUNT_BANNED", "ACCOUNT_SUSPENDED"]);
 function classifyPermitOutcome({ status = 0, body = null, errorCode = null, networkError = false } = {}) {
   if (networkError) return { kind: OUTCOME.NETWORK, status: 0, code: null };
   const bodyIsObject = body !== null && typeof body === "object" && !Array.isArray(body);
@@ -4075,7 +4179,10 @@ function classifyPermitOutcome({ status = 0, body = null, errorCode = null, netw
   if (code === "CAPTCHA_REQUIRED") return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
   if (code === "CAPTCHA_FAILED") return { kind: OUTCOME.CAPTCHA_FAILED, status, code };
   if (status >= 500) return { kind: OUTCOME.TRANSIENT, status, code };
+  if (status === 429 || code && RATE_LIMIT_ERR_CODES.has(code)) return { kind: OUTCOME.RATE_LIMITED, status, code };
   if (status === 403 && code && /CAPTCHA/i.test(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
+  if (code && WALLET_REJECT_ERR_CODES.has(code)) return { kind: OUTCOME.WALLET_REJECTED, status, code };
+  if (code && BUSINESS_CODES.has(code)) return { kind: OUTCOME.BUSINESS, status, code };
   return { kind: OUTCOME.APP_ERROR, status, code: code || null };
 }
 function classifyPermitError(err2) {
@@ -4085,10 +4192,14 @@ function classifyPermitError(err2) {
   if (CAPTCHA_ERR_CODES.has(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status: status || 403, code };
   if (TRANSIENT_ERR_CODES.has(code) || err2.code === "NETWORK_ERROR") return { kind: OUTCOME.NETWORK, status, code: code || null };
   if (/^HTTP_5\d\d$/.test(code) || status >= 500) return { kind: OUTCOME.TRANSIENT, status, code: code || null };
+  if (status === 429 || RATE_LIMIT_ERR_CODES.has(code)) return { kind: OUTCOME.RATE_LIMITED, status: status || 429, code: code || null };
   if (status === 403 && /^HTTP_\d+$/.test(code)) return { kind: OUTCOME.NGINX_403, status, code: "HTTP_403" };
+  if (WALLET_REJECT_ERR_CODES.has(code)) return { kind: OUTCOME.WALLET_REJECTED, status, code };
+  if (BUSINESS_CODES.has(code)) return { kind: OUTCOME.BUSINESS, status, code };
   if (status === 403) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
-  if (status === 401 || status === 400 || status === 404 || status === 409 || status === 429) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
-  if (/^PERMIT_|^SESSION_|^CHALLENGE_|^SIGN|^WALLET_|^PAGE_|^ROOM_|^PERMIT_/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
+  if (status === 401 || status === 400 || status === 404 || status === 409) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+  if (/^(PERMIT_|SESSION_|CHALLENGE_|SIGN|WALLET_|PAGE_|ROOM_)/.test(code) && !status) return { kind: OUTCOME.BUSINESS, status, code };
+  if (/^HTTP_4\d\d$/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
   return { kind: OUTCOME.NETWORK, status, code: code || null };
 }
 function uniq(arr) {
@@ -4224,21 +4335,35 @@ var BanAttributor = class {
       walletBans.push(v);
       verdicts.push(v);
     }
+    const rateLimitCooldowns = [];
     for (const [proxyId, list] of byProxy) {
       const caps = list.filter((e) => CAPTCHA_KINDS.has(e.kind));
-      if (!caps.length) continue;
-      captchaCooldowns.push({
-        scope: "captcha",
-        proxyId,
-        action: "cooldown_proxy",
-        wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
-        count: caps.length,
-        evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
-        decidedAt: now
-      });
+      if (caps.length) {
+        captchaCooldowns.push({
+          scope: "captcha",
+          proxyId,
+          action: "cooldown_proxy",
+          wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
+          count: caps.length,
+          evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
+          decidedAt: now
+        });
+      }
+      const rl = list.filter((e) => e.kind === OUTCOME.RATE_LIMITED);
+      if (rl.length) {
+        rateLimitCooldowns.push({
+          scope: "rate_limit",
+          proxyId,
+          action: "cooldown_proxy",
+          wallets: uniq(rl.map((e) => e.wallet).filter(Boolean)),
+          count: rl.length,
+          evidence: rl.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind, status: e.status })),
+          decidedAt: now
+        });
+      }
     }
     const verdictKeys = verdicts.map(verdictKey);
-    return { now, windowMs, ipBans, walletBans, captchaCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
+    return { now, windowMs, ipBans, walletBans, captchaCooldowns, rateLimitCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
   }
 };
 function verdictKey(v) {
@@ -4341,6 +4466,31 @@ var AffinityScheduler = class {
   }
   releaseWallet(wallet) {
     if (this.bindings.delete(lc2(wallet))) this.stats.releases++;
+  }
+  /** v1.13.0: restore persisted wallet→proxy bindings (restart 后保持同一钱包同一出口，不重新洗牌). */
+  restoreBindings(map) {
+    let n = 0;
+    for (const [w, pid] of Object.entries(map || {})) {
+      if (w && pid && this.pool.has(pid)) {
+        this.bindings.set(lc2(w), { proxyId: String(pid), boundAt: this.now(), boundCount: 1, restored: true });
+        n++;
+      }
+    }
+    return n;
+  }
+  /** v1.13.0: explicit bind (provisioning / migration). Returns true when the proxy exists. */
+  forceBind(wallet, proxyId) {
+    if (!wallet || !proxyId || !this.pool.has(proxyId)) return false;
+    const prev = this.bindings.get(lc2(wallet));
+    this.bindings.set(lc2(wallet), { proxyId, boundAt: this.now(), boundCount: prev && prev.proxyId === proxyId ? prev.boundCount || 1 : 1 });
+    if (prev && prev.proxyId !== proxyId) this.stats.rebinds++;
+    return true;
+  }
+  /** Serializable wallet→proxy map for persistence (no credentials). */
+  exportBindings() {
+    const out = {};
+    for (const [w, b] of this.bindings) out[w] = b.proxyId;
+    return out;
   }
   walletsOnProxy(proxyId) {
     const out = [];
@@ -5215,19 +5365,48 @@ var import_node_tls = __toESM(require("node:tls"), 1);
 var import_node_http2 = __toESM(require("node:http"), 1);
 var import_node_https2 = __toESM(require("node:https"), 1);
 init_errors();
+var PROXY_DEFAULT_PORTS2 = Object.freeze({ http: 80, https: 443, socks4: 1080, socks4a: 1080, socks5: 1080, socks5h: 1080 });
+var PROXY_PROTOCOLS = Object.freeze(Object.keys(PROXY_DEFAULT_PORTS2));
+function urlBool(v) {
+  return ["1", "true", "yes", "on"].includes(String(v === void 0 || v === null ? "" : v).trim().toLowerCase());
+}
 function parseProxyEndpoint(raw) {
+  let input = raw;
+  let extra = {};
+  if (raw && typeof raw === "object") {
+    extra = raw;
+    input = raw.url || raw.proxy || raw.server || "";
+    if (input && typeof input === "object") input = input.url || input.server || "";
+  }
   let u;
   try {
-    u = new URL(String(raw));
+    u = new URL(String(input));
   } catch {
     throw new FatrisError("PROXY_URL_INVALID", "代理 URL 无效");
   }
-  if (!["http:", "https:", "socks4:", "socks5:", "socks5h:"].includes(u.protocol)) throw new FatrisError("PROXY_URL_INVALID", "代理协议不受支持");
-  if (!u.hostname || !u.port) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机或端口");
-  const protocol = u.protocol.replace(":", "");
-  const username = u.username ? decodeURIComponent(u.username) : null;
-  const password = u.password ? decodeURIComponent(u.password) : null;
-  return { protocol, host: u.hostname, port: Number(u.port), username, password, hasCredentials: Boolean(username || password) };
+  const protocol = u.protocol.replace(":", "").toLowerCase();
+  if (!PROXY_PROTOCOLS.includes(protocol)) throw new FatrisError("PROXY_URL_INVALID", `代理协议不受支持: ${protocol}（支持 ${PROXY_PROTOCOLS.join("/")}）`);
+  if (!u.hostname) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机");
+  const port = u.port ? Number(u.port) : PROXY_DEFAULT_PORTS2[protocol];
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new FatrisError("PROXY_URL_INVALID", "代理端口无效");
+  const username = u.username ? decodeURIComponent(u.username) : extra.username !== void 0 && extra.username !== null ? String(extra.username) : extra.user !== void 0 && extra.user !== null ? String(extra.user) : null;
+  const password = u.password ? decodeURIComponent(u.password) : extra.password !== void 0 && extra.password !== null ? String(extra.password) : extra.pass !== void 0 && extra.pass !== null ? String(extra.pass) : null;
+  const q = u.searchParams;
+  const timeoutRaw = extra.timeoutMs ?? extra.timeout ?? q.get("timeoutMs") ?? q.get("timeout");
+  const timeoutMs = Number(timeoutRaw);
+  const tlsInsecure = urlBool(extra.tlsInsecure ?? extra.insecure ?? q.get("tlsInsecure") ?? q.get("insecure"));
+  const sni = extra.sni ? String(extra.sni) : q.get("sni") || null;
+  return {
+    protocol,
+    host: u.hostname,
+    port,
+    username,
+    password,
+    hasCredentials: Boolean(username !== null || password !== null),
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : null,
+    tlsInsecure,
+    sni
+  };
 }
 function proxyErr(message, code) {
   const e = new Error(message);
@@ -5358,12 +5537,47 @@ async function socks5Connect({ proxyHost, proxyPort, username = null, password =
     throw e;
   }
 }
+async function socks4Connect({ proxyHost, proxyPort, userId = null, host, port, timeoutMs = 15e3, useDomain = false }) {
+  const sock = await connectTcp(proxyHost, proxyPort, timeoutMs);
+  const reader = new SocketReader(sock);
+  try {
+    const portBuf = Buffer.from([Number(port) >> 8 & 255, Number(port) & 255]);
+    const uid = Buffer.from(String(userId || ""), "utf8");
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host));
+    let ipBuf = m ? Buffer.from(m.slice(1).map(Number)) : null;
+    let domainPart = Buffer.alloc(0);
+    if (!ipBuf || useDomain) {
+      ipBuf = Buffer.from([0, 0, 0, 1]);
+      domainPart = Buffer.concat([Buffer.from(String(host), "utf8"), Buffer.from([0])]);
+    }
+    sock.write(Buffer.concat([Buffer.from([4, 1]), portBuf, ipBuf, uid, Buffer.from([0]), domainPart]));
+    const head = await reader.read(8);
+    if (head[0] !== 0 && head[0] !== 4) throw proxyErr("SOCKS4 响应版本错误", "PROXY_CONNECT_FAILED");
+    if (head[1] !== 90) {
+      const code = head[1] === 92 || head[1] === 93 ? "PROXY_AUTH_FAILED" : "PROXY_CONNECT_FAILED";
+      throw proxyErr(`SOCKS4 CONNECT 被拒绝 cd=0x${Number(head[1]).toString(16)}`, code);
+    }
+    reader.detach();
+    return sock;
+  } catch (e) {
+    try {
+      sock.destroy();
+    } catch {
+    }
+    throw e;
+  }
+}
 async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15e3 }) {
   return new Promise((resolve, reject) => {
     const headers = { Host: `${host}:${port}`, Connection: "keep-alive" };
     if (proxy.hasCredentials) headers["Proxy-Authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
     const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
-    const req = lib.request({ host: proxy.host, port: proxy.port, method: "CONNECT", path: `${host}:${port}`, headers, timeout: timeoutMs });
+    const opts = { host: proxy.host, port: proxy.port, method: "CONNECT", path: `${host}:${port}`, headers, timeout: timeoutMs };
+    if (proxy.protocol === "https") {
+      if (proxy.tlsInsecure) opts.rejectUnauthorized = false;
+      if (proxy.sni) opts.servername = proxy.sni;
+    }
+    const req = lib.request(opts);
     let settled = false;
     const done = (fn, v) => {
       if (settled) return;
@@ -5394,6 +5608,17 @@ async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15e3 }) {
     req.once("error", (e) => done(reject, e));
     req.end();
   });
+}
+async function openTunnelThroughProxy({ proxyUrl, host, port, timeoutMs = 15e3 } = {}) {
+  const proxy = parseProxyEndpoint(proxyUrl);
+  const t = Number(timeoutMs) > 0 ? Number(timeoutMs) : proxy.timeoutMs || 15e3;
+  if (proxy.protocol === "socks5" || proxy.protocol === "socks5h") {
+    return socks5Connect({ proxyHost: proxy.host, proxyPort: proxy.port, username: proxy.username, password: proxy.password, host, port, timeoutMs: t });
+  }
+  if (proxy.protocol === "socks4" || proxy.protocol === "socks4a") {
+    return socks4Connect({ proxyHost: proxy.host, proxyPort: proxy.port, userId: proxy.username, host, port, timeoutMs: t, useDomain: proxy.protocol === "socks4a" });
+  }
+  return httpConnectTunnel({ proxy, host, port, timeoutMs: t });
 }
 function normalizeHeaders(headers) {
   const out = {};
@@ -5457,8 +5682,10 @@ function requestOverSocket({ socket, isHttps, host, port, path: path7, method, h
     req.end(body);
   });
 }
-async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, body = "", timeoutMs = 2e4 } = {}) {
+async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, body = "", timeoutMs = null } = {}) {
   const proxy = parseProxyEndpoint(proxyUrl);
+  const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : proxy.timeoutMs || 2e4;
+  timeoutMs = effectiveTimeout;
   const target = new URL(url);
   const isHttps = target.protocol === "https:";
   const host = target.hostname;
@@ -5470,15 +5697,7 @@ async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, b
   if (!reqHeaders.connection) reqHeaders.connection = "close";
   const path7 = (target.pathname || "/") + (target.search || "");
   if (proxy.protocol.startsWith("socks")) {
-    const socket2 = await socks5Connect({
-      proxyHost: proxy.host,
-      proxyPort: proxy.port,
-      username: proxy.username,
-      password: proxy.password,
-      host,
-      port,
-      timeoutMs
-    });
+    const socket2 = await openTunnelThroughProxy({ proxyUrl, host, port, timeoutMs });
     return requestOverSocket({ socket: socket2, isHttps, host, port, path: path7, method, headers: reqHeaders, body: bodyBuf, timeoutMs, servername: host });
   }
   if (!isHttps) {
@@ -5486,6 +5705,11 @@ async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, b
       const h = { ...reqHeaders };
       if (proxy.hasCredentials) h["proxy-authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
       const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
+      const opts = { host: proxy.host, port: proxy.port, method, path: target.href, headers: h };
+      if (proxy.protocol === "https") {
+        if (proxy.tlsInsecure) opts.rejectUnauthorized = false;
+        if (proxy.sni) opts.servername = proxy.sni;
+      }
       let settled = false;
       const done = (fn, v) => {
         if (settled) return;
@@ -5500,7 +5724,7 @@ async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, b
         }
         done(reject, proxyErr("代理请求超时", "ETIMEDOUT"));
       }, timeoutMs);
-      const req = lib.request({ host: proxy.host, port: proxy.port, method, path: target.href, headers: h }, (res) => {
+      const req = lib.request(opts, (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => done(resolve, { status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") }));
@@ -5527,11 +5751,181 @@ function createProxyFetch({ proxyUrl, timeoutMs = 2e4 } = {}) {
   };
 }
 
+// src/v9/ops/proxy-relay.mjs
+var import_node_http3 = __toESM(require("node:http"), 1);
+function splitHostPort(authority) {
+  const s = String(authority || "").trim();
+  if (!s) return null;
+  if (s.startsWith("[")) {
+    const i2 = s.indexOf("]");
+    if (i2 < 0) return null;
+    const host2 = s.slice(1, i2);
+    const rest = s.slice(i2 + 1);
+    const port2 = rest.startsWith(":") ? Number(rest.slice(1)) : 443;
+    return host2 && Number.isInteger(port2) && port2 > 0 && port2 <= 65535 ? { host: host2, port: port2 } : null;
+  }
+  const i = s.lastIndexOf(":");
+  if (i < 0) return { host: s, port: 443 };
+  const host = s.slice(0, i), port = Number(s.slice(i + 1));
+  return host && Number.isInteger(port) && port > 0 && port <= 65535 ? { host, port } : null;
+}
+async function startLocalRelay({ proxyUrl, host = "127.0.0.1", port = 0, timeoutMs = null } = {}) {
+  if (!proxyUrl) throw new Error("startLocalRelay 需要 proxyUrl");
+  const parsed = parseProxyEndpoint(proxyUrl);
+  const effTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : parsed.timeoutMs || 2e4;
+  const stats = { tunnels: 0, active: 0, failed: 0, plainRequests: 0, lastError: null, lastErrorAt: 0, startedAt: Date.now(), label: `${parsed.protocol}://${parsed.host}:${parsed.port}` };
+  const sockets = /* @__PURE__ */ new Set();
+  const noteErr = (e) => {
+    stats.failed++;
+    stats.lastError = String(e && (e.code || e.message) || e).slice(0, 160);
+    stats.lastErrorAt = Date.now();
+  };
+  const server = import_node_http3.default.createServer((req, res) => {
+    if (!/^https?:\/\//i.test(String(req.url || ""))) {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+      return;
+    }
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      stats.plainRequests++;
+      try {
+        const headers = Object.assign({}, req.headers);
+        delete headers["proxy-connection"];
+        delete headers["proxy-authorization"];
+        const r = await requestViaProxy({ proxyUrl, url: req.url, method: req.method, headers, body: Buffer.concat(chunks), timeoutMs: effTimeout });
+        const outHeaders = Object.assign({}, r.headers);
+        delete outHeaders["transfer-encoding"];
+        delete outHeaders["content-encoding"];
+        outHeaders["content-length"] = String(Buffer.byteLength(r.text || ""));
+        res.writeHead(r.status || 502, outHeaders);
+        res.end(r.text || "");
+      } catch (e) {
+        noteErr(e);
+        if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
+        try {
+          res.end("relay error");
+        } catch {
+        }
+      }
+    });
+  });
+  server.on("connect", (req, clientSocket, head) => {
+    const target = splitHostPort(req.url);
+    if (!target) {
+      try {
+        clientSocket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      } catch {
+      }
+      return;
+    }
+    sockets.add(clientSocket);
+    clientSocket.on("close", () => sockets.delete(clientSocket));
+    clientSocket.on("error", () => {
+      try {
+        clientSocket.destroy();
+      } catch {
+      }
+    });
+    stats.tunnels++;
+    stats.active++;
+    (async () => {
+      let upstream = null;
+      try {
+        upstream = await openTunnelThroughProxy({ proxyUrl, host: target.host, port: target.port, timeoutMs: effTimeout });
+        sockets.add(upstream);
+        const cleanup = () => {
+          sockets.delete(upstream);
+          stats.active = Math.max(0, stats.active - 1);
+        };
+        upstream.once("close", cleanup);
+        upstream.once("error", () => {
+          try {
+            clientSocket.destroy();
+          } catch {
+          }
+        });
+        clientSocket.once("close", () => {
+          try {
+            upstream.destroy();
+          } catch {
+          }
+        });
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: fts-relay/1.0\r\n\r\n");
+        if (head && head.length) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      } catch (e) {
+        noteErr(e);
+        try {
+          upstream && upstream.destroy();
+        } catch {
+        }
+        try {
+          clientSocket.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        } catch {
+        }
+        stats.active = Math.max(0, stats.active - 1);
+      }
+    })();
+  });
+  server.on("clientError", (err2, socket) => {
+    try {
+      socket.destroy();
+    } catch {
+    }
+  });
+  server.keepAliveTimeout = 5e3;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolve());
+  });
+  const addr = server.address();
+  const relayPort = typeof addr === "object" && addr ? addr.port : port;
+  return {
+    host,
+    port: relayPort,
+    url: `http://${host}:${relayPort}`,
+    stats,
+    proxyLabel: stats.label,
+    async close() {
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {
+        }
+      }
+      sockets.clear();
+      await new Promise((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+        setTimeout(resolve, 1500);
+      });
+    }
+  };
+}
+async function probeProxyTunnel({ proxyUrl, host = "fatris.fans", port = 443, timeoutMs = 8e3 } = {}) {
+  const t0 = Date.now();
+  try {
+    const sock = await openTunnelThroughProxy({ proxyUrl, host, port, timeoutMs });
+    try {
+      sock.destroy();
+    } catch {
+    }
+    return { ok: true, latencyMs: Date.now() - t0 };
+  } catch (e) {
+    return { ok: false, latencyMs: Date.now() - t0, error: String(e && (e.code || e.message) || e).slice(0, 160) };
+  }
+}
+
 // src/v9/entry.mjs
 var CAPTCHA_MODES = /* @__PURE__ */ new Set(["manual", "local-command", "external", "disabled"]);
 var EXTENSION_MODES = /* @__PURE__ */ new Set(["auto", "on", "off"]);
 var ctx = null;
-var browserState = null;
 var accounts = /* @__PURE__ */ new Map();
 var exitHookInstalled = false;
 function clampInt(value, fallback, min, max2) {
@@ -5572,7 +5966,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.12.0"),
+    version: String(raw.version || "1.13.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -5613,24 +6007,37 @@ function normalizeConfig(raw = {}) {
   };
   return out;
 }
-function reset() {
-  const old = browserState;
-  browserState = {
+var browsers = /* @__PURE__ */ new Map();
+function newBrowserState(key, proxy) {
+  return {
+    key,
+    proxy: proxy || null,
+    // { id?, url, label?, timeoutMs? } 上游代理（含凭证，仅内部使用，绝不写日志）
     handle: null,
     launching: null,
     disabledUntil: 0,
     extensionChecked: false,
     extensionPending: null,
     lastError: null,
-    pageFailures: 0
+    pageFailures: 0,
+    relay: null
+    // 本地中继（startLocalRelay 返回）
   };
-  accounts = /* @__PURE__ */ new Map();
-  if (old?.handle) {
+}
+function reset() {
+  for (const bs of browsers.values()) {
     try {
-      old.handle.child?.kill();
+      bs.handle?.child?.kill();
+    } catch {
+    }
+    try {
+      if (bs.relay) bs.relay.close().catch(() => {
+      });
     } catch {
     }
   }
+  browsers = /* @__PURE__ */ new Map();
+  accounts = /* @__PURE__ */ new Map();
 }
 function configure(raw = {}) {
   reset();
@@ -5677,16 +6084,45 @@ function installExitHook() {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once("exit", () => {
-    const child = browserState?.handle?.child;
-    try {
-      if (child && !child.killed) child.kill();
-    } catch {
+    for (const bs of browsers.values()) {
+      const child = bs?.handle?.child;
+      try {
+        if (child && !child.killed) child.kill();
+      } catch {
+      }
     }
   });
 }
-async function launchManagedBrowser() {
+function maskProxyForLog(proxy) {
+  if (!proxy) return "direct";
+  if (proxy.label) return String(proxy.label);
+  try {
+    const u = new URL(proxy.url);
+    return `${u.protocol}//${u.username || u.password ? "***@" : ""}${u.hostname}${u.port ? ":" + u.port : ""}`;
+  } catch {
+    return "proxy";
+  }
+}
+function proxyKeyOf(proxy) {
+  if (!proxy) return "direct";
+  if (proxy.id) return "px_" + String(proxy.id).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24);
+  let h = 2166136261;
+  const s = String(proxy.url || proxy.label || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return "pxh_" + (h >>> 0).toString(16);
+}
+var ANTI_LEAK_ARGS = [
+  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+  "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+  "--disable-quic"
+];
+async function launchManagedBrowser(bs) {
   const preferExtension = ctx.browser.extensionMode !== "off" && !ctx.platform.isTermux;
-  ctx.logger.info("browser_resolve", "正在定位/准备受管浏览器…", { auto: ctx.browser.auto, platform: ctx.platform.name });
+  const usingProxy = Boolean(bs.proxy && bs.proxy.url);
+  ctx.logger.info("browser_resolve", `正在定位/准备受管浏览器…${usingProxy ? "（代理出口 " + maskProxyForLog(bs.proxy) + "）" : ""}`, { auto: ctx.browser.auto, platform: ctx.platform.name, proxy: maskProxyForLog(bs.proxy) });
   const resolved = await ensureManagedBrowser({
     root: ctx.root,
     explicitPath: ctx.browser.path || null,
@@ -5700,14 +6136,27 @@ async function launchManagedBrowser() {
   });
   if (!resolved.path) {
     ctx.logger.warn("browser_unavailable", `未找到可用浏览器：${resolved.reason || "未知原因"}；不阻塞 V9 流程，改用 Node 最小请求头（仅 content-type/authorization）。可在 [18] 浏览器自动化 里设置 BROWSER_PATH 或开启自动安装。`);
-    browserState.disabledUntil = Date.now() + 3e5;
-    browserState.lastError = resolved.reason || "browser-unavailable";
+    bs.disabledUntil = Date.now() + 3e5;
+    bs.lastError = resolved.reason || "browser-unavailable";
     return null;
   }
   const extDir = preferExtension ? extensionDirFor() : null;
   const extNote = ctx.browser.extensionMode === "off" ? "扩展关闭" : ctx.platform.isTermux ? "Termux 强制禁用扩展" : extDir ? "扩展可用（加载结果启动后校验）" : "未找到扩展文件（auto 自动降级）";
-  ctx.logger.info("browser_selected", `受管浏览器来源: ${resolved.source}${resolved.version ? " " + resolved.version : ""}；${extNote}`);
-  const proxy = ctx.browser.proxy ? { raw: ctx.browser.proxy } : null;
+  ctx.logger.info("browser_selected", `受管浏览器来源: ${resolved.source}${resolved.version ? " " + resolved.version : ""}；${extNote}${usingProxy ? "；出口代理 " + maskProxyForLog(bs.proxy) : ""}`);
+  let launchProxy = null;
+  let extraArgs = [];
+  if (usingProxy) {
+    try {
+      if (!bs.relay) bs.relay = await startLocalRelay({ proxyUrl: bs.proxy.url, timeoutMs: bs.proxy.timeoutMs || null });
+      launchProxy = { raw: bs.relay.url };
+      extraArgs = ANTI_LEAK_ARGS;
+    } catch (err2) {
+      ctx.logger.warn("proxy_relay_failed", `代理 ${maskProxyForLog(bs.proxy)} 本地中继启动失败：${String(err2?.message || err2).slice(0, 160)}；该代理暂不可用（绝不降级直连）`);
+      bs.disabledUntil = Date.now() + 6e4;
+      bs.lastError = String(err2?.message || err2);
+      return null;
+    }
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const noSandbox = attempt > 0;
     try {
@@ -5718,10 +6167,11 @@ async function launchManagedBrowser() {
         executablePath: resolved.path,
         extensionDir: extDir,
         dataDir: ctx.root,
-        profileId: "autofts-v9",
-        proxy,
+        profileId: bs.key === "direct" ? "autofts-v9" : `autofts-${bs.key.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24)}`,
+        proxy: launchProxy,
         headless: ctx.platform.isTermux ? true : ctx.browser.headless,
-        ephemeral: false
+        ephemeral: false,
+        extraArgs
       });
       if (noSandbox) ctx.logger.warn("browser_nosandbox_retry", "浏览器首次启动遇到沙箱/zygote 限制，已用 --no-sandbox 重试（仅本进程，受控隔离 profile）");
       return handle;
@@ -5731,36 +6181,46 @@ async function launchManagedBrowser() {
         ctx.logger.warn("browser_launch_sandbox_retry", `浏览器启动受沙箱限制，尝试加 --no-sandbox 重试：${String(err2.message).slice(0, 140)}`);
         continue;
       }
-      ctx.logger.warn("browser_launch_failed", `受控浏览器启动失败：${String(err2.message || err2).slice(0, 220)}；继续用 Node 最小请求头（不绕过官方校验）。`);
-      browserState.disabledUntil = Date.now() + 3e5;
-      browserState.lastError = String(err2.message || err2);
+      ctx.logger.warn("browser_launch_failed", `受控浏览器启动失败：${String(err2.message || err2).slice(0, 220)}${usingProxy ? "（代理 " + maskProxyForLog(bs.proxy) + "）" : ""}；继续用 Node 最小请求头（不绕过官方校验）。`);
+      bs.disabledUntil = Date.now() + 3e5;
+      bs.lastError = String(err2.message || err2);
       return null;
     }
   }
   return null;
 }
-async function ensureBrowser() {
+async function ensureBrowser(bs) {
   if (!ctx.browser.auto) return null;
-  if (browserState.handle) return browserState.handle;
-  if (browserState.launching) return browserState.launching;
-  if (browserState.disabledUntil && Date.now() < browserState.disabledUntil) return null;
-  browserState.launching = (async () => {
+  if (bs.handle) return bs.handle;
+  if (bs.launching) return bs.launching;
+  if (bs.disabledUntil && Date.now() < bs.disabledUntil) return null;
+  bs.launching = (async () => {
     try {
-      const handle = await launchManagedBrowser();
+      const handle = await launchManagedBrowser(bs);
       if (!handle) return null;
-      browserState.handle = handle;
+      bs.handle = handle;
       installExitHook();
       return handle;
     } catch (err2) {
       ctx.logger.warn("browser_init_failed", `浏览器初始化异常：${String(err2.message || err2).slice(0, 200)}；改用 Node 最小请求头。`);
-      browserState.disabledUntil = Date.now() + 3e5;
-      browserState.lastError = String(err2.message || err2);
+      bs.disabledUntil = Date.now() + 3e5;
+      bs.lastError = String(err2.message || err2);
       return null;
     } finally {
-      browserState.launching = null;
+      bs.launching = null;
     }
   })();
-  return browserState.launching;
+  return bs.launching;
+}
+function browserStateFor(proxy) {
+  const key = proxyKeyOf(proxy);
+  let bs = browsers.get(key);
+  if (!bs) {
+    const p = proxy || (key === "direct" && ctx.browser.proxy ? { url: ctx.browser.proxy } : null);
+    bs = newBrowserState(key, p);
+    browsers.set(key, bs);
+  }
+  return bs;
 }
 function newAccount(address, profile) {
   return {
@@ -5769,19 +6229,38 @@ function newAccount(address, profile) {
     page: null,
     contextId: null,
     env: null,
+    browserKey: null,
+    // 当前 page 属于哪个代理浏览器（proxyKeyOf）
+    proxyKey: "direct",
+    // 本次许可申请应使用的代理
+    proxy: null,
+    // { id?, url, label?, timeoutMs? }
     client: null,
     clientTransportKind: null,
+    clientTransportKey: null,
     captchaManager: null,
     pausedUntil: 0,
     pauseReason: null,
-    pageFailureAt: 0
+    pageFailureAt: 0,
+    pageFailureKey: null
   };
 }
 async function ensureAccountPage(acct) {
   if (!ctx.browser.auto) return;
-  if (acct.page) return;
-  if (acct.pageFailureAt && Date.now() - acct.pageFailureAt < 3e5) return;
-  const handle = await ensureBrowser();
+  const wantKey = acct.proxyKey || "direct";
+  if (acct.page) {
+    if (acct.browserKey === wantKey) return;
+    try {
+      await acct.page.close();
+    } catch {
+    }
+    acct.page = null;
+    acct.contextId = null;
+    acct.browserKey = null;
+  }
+  if (acct.pageFailureAt && acct.pageFailureKey === wantKey && Date.now() - acct.pageFailureAt < 3e5) return;
+  const bs = browserStateFor(acct.proxy || null);
+  const handle = await ensureBrowser(bs);
   if (!handle) return;
   let page = null;
   let contextId = null;
@@ -5803,32 +6282,33 @@ async function ensureAccountPage(acct) {
     page.baseUrl = profile.apiBase;
     await page.navigate(profile.pageUrl);
     await page.waitForOrigin(new URL(profile.pageUrl).origin, { timeoutMs: ctx.browserTimeouts.pageMs });
-    if (!browserState.extensionChecked) {
-      if (!browserState.extensionPending) {
-        browserState.extensionPending = Promise.resolve().then(() => handle.detectExtension(page)).then((extension) => {
-          browserState.extensionChecked = true;
+    if (!bs.extensionChecked) {
+      if (!bs.extensionPending) {
+        bs.extensionPending = Promise.resolve().then(() => handle.detectExtension(page)).then((extension) => {
+          bs.extensionChecked = true;
           const mode = extension?.mode || ctx.browser.extensionMode;
-          if (extension?.requested) ctx.logger.info("browser_extension", `扩展加载结果: ${extension.loaded ? "已加载 " + (extension.id || "") : "未加载明确降级 CDP-only"}`);
+          if (extension?.requested) ctx.logger.info("browser_extension", `扩展加载结果(${maskProxyForLog(bs.proxy)}): ${extension.loaded ? "已加载 " + (extension.id || "") : "未加载明确降级 CDP-only"}`);
           else if (mode === "on") ctx.logger.warn("browser_extension", "显式要求扩展但未请求加载，将按扩展加载失败处理");
         }).catch((err2) => {
-          browserState.extensionChecked = true;
+          bs.extensionChecked = true;
           ctx.logger.warn("browser_extension_failed", `扩展加载失败：${String(err2.message || err2).slice(0, 200)}；继续时按 CDP-only/Node 最小请求头处理`);
           if (ctx.browser.extensionMode === "on") {
-            browserState.lastError = String(err2.message || err2);
-            browserState.disabledUntil = Date.now() + 3e5;
+            bs.lastError = String(err2.message || err2);
+            bs.disabledUntil = Date.now() + 3e5;
           }
         }).finally(() => {
-          browserState.extensionPending = null;
+          bs.extensionPending = null;
         });
       }
-      await browserState.extensionPending;
+      await bs.extensionPending;
     }
     if (ctx.browser.extensionMode === "on" && !handle.extension?.loaded) {
       throw new FatrisError("EXTENSION_LOAD_FAILED", "显式要求加载扩展，但扩展没有加载成功；请检查 EXTENSION_DIR/浏览器是否支持 --load-extension");
     }
     acct.page = page;
     acct.contextId = contextId;
-    ctx.logger.info("browser_page_ready", `${profile.label} 账号浏览器上下文已就绪${acct.env ? `（环境画像 ${acct.env.locale}/${acct.env.timezone}，${acct.env.viewport.width}×${acct.env.viewport.height}）` : ""}`);
+    acct.browserKey = wantKey;
+    ctx.logger.info("browser_page_ready", `${profile.label} 账号浏览器上下文已就绪${bs.proxy ? `（出口代理 ${maskProxyForLog(bs.proxy)}）` : ""}${acct.env ? `（环境画像 ${acct.env.locale}/${acct.env.timezone}，${acct.env.viewport.width}×${acct.env.viewport.height}）` : ""}`);
   } catch (err2) {
     try {
       await page?.close();
@@ -5836,17 +6316,19 @@ async function ensureAccountPage(acct) {
     }
     acct.page = null;
     acct.contextId = null;
+    acct.browserKey = null;
     acct.pageFailureAt = Date.now();
-    browserState.pageFailures++;
+    acct.pageFailureKey = wantKey;
+    bs.pageFailures++;
     ctx.logger.warn("browser_page_failed", `${ctx.profiles[acct.profile].label} 账号浏览器上下文初始化失败：${String(err2.message || err2).slice(0, 220)}；该账号本次改用 Node 最小请求头（不绕过官方校验）。`);
-    if (browserState.pageFailures >= 2 || ctx.browser.extensionMode === "on") {
-      const h = browserState.handle;
-      browserState.handle = null;
+    if (bs.pageFailures >= 2 || ctx.browser.extensionMode === "on") {
+      const h = bs.handle;
+      bs.handle = null;
       try {
         await h?.close();
       } catch {
       }
-      browserState.disabledUntil = Date.now() + 3e5;
+      bs.disabledUntil = Date.now() + 3e5;
     }
   }
 }
@@ -5895,7 +6377,7 @@ function pageTransportFor(acct) {
     }
   };
 }
-function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = false, fallbackDirect = true, headersBuilder = null, logger = null }) {
+function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = false, fallbackDirect = false, headersBuilder = null, logger = null }) {
   const base = String(baseUrl).replace(/\/+$/, "");
   return {
     kind: "proxy",
@@ -5931,7 +6413,7 @@ function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = f
     }
   };
 }
-async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = true } = {}) {
+async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound, proxy = null, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = false } = {}) {
   if (!ctx) throw new FatrisError("V9_NOT_CONFIGURED", "V9/FStar 许可引擎尚未配置");
   const profileId = String(profile || "v9").toLowerCase();
   const star = ctx.profiles[profileId];
@@ -5955,24 +6437,36 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
   }
   const delay = deterministicDelay(`${profileId}|${walletKey}`, roomNumber, exp);
   if (delay > 0) await sleep(delay);
-  if (ctx.browser.auto && !proxyUrl) await ensureAccountPage(acct);
+  let proxySpec = null;
+  if (proxy && typeof proxy === "object") proxySpec = { id: proxy.id || null, url: proxy.url || proxy.proxy || proxy.server || null, label: proxy.label || null, timeoutMs: proxy.timeoutMs || null };
+  else if (proxy) proxySpec = { url: String(proxy) };
+  else if (proxyUrl) proxySpec = { url: String(proxyUrl) };
+  if (proxySpec && !proxySpec.url) proxySpec = null;
+  acct.proxy = proxySpec;
+  acct.proxyKey = proxyKeyOf(proxySpec);
+  if (ctx.browser.auto) await ensureAccountPage(acct);
   let transport;
-  if (proxyUrl) transport = createProxiedTransport({
-    baseUrl: star.apiBase,
-    proxyUrl,
-    timeoutMs: 3e4,
-    strict: Boolean(proxyStrict),
-    fallbackDirect: proxyFallbackDirect !== false,
-    headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
-    logger: ctx.logger
-  });
-  else if (acct.page) transport = pageTransportFor(acct);
-  else transport = createNodeTransport({
-    baseUrl: star.apiBase,
-    fetchImpl: fetch,
-    timeoutMs: 3e4,
-    headersBuilder: ({ token }) => buildMinimalHeaders({ token })
-  });
+  const pageUsable = Boolean(acct.page) && acct.browserKey === acct.proxyKey;
+  if (pageUsable) {
+    transport = pageTransportFor(acct);
+  } else if (proxySpec) {
+    transport = createProxiedTransport({
+      baseUrl: star.apiBase,
+      proxyUrl: proxySpec.url,
+      timeoutMs: proxySpec.timeoutMs || 3e4,
+      strict: Boolean(proxyStrict),
+      fallbackDirect: proxyFallbackDirect === true,
+      headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
+      logger: ctx.logger
+    });
+  } else {
+    transport = createNodeTransport({
+      baseUrl: star.apiBase,
+      fetchImpl: fetch,
+      timeoutMs: 3e4,
+      headersBuilder: ({ token }) => buildMinimalHeaders({ token })
+    });
+  }
   if (!acct.client || acct.clientTransportKind !== transport.kind) {
     const wallet = new LocalWalletAdapter({ privateKey });
     if (wallet.address.toLowerCase() !== walletKey) throw new FatrisError("WALLET_ADDRESS_MISMATCH", "私钥与账号地址不一致，拒绝签名");
@@ -6015,38 +6509,62 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
 }
 function getStatus() {
   if (!ctx) return { configured: false };
+  const bsList = [...browsers.values()];
+  const main = browsers.get("direct") || bsList[0] || null;
+  const extHandle = main && main.handle && main.handle.extension ? main.handle.extension : bsList.find((b) => b.handle && b.handle.extension)?.handle.extension || null;
   return {
     configured: true,
     version: ctx.version,
     browserAuto: ctx.browser.auto,
-    browserReady: Boolean(browserState?.handle),
-    browserDisabledUntil: browserState?.disabledUntil || 0,
-    extension: browserState?.handle?.extension ? {
-      mode: browserState.handle.extension.mode || ctx.browser.extensionMode,
-      requested: Boolean(browserState.handle.extension.requested),
-      loaded: Boolean(browserState.handle.extension.loaded),
-      id: browserState.handle.extension.id || null,
-      degraded: Boolean(browserState.handle.extension.degraded),
-      degradedReason: browserState.handle.extension.degradedReason || null
+    browserReady: bsList.some((bs) => Boolean(bs.handle)),
+    browserDisabledUntil: main?.disabledUntil || 0,
+    browsers: bsList.map((bs) => ({
+      key: bs.key,
+      proxy: maskProxyForLog(bs.proxy),
+      ready: Boolean(bs.handle),
+      disabledUntil: bs.disabledUntil || 0,
+      lastError: bs.lastError || null,
+      tunnels: bs.relay ? bs.relay.stats.tunnels : 0,
+      relayFailed: bs.relay ? bs.relay.stats.failed : 0
+    })),
+    extension: extHandle ? {
+      mode: extHandle.mode || ctx.browser.extensionMode,
+      requested: Boolean(extHandle.requested),
+      loaded: Boolean(extHandle.loaded),
+      id: extHandle.id || null,
+      degraded: Boolean(extHandle.degraded),
+      degradedReason: extHandle.degradedReason || null
     } : null,
     accounts: [...accounts.values()].map((a) => ({
       profile: a.profile,
       address: a.address,
       page: Boolean(a.page),
       transport: a.page ? "page" : "node",
+      proxy: a.proxyKey || "direct",
       pausedUntil: a.pausedUntil || 0,
       envId: a.env?.id || null
     })),
-    lastError: browserState?.lastError || null
+    lastError: main?.lastError || null
   };
 }
 async function close() {
-  const h = browserState?.handle;
-  browserState.handle = null;
-  if (h) {
-    try {
-      await h.close();
-    } catch {
+  const list = [...browsers.values()];
+  browsers = /* @__PURE__ */ new Map();
+  for (const bs of list) {
+    const h = bs.handle;
+    bs.handle = null;
+    if (h) {
+      try {
+        await h.close();
+      } catch {
+      }
+    }
+    if (bs.relay) {
+      try {
+        await bs.relay.close();
+      } catch {
+      }
+      bs.relay = null;
     }
   }
   accounts = /* @__PURE__ */ new Map();
@@ -6123,8 +6641,8 @@ const MODE = process.argv[2] || 'run';
 const DRY_RUN = MODE === 'dry-run';
 const SELFTEST = MODE === 'selftest';
 // v1.7.1: 引擎日志版本与发行包版本统一，不再出现两套互不相同的版本号。
-// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.12.0。
-const APP_VERSION = process.env.FTS_APP_VERSION || '1.12.0';
+// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.13.0。
+const APP_VERSION = process.env.FTS_APP_VERSION || '1.13.0';
 const VERSION = APP_VERSION;
 // 提示文案里的启动命令: Windows 上应显示 .ps1 的写法
 const LAUNCH = process.env.FTS_LAUNCHER === 'ps1'
@@ -6219,10 +6737,15 @@ const CFG = {
   MINING_VAULT_ADDR: process.env.FTS_MINING_VAULT || cfgStr(userCfg.MINING_VAULT_ADDR, '0xeC388916991332C71548E9911A73802f0F459EC5', 'MINING_VAULT_ADDR'),
   LEGACY_MINING_ADDR: process.env.FTS_LEGACY_MINING || cfgStr(userCfg.LEGACY_MINING_ADDR, '0xa710e7e87efc10dc4d9d22dc6446c66f0897d868', 'LEGACY_MINING_ADDR'),
   CHAIN_ID: cfgNum(process.env.FTS_CHAIN_ID ?? userCfg.CHAIN_ID, 56, 'CHAIN_ID'),
-  // 房间 0=10U 1=50U 2=100U，全部启用；可用 FTS_ROOMS=0,1 缩小范围
+  // v1.13.0 官网对齐: 房间编号随官方运营安排变化 —— 2026-12-23 起 V9 主房是 Room 3 (10U·200席·4中奖)，
+  // Room 1 (50U) 在 15:00/20:00 晚场开放，Room 0/2 停用。ROOMS_AUTO=true(默认) 时启动后会读取链上
+  // roomCount() 并把 0..roomCount-1 全部纳入(官网大厅就是按 roomCount 逐个房间展示)，不再写死房间号。
+  // ROOMS 仍可作为额外/回退清单；ROOMS_AUTO=false 时严格只用 ROOMS。
+  ROOMS_AUTO: cfgBool(process.env.FTS_ROOMS_AUTO ?? userCfg.ROOMS_AUTO, true, 'ROOMS_AUTO'),
   ROOMS: (process.env.FTS_ROOMS
     ? process.env.FTS_ROOMS.split(',').map(s => Number(s.trim())).filter(n => !isNaN(n))
-    : cfgArr(userCfg.ROOMS, [0, 1, 2], 'ROOMS').map(Number).filter(n => !isNaN(n))),
+    : cfgArr(userCfg.ROOMS, [0, 1, 2, 3], 'ROOMS').map(Number).filter(n => !isNaN(n))),
+  ROOM_COUNT_MAX: 16,
   HTTP_POOL: process.env.FTS_HTTP_POOL
     ? process.env.FTS_HTTP_POOL.split(',').map(s => s.trim()).filter(Boolean)
     : cfgArr(userCfg.HTTP_POOL, [
@@ -6507,11 +7030,14 @@ const CFG = {
   FSTAR_ROOMS: (process.env.FTS_FSTAR_ROOMS
     ? process.env.FTS_FSTAR_ROOMS.split(',').map(s => Number(s.trim()))
     : cfgArr(userCfg.FSTAR_ROOMS, [0, 1, 2], 'FSTAR_ROOMS').map(Number)).filter((n, i, a) => Number.isInteger(n) && n >= 0 && n <= 5 && a.indexOf(n) === i),
-  FSTAR_QUEUE_ADDR: process.env.FTS_FSTAR_QUEUE_ADDR || cfgStr(userCfg.FSTAR_QUEUE_ADDR, '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1', 'FSTAR_QUEUE_ADDR'),
+  // v1.13.0 官网对齐: FStar 官方前端(fstar-index-TpKWa63A / BH9G9hzL, 2026-12-25 更新)的 VITE_LOTTERY_QUEUE
+  // 已切到新队列 0xDAaC64BCa20392279530D0f484185ea4E720a744；旧队列 0x2DC7... 变成 VITE_LEGACY_LOTTERY_QUEUES
+  // (链上 room 0-2 已 enabled=false、expectedRound 停在旧数字、roundsRemainingToday=0 → 旧地址完全打不了)。
+  FSTAR_QUEUE_ADDR: process.env.FTS_FSTAR_QUEUE_ADDR || cfgStr(userCfg.FSTAR_QUEUE_ADDR, '0xDAaC64BCa20392279530D0f484185ea4E720a744', 'FSTAR_QUEUE_ADDR'),
   FSTAR_FTS_ADDR: process.env.FTS_FSTAR_FTS_ADDR || cfgStr(userCfg.FSTAR_FTS_ADDR, '0xe27023ef180541ce8dce4f507c7914b1f59fd96c', 'FSTAR_FTS_ADDR'),
   FSTAR_TOKEN_ADDR: process.env.FTS_FSTAR_TOKEN_ADDR || cfgStr(userCfg.FSTAR_TOKEN_ADDR, '0x18Be8c701892391CBEefaf5eC42f9a0a2126Fc71', 'FSTAR_TOKEN_ADDR'),
   FSTAR_RISK_CONTROL_ADDR: process.env.FTS_FSTAR_RISK_CONTROL_ADDR || cfgStr(userCfg.FSTAR_RISK_CONTROL_ADDR, '0x464Fd584B5adfCf8D6B65bAA23A4e54DFd98c090', 'FSTAR_RISK_CONTROL_ADDR'),
-  FSTAR_ENTRY_VERIFIER_ADDR: process.env.FTS_FSTAR_ENTRY_VERIFIER_ADDR || cfgStr(userCfg.FSTAR_ENTRY_VERIFIER_ADDR, '0x3a73A2e9c9aBa9579F49e3B1D600Ed4a2bffbE40', 'FSTAR_ENTRY_VERIFIER_ADDR'),
+  FSTAR_ENTRY_VERIFIER_ADDR: process.env.FTS_FSTAR_ENTRY_VERIFIER_ADDR || cfgStr(userCfg.FSTAR_ENTRY_VERIFIER_ADDR, '0x8f20Ad9877E696e6637e64C9c6EE02768472307D', 'FSTAR_ENTRY_VERIFIER_ADDR'),
   FSTAR_API_BASE: (process.env.FTS_FSTAR_API_BASE || cfgStr(userCfg.FSTAR_API_BASE, DEFAULT_SITE_URL('/api/fstar-permit', 'https://fatris.fans/api/fstar-permit'), 'FSTAR_API_BASE')).replace(/\/+$/, ''),
   FSTAR_GAME_URL: process.env.FTS_FSTAR_GAME_URL || cfgStr(userCfg.FSTAR_GAME_URL, DEFAULT_SITE_URL('/fstar/', 'https://fatris.fans/fstar/'), 'FSTAR_GAME_URL'),
   // 每日场次限制(与 V9 同一套新语义): ENABLED=false 才是"不限"；ENABLED=true 时数值 0 就是 0 场
@@ -6546,7 +7072,14 @@ const CFG = {
   PROXY_COOLDOWN_MS: cfgNum(process.env.FTS_PROXY_COOLDOWN_MS ?? userCfg.PROXY_COOLDOWN_MS, 300000, 'PROXY_COOLDOWN_MS'),
   PROXY_BAN_COOLDOWN_MS: cfgNum(process.env.FTS_PROXY_BAN_COOLDOWN_MS ?? userCfg.PROXY_BAN_COOLDOWN_MS, 3600000, 'PROXY_BAN_COOLDOWN_MS'),
   PROXY_STRICT: cfgBool(process.env.FTS_PROXY_STRICT ?? userCfg.PROXY_STRICT, false, 'PROXY_STRICT'),
-  PROXY_FALLBACK_DIRECT: cfgBool(process.env.FTS_PROXY_FALLBACK_DIRECT ?? userCfg.PROXY_FALLBACK_DIRECT, true, 'PROXY_FALLBACK_DIRECT'),
+  // v1.13.0: 默认【不】回退直连。旧默认 true 会在代理失败时悄悄改用本机公网 IP 发许可 —— 浏览器/Node 全部
+  // 挤在同一个出口 IP 上，等于多代理形同虚设，还会把本机 IP 也拖进风控(连锁封号)。需要回退请显式设 true。
+  PROXY_FALLBACK_DIRECT: cfgBool(process.env.FTS_PROXY_FALLBACK_DIRECT ?? userCfg.PROXY_FALLBACK_DIRECT, false, 'PROXY_FALLBACK_DIRECT'),
+  // v1.13.0: 启动时经每个代理做一次 TCP 隧道健康检查(CONNECT 到许可 API 同源主机:端口)，失败只冷却不封禁
+  PROXY_HEALTHCHECK: cfgBool(process.env.FTS_PROXY_HEALTHCHECK ?? userCfg.PROXY_HEALTHCHECK, true, 'PROXY_HEALTHCHECK'),
+  PROXY_HEALTH_TIMEOUT_MS: cfgNum(process.env.FTS_PROXY_HEALTH_TIMEOUT_MS ?? userCfg.PROXY_HEALTH_TIMEOUT_MS, 8000, 'PROXY_HEALTH_TIMEOUT_MS'),
+  // 钱包→代理 粘性绑定持久化(重启后同一钱包仍走同一出口；只存代理 id，不含凭证)
+  PROXY_BINDINGS_FILE: cfgStr(process.env.FTS_PROXY_BINDINGS_FILE ?? userCfg.PROXY_BINDINGS_FILE, 'proxy-bindings.json', 'PROXY_BINDINGS_FILE'),
   PROXY_ATTRIBUTION: cfgBool(process.env.FTS_PROXY_ATTRIBUTION ?? userCfg.PROXY_ATTRIBUTION, true, 'PROXY_ATTRIBUTION'),
   PROXY_BAN_MIN_WALLETS: cfgNum(process.env.FTS_PROXY_BAN_MIN_WALLETS ?? userCfg.PROXY_BAN_MIN_WALLETS, 2, 'PROXY_BAN_MIN_WALLETS'),
   PROXY_WALLET_BAN_PROXIES: cfgNum(process.env.FTS_PROXY_WALLET_BAN_PROXIES ?? userCfg.PROXY_WALLET_BAN_PROXIES, 2, 'PROXY_WALLET_BAN_PROXIES'),
@@ -6556,13 +7089,24 @@ const CFG = {
   CAPACITY_WINDOW_DEMAND: cfgNum(process.env.FTS_CAPACITY_WINDOW_DEMAND ?? userCfg.CAPACITY_WINDOW_DEMAND, 0, 'CAPACITY_WINDOW_DEMAND'),
   CAPACITY_ACK: cfgBool(process.env.FTS_CAPACITY_ACK ?? userCfg.CAPACITY_ACK, false, 'CAPACITY_ACK'),
   // ---- 新钱包自动创建 + 最小运营资金 ----
-  WALLET_AUTO_CREATE: cfgBool(process.env.FTS_WALLET_AUTO_CREATE ?? userCfg.WALLET_AUTO_CREATE, false, 'WALLET_AUTO_CREATE'),
+  // v1.13.0 (2.txt): 列表账号(用户添加)只出资、严禁直接入场；游戏钱包由脚本按【可用代理数】自动生成并添加数量 = 代理数 × GAME_WALLETS_PER_PROXY(默认 1)
+  WALLET_AUTO_CREATE: cfgBool(process.env.FTS_WALLET_AUTO_CREATE ?? userCfg.WALLET_AUTO_CREATE, true, 'WALLET_AUTO_CREATE'),
   WALLET_PARENT_ACCOUNT: cfgStr(process.env.FTS_WALLET_PARENT_ACCOUNT ?? userCfg.WALLET_PARENT_ACCOUNT, '', 'WALLET_PARENT_ACCOUNT'),
   WALLET_AUTO_FUND: cfgBool(process.env.FTS_WALLET_AUTO_FUND ?? userCfg.WALLET_AUTO_FUND, true, 'WALLET_AUTO_FUND'),
-  WALLET_FUND_BNB: cfgNum(process.env.FTS_WALLET_FUND_BNB ?? userCfg.WALLET_FUND_BNB, 0.003, 'WALLET_FUND_BNB'),
+  WALLET_FUND_BNB: cfgNum(process.env.FTS_WALLET_FUND_BNB ?? userCfg.WALLET_FUND_BNB, 0.005, 'WALLET_FUND_BNB'),
   WALLET_FUND_USDT: cfgNum(process.env.FTS_WALLET_FUND_USDT ?? userCfg.WALLET_FUND_USDT, 10, 'WALLET_FUND_USDT'),
+  WALLET_FUND_FTS: cfgNum(process.env.FTS_WALLET_FUND_FTS ?? userCfg.WALLET_FUND_FTS, 0, 'WALLET_FUND_FTS'),
+  // 按代理数自动生成游戏钱包(启动时补齐到 可用代理数 × GAME_WALLETS_PER_PROXY，且不超过 可用代理数 × 每代理容量 C)
+  WALLET_PROVISION: cfgBool(process.env.FTS_WALLET_PROVISION ?? userCfg.WALLET_PROVISION, true, 'WALLET_PROVISION'),
+  GAME_WALLETS_PER_PROXY: Math.max(1, Math.floor(cfgNum(process.env.FTS_GAME_WALLETS_PER_PROXY ?? userCfg.GAME_WALLETS_PER_PROXY, 1, 'GAME_WALLETS_PER_PROXY'))),
+  // 游戏钱包缺 USDT/FTS/BNB 时由所属资金账户(列表账号)按需补足(而不是动用其它游戏钱包)
+  GAME_WALLET_TOPUP: cfgBool(process.env.FTS_GAME_WALLET_TOPUP ?? userCfg.GAME_WALLET_TOPUP, true, 'GAME_WALLET_TOPUP'),
+  // 日终归集后，次日到点由资金账户重新注资(BNB gas + USDT 门票)，游戏钱包重新进入调度
+  GAME_WALLET_DAILY_REACTIVATE: cfgBool(process.env.FTS_GAME_WALLET_DAILY_REACTIVATE ?? userCfg.GAME_WALLET_DAILY_REACTIVATE, true, 'GAME_WALLET_DAILY_REACTIVATE'),
+  GAME_WALLET_FUND_TIME: cfgStr(process.env.FTS_GAME_WALLET_FUND_TIME ?? userCfg.GAME_WALLET_FUND_TIME, '08:50', 'GAME_WALLET_FUND_TIME'),
   // ---- 日终资金归集 ----
-  SWEEP_ENABLED: cfgBool(process.env.FTS_SWEEP_ENABLED ?? userCfg.SWEEP_ENABLED, false, 'SWEEP_ENABLED'),
+  // v1.13.0: 默认开启 —— 脚本生成的游戏钱包每天打完(默认 23:55 UTC+8)把全部代币+剩余 BNB 转回列表账户(或各自的出资账户)
+  SWEEP_ENABLED: cfgBool(process.env.FTS_SWEEP_ENABLED ?? userCfg.SWEEP_ENABLED, true, 'SWEEP_ENABLED'),
   SWEEP_ACCOUNT: cfgStr(process.env.FTS_SWEEP_ACCOUNT ?? userCfg.SWEEP_ACCOUNT, '', 'SWEEP_ACCOUNT'),
   SWEEP_WHITELIST: (() => {
     const v = process.env.FTS_SWEEP_WHITELIST !== undefined ? process.env.FTS_SWEEP_WHITELIST : userCfg.SWEEP_WHITELIST;
@@ -6607,7 +7151,11 @@ function validateCfg() {
   // 人数是整数，30.5 这种值没有意义(还会让向导显示"30.5 ~ 60.5 人")
   if (!Number.isInteger(CFG.SNIPE_MIN_COUNT)) { p.push(`抢单人数下限(${CFG.SNIPE_MIN_COUNT}) 必须是整数，已取整为 ${Math.floor(CFG.SNIPE_MIN_COUNT)}`); CFG.SNIPE_MIN_COUNT = Math.floor(CFG.SNIPE_MIN_COUNT); }
   if (!Number.isInteger(CFG.SNIPE_MAX_COUNT)) { p.push(`抢单人数上限(${CFG.SNIPE_MAX_COUNT}) 必须是整数，已取整为 ${Math.ceil(CFG.SNIPE_MAX_COUNT)}`); CFG.SNIPE_MAX_COUNT = Math.ceil(CFG.SNIPE_MAX_COUNT); }
-  if (!CFG.ROOMS.length) { p.push('ROOMS 为空，已恢复为 [0,1,2]'); CFG.ROOMS = [0, 1, 2]; }
+  if (!CFG.ROOMS.length) { p.push('ROOMS 为空，已恢复为 [0,1,2,3]'); CFG.ROOMS = [0, 1, 2, 3]; }
+  // 注意: 用 (CFG.ROOM_COUNT_MAX || 16) 而不是直接 CFG.ROOM_COUNT_MAX —— 单测桩/老配置注入的 CFG 可能没有该字段
+  const roomMax = Math.max(1, Math.floor(Number(CFG.ROOM_COUNT_MAX) || 16));
+  CFG.ROOMS = [...new Set(CFG.ROOMS.filter(n => Number.isInteger(n) && n >= 0 && n < roomMax))].sort((a, b) => a - b);
+  if (!CFG.ROOMS.length) { p.push('ROOMS 没有合法房间号(需 0~15)，已恢复为 [0,1,2,3]'); CFG.ROOMS = [0, 1, 2, 3]; }
   if (!CFG.HTTP_POOL.length) { p.push('HTTP_POOL 为空，已恢复为默认 BSC 节点'); CFG.HTTP_POOL = ['https://bsc-mainnet.public.blastapi.io', 'https://bsc-rpc.publicnode.com']; }
   if (CFG.CLAIM_LOOKBACK < 1) { p.push('CLAIM_LOOKBACK 必须 >=1，已改为 1'); CFG.CLAIM_LOOKBACK = 1; }
   if (CFG.GAS_MIN_GWEI > CFG.GAS_MAX_GWEI) { p.push(`GAS_MIN_GWEI(${CFG.GAS_MIN_GWEI}) > GAS_MAX_GWEI(${CFG.GAS_MAX_GWEI})，已对调`); [CFG.GAS_MIN_GWEI, CFG.GAS_MAX_GWEI] = [CFG.GAS_MAX_GWEI, CFG.GAS_MIN_GWEI]; }
@@ -6789,8 +7337,16 @@ function validateCfg() {
   if (!Number.isFinite(CFG.SILENT_FAIL_COOLDOWN_MS) || CFG.SILENT_FAIL_COOLDOWN_MS < 1000) CFG.SILENT_FAIL_COOLDOWN_MS = 60000;
   if (!Number.isFinite(CFG.SWEEP_GAS_RESERVE_PCT) || CFG.SWEEP_GAS_RESERVE_PCT < 100 || CFG.SWEEP_GAS_RESERVE_PCT > 300) { p.push(`SWEEP_GAS_RESERVE_PCT(${CFG.SWEEP_GAS_RESERVE_PCT}) 应为 100~300，已改为 130`); CFG.SWEEP_GAS_RESERVE_PCT = 130; }
   if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(String(CFG.SWEEP_TIME || ''))) { p.push(`SWEEP_TIME(${CFG.SWEEP_TIME}) 应为 HH:MM(UTC+8)，已改为 23:55`); CFG.SWEEP_TIME = '23:55'; }
+  CFG.SWEEP_TIME = String(CFG.SWEEP_TIME).padStart(5, '0');
+  if (CFG.GAME_WALLET_FUND_TIME === undefined || CFG.GAME_WALLET_FUND_TIME === null) CFG.GAME_WALLET_FUND_TIME = '08:50';
+  else if (!/^([01]?\d|2[0-3]):[0-5]\d$/.test(String(CFG.GAME_WALLET_FUND_TIME))) { p.push(`GAME_WALLET_FUND_TIME(${CFG.GAME_WALLET_FUND_TIME}) 应为 HH:MM(UTC+8)，已改为 08:50`); CFG.GAME_WALLET_FUND_TIME = '08:50'; }
+  CFG.GAME_WALLET_FUND_TIME = String(CFG.GAME_WALLET_FUND_TIME).padStart(5, '0');
+  if (!Number.isFinite(CFG.GAME_WALLETS_PER_PROXY) || CFG.GAME_WALLETS_PER_PROXY < 1) CFG.GAME_WALLETS_PER_PROXY = 1;
+  CFG.GAME_WALLETS_PER_PROXY = Math.min(50, Math.floor(CFG.GAME_WALLETS_PER_PROXY));
+  if (!Number.isFinite(CFG.WALLET_FUND_FTS) || CFG.WALLET_FUND_FTS < 0) CFG.WALLET_FUND_FTS = 0;
+  if (!Number.isFinite(CFG.PROXY_HEALTH_TIMEOUT_MS) || CFG.PROXY_HEALTH_TIMEOUT_MS < 500) CFG.PROXY_HEALTH_TIMEOUT_MS = 8000;
   if (!Number.isFinite(CFG.SWEEP_CHECK_MS) || CFG.SWEEP_CHECK_MS < 1000) CFG.SWEEP_CHECK_MS = 30000;
-  if (!Number.isFinite(CFG.WALLET_FUND_BNB) || CFG.WALLET_FUND_BNB < 0) CFG.WALLET_FUND_BNB = 0.003;
+  if (!Number.isFinite(CFG.WALLET_FUND_BNB) || CFG.WALLET_FUND_BNB < 0) CFG.WALLET_FUND_BNB = 0.005;
   if (!Number.isFinite(CFG.WALLET_FUND_USDT) || CFG.WALLET_FUND_USDT < 0) CFG.WALLET_FUND_USDT = 10;
   if (!Number.isFinite(CFG.GAS_SPIKE_FACTOR) || CFG.GAS_SPIKE_FACTOR < 1.5) CFG.GAS_SPIKE_FACTOR = 5;
   return p.concat(cfgProblems);
@@ -7009,6 +7565,10 @@ const FSTAR_QUEUE_ABI = [
   'function claimRefundAndAirdrop(uint8 room, uint256 roundId)',
   'function claimWin(uint8 room, uint256 roundId, uint256 minFstarBought)',
   'function roundCount(uint8 room) view returns (uint256)',
+  // v1.13.0: 新 FStar 队列(2026-12-25 官方更新)新增波次排期(09:30/15:30/20:30)与超时/VRT 卡住自救接口
+  'function roundScheduleEnforced(uint8 room) view returns (bool)',
+  'function settleOrRefundTimeout(uint8 room)',
+  'function refundStuckVrf(uint8 room)',
   // v1.11.0: 中奖 claimWin 最小输出(官网同款: buybackBps → router.getAmountsOut(FTS→FSTAR) 减滑点)
   'function buybackBps() view returns (uint256)',
   'function router() view returns (address)'
@@ -7490,9 +8050,266 @@ function proxyLabelOf(proxyId) {
   return p ? p.label : String(proxyId || '-');
 }
 
+// ================= v1.13.0 (2.txt): 钱包角色 / 资金账户 / 按代理数生成游戏钱包 =================
+// 资金账户(funding) = 列表账号(用户添加到 wallets.json 的账号): 只提供资金，严禁直接入场/组矿机/交易
+// 游戏钱包(game)   = 脚本生成并添加(ORIGIN=auto-created / MANAGED=true / ROLE=game): 真正参与游戏
+function isGameWalletRecord(w) {
+  return !!(w && (w.ROLE === 'game' || w.MANAGED === true || w.ORIGIN === 'auto-created'));
+}
+function walletRoleOf(w) { return isGameWalletRecord(w) ? 'game' : 'funding'; }
+function cstDayKey(ms) { try { return new Date(Number(ms) + 8 * 3600 * 1000).toISOString().slice(0, 10); } catch (e) { return ''; } }
+function cstHHMM(ms) {
+  const d = new Date(Number(ms) + 8 * 3600 * 1000);
+  return String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0');
+}
+function isFundableInstance(i) { return !!(i && i.canPlay === false && !i.quarantined); }
+/** 资金账户选择: WALLET_PARENT_ACCOUNT 优先 → 否则选余额最富的资金账户(列表账号)。找不到返回 null。 */
+async function pickFunderInstance() {
+  const cfgParent = String(CFG.WALLET_PARENT_ACCOUNT || '').trim();
+  if (/^0x[a-fA-F0-9]{40}$/.test(cfgParent)) {
+    const it = instances.find(i => i && i.address.toLowerCase() === cfgParent.toLowerCase() && !i.quarantined);
+    if (it) return it;
+  }
+  const cands = instances.filter(isFundableInstance);
+  let best = null, bestScore = -1n;
+  for (const it of cands) {
+    try {
+      const [usdt, bnb] = await Promise.all([
+        mgr.rpc(p => usdtOf(p).balanceOf(it.address), null, it.node).then(v => BigInt(v)),
+        mgr.rpc(p => p.getBalance(it.address), null, it.node).then(v => BigInt(v)),
+      ]);
+      // 粗排: 1 BNB 按 600U 折算(只用于挑出资账户，不用于记账)
+      const score = usdt + bnb * 600n;
+      if (score > bestScore) { bestScore = score; best = it; }
+    } catch (e) { /* 读失败跳过该账户 */ }
+  }
+  return best;
+}
+/** 游戏钱包的出资账户: 记录的 FUNDED_BY/SOURCE(创建时的资金账户) → WALLET_PARENT_ACCOUNT → 最富资金账户。 */
+async function resolveFunderFor(inst) {
+  const a = String((inst && inst.conf && (inst.conf.FUNDED_BY || inst.conf.SOURCE)) || '').trim();
+  if (/^0x[a-fA-F0-9]{40}$/.test(a)) {
+    const it = instances.find(i => i && i.address.toLowerCase() === a.toLowerCase() && !i.quarantined);
+    if (it) return it;
+  }
+  const cfgParent = String(CFG.WALLET_PARENT_ACCOUNT || '').trim();
+  if (/^0x[a-fA-F0-9]{40}$/.test(cfgParent)) {
+    const it = instances.find(i => i && i.address.toLowerCase() === cfgParent.toLowerCase() && !i.quarantined);
+    if (it) return it;
+  }
+  return await pickFunderInstance();
+}
+const topupLastTry = new Map();   // key = addr:asset -> ts (失败节流，避免每个区块重复尝试)
+let topupDepth = 0;               // 防重入(资金账户本身不补，但避免嵌套调用)
+function topupThrottled(inst, asset, ms = 20000) {
+  const k = inst.address.toLowerCase() + ':' + asset;
+  const now = Date.now();
+  if (now - (topupLastTry.get(k) || 0) < ms) return true;
+  topupLastTry.set(k, now);
+  if (topupLastTry.size > 2000) { for (const [kk, vv] of topupLastTry) if (now - vv > 300000) topupLastTry.delete(kk); }
+  return false;
+}
+/**
+ * 游戏钱包按需从所属资金账户(列表账号)补足: BNB gas / USDT 门票 / FTS 门票。
+ * 仅 GAME_WALLET_TOPUP=true 且 inst 是游戏钱包时生效；资金账户(列表账号)永不参与游戏、也不会给自己补钱。
+ */
+async function funderTopUp(inst, { usdt = 0n, bnb = 0n, fts = 0n, reason = 'topup' } = {}) {
+  if (!CFG.GAME_WALLET_TOPUP || DRY_RUN || topupDepth > 0) return false;
+  if (!inst || !inst.canPlay) return false;
+  const want = { usdt: BigInt(usdt || 0n), bnb: BigInt(bnb || 0n), fts: BigInt(fts || 0n) };
+  const assets = ['bnb', 'usdt', 'fts'].filter(a => want[a] > 0n && !topupThrottled(inst, a));
+  if (!assets.length) return false;
+  const funder = await resolveFunderFor(inst);
+  if (!funder) {
+    warnOnce('SYS', `[资金账户] 游戏钱包 ${inst.address} 需要补资金(${reason})，但没有可用的资金账户(列表账号)。请先添加列表账号(WALLET_PARENT_ACCOUNT 可指定出资账户)，或关闭 GAME_WALLET_TOPUP`, 120000);
+    return false;
+  }
+  if (funder.address.toLowerCase() === inst.address.toLowerCase()) return false;
+  topupDepth++;
+  let any = false;
+  try {
+    const shortAddr = inst.address.slice(0, 10) + '…';
+    // 先补 gas(没有 gas 其它转账也发不出去)，再补代币
+    if (assets.includes('bnb') && want.bnb > 0n) {
+      try {
+        const r = await sendTxResult(funder, { label: `[资金账户] 补 gas ${ethers.formatEther(want.bnb)} BNB → ${shortAddr} (${reason})`, native: true, to: inst.address, value: want.bnb });
+        if (r.ok) { any = true; inst.bnbCache = null; info(inst.address, `[资金账户] 已从 ${funder.address} 补 gas ${ethers.formatEther(want.bnb)} BNB (${reason})`); }
+        else warnOnce(inst.address, `[资金账户] 补 gas 失败(${r.failure || 'unknown'}): 资金账户 ${funder.address} 余额不足或交易失败`, 60000);
+      } catch (e) { warnOnce(inst.address, '[资金账户] 补 gas 异常: ' + formatError(e).slice(0, 140), 60000); }
+    }
+    if (assets.includes('usdt') && want.usdt > 0n) {
+      try {
+        const r = await sendTxResult(funder, { label: `[资金账户] 补门票 ${ethers.formatUnits(want.usdt, 18)} USDT → ${shortAddr} (${reason})`, contract: funder.usdt, method: 'transfer', args: [inst.address, want.usdt] });
+        if (r.ok) { any = true; info(inst.address, `[资金账户] 已从 ${funder.address} 补 ${ethers.formatUnits(want.usdt, 18)} USDT (${reason})`); }
+        else warnOnce(inst.address, `[资金账户] 补 USDT 失败(${r.failure || 'unknown'}): 资金账户 ${funder.address} 余额不足或交易失败`, 60000);
+      } catch (e) { warnOnce(inst.address, '[资金账户] 补 USDT 异常: ' + formatError(e).slice(0, 140), 60000); }
+    }
+    if (assets.includes('fts') && want.fts > 0n) {
+      try {
+        const r = await sendTxResult(funder, { label: `[资金账户] 补门票 ${ethers.formatUnits(want.fts, 18)} FTS → ${shortAddr} (${reason})`, contract: funder.ftsToken, method: 'transfer', args: [inst.address, want.fts] });
+        if (r.ok) { any = true; info(inst.address, `[资金账户] 已从 ${funder.address} 补 ${ethers.formatUnits(want.fts, 18)} FTS (${reason})`); }
+        else warnOnce(inst.address, `[资金账户] 补 FTS 失败(${r.failure || 'unknown'}): 资金账户 ${funder.address} 余额不足或交易失败`, 60000);
+      } catch (e) { warnOnce(inst.address, '[资金账户] 补 FTS 异常: ' + formatError(e).slice(0, 140), 60000); }
+    }
+  } finally { topupDepth--; }
+  return any;
+}
+
+/** 按可用代理数计算目标游戏钱包数: 目标 = 可用代理 P × 每代理钱包数 GAME_WALLETS_PER_PROXY(默认 1)，且不超过 P × 每代理安全容量 C。 */
+function desiredGameWalletCount() {
+  const hasPool = !!(OPS.pool && OPS.pool.size);
+  const P = hasPool ? OPS.pool.usableIds().length : 1;   // 直连 = 单个出口
+  const perProxy = Math.max(1, Math.floor(Number(CFG.GAME_WALLETS_PER_PROXY) || 1));
+  const cap = Math.max(1, Math.floor(Number(CFG.PROXY_CAPACITY_C) || 6));
+  const effectivePerProxy = Math.min(perProxy, cap);
+  return { P, perProxy, effectivePerProxy, target: P * effectivePerProxy, direct: !hasPool };
+}
+function activeGameWallets() {
+  return instances.filter(i => i && i.canPlay && !i.quarantined && !i.swept);
+}
+/**
+ * 启动补齐游戏钱包: 列表账号只出资不入场；脚本按【可用代理数】生成并添加游戏钱包(不是固定数值)。
+ * 数量 = 可用代理数 × GAME_WALLETS_PER_PROXY(默认 1)，并受资金账户余额约束(不够会明确提醒)。
+ */
+async function provisionGameWallets(reason = 'startup') {
+  if (!CFG.WALLET_AUTO_CREATE || !CFG.WALLET_PROVISION) return { target: 0, created: 0, skipped: 'disabled' };
+  if (DRY_RUN) return { target: 0, created: 0, skipped: 'dry-run' };
+  const { P, perProxy, target, direct } = desiredGameWalletCount();
+  const game = activeGameWallets();
+  if (target <= 0) {
+    warnOnce('SYS', `[钱包生成] 当前没有可用代理(可用代理 P=0)，不生成新的游戏钱包；已有游戏钱包 ${game.length} 个按容量策略排队/重试`, 120000);
+    return { P, target, created: 0 };
+  }
+  if (game.length > target) {
+    warnOnce('SYS', `[资源提醒] 活跃游戏钱包 ${game.length} 个 > 目标 ${target} 个(${direct ? '直连单出口' : '可用代理 P=' + P} × 每代理 ${perProxy} 个): 代理数量相对钱包不足，建议补充代理/VPN 或把多余游戏钱包移出；脚本仍会按每代理安全容量 C=${CFG.PROXY_CAPACITY_C} 排队，不会在同一 IP 超额发证`, 300000);
+  }
+  let need = Math.max(0, target - game.length);
+  if (!need) return { P, target, created: 0 };
+  const funder = await pickFunderInstance();
+  if (!funder) {
+    warn('SYS', `[钱包生成] 目标游戏钱包 ${target} 个(${direct ? '直连单出口' : '可用代理 P=' + P} × 每代理 ${perProxy} 个)，现有 ${game.length} 个 → 还需 ${need} 个；但没有找到资金账户(列表账号)：列表账号只出资不入场，请先在 wallets.json/向导添加列表账号(WALLET_PARENT_ACCOUNT 可指定出资账户)`);
+    return { P, target, created: 0, skipped: 'no-funder' };
+  }
+  // 资金账户余额能负担多少个新钱包(每个: WALLET_FUND_BNB gas + WALLET_FUND_USDT 门票 [+ WALLET_FUND_FTS])
+  if (CFG.WALLET_AUTO_FUND) {
+    try {
+      const [usdtBal, bnbBal] = await Promise.all([
+        mgr.rpc(p => usdtOf(p).balanceOf(funder.address), null, funder.node).then(v => BigInt(v)),
+        mgr.rpc(p => p.getBalance(funder.address), null, funder.node).then(v => BigInt(v)),
+      ]);
+      const fundUsdt = ethers.parseUnits(String(CFG.WALLET_FUND_USDT || 0), 18);
+      const fundBnb = ethers.parseEther(String(CFG.WALLET_FUND_BNB || 0));
+      const txGas = ethers.parseEther('0.0002');    // 每笔下发交易的手续费余量(0.05 gwei 下实际远小于该值)
+      let afford = need;
+      if (fundUsdt > 0n) afford = Math.min(afford, Number(usdtBal / fundUsdt));
+      if (fundBnb > 0n) afford = Math.min(afford, Math.max(0, Number(bnbBal / (fundBnb + txGas))));
+      if (afford < need) {
+        warn('SYS', `[钱包生成] 资金账户 ${funder.address} 余额只够再生成 ${afford} 个游戏钱包(USDT ${ethers.formatUnits(usdtBal, 18)} / BNB ${ethers.formatEther(bnbBal)}；每个需要 ${CFG.WALLET_FUND_USDT} USDT + ${CFG.WALLET_FUND_BNB} BNB)，目标还需 ${need} 个 → 先按可负担数量生成；请给资金账户补充资金`);
+        need = afford;
+      }
+    } catch (e) { warnOnce('SYS', '[钱包生成] 读取资金账户余额失败，跳过余额约束: ' + formatError(e).slice(0, 120), 60000); }
+  }
+  if (need <= 0) return { P, target, created: 0, skipped: 'insufficient-funds' };
+  info('SYS', `[钱包生成] 按${direct ? '直连单出口' : '代理数'}生成游戏钱包: ${direct ? 'P=1(直连)' : '可用代理 P=' + P} × 每代理 ${perProxy} 个 = 目标 ${target} 个；现有游戏钱包 ${game.length} 个 → 新生成并添加 ${need} 个；资金账户=${funder.address}；列表账号只出资不入场`);
+  let created = 0;
+  for (let k = 0; k < need; k++) {
+    try {
+      const inst = await createAndFundWorkingWallet({ reason: `provision-${reason}` });
+      if (inst) created++;
+    } catch (e) { warn('SYS', `[钱包生成] 第 ${k + 1}/${need} 个游戏钱包生成失败: ${formatError(e)}`); break; }
+  }
+  if (created) ok('SYS', `[钱包生成] 完成: 新生成并添加 ${created}/${need} 个游戏钱包(全部由资金账户出资；每日归集后次日 ${CFG.GAME_WALLET_FUND_TIME}(UTC+8) 自动重新注资)`);
+  reassessCapacity('provision');
+  return { P, target, created };
+}
+
+// ---- v1.13.0: 钱包↔代理 持久绑定 + 代理↔RPC 同区亲和 ----
+function proxyBindingsPath() { return path.join(ROOT, CFG.PROXY_BINDINGS_FILE || 'proxy-bindings.json'); }
+function restoreProxyBindings() {
+  if (!OPS.affinity) return 0;
+  try {
+    const f = proxyBindingsPath();
+    if (!fs.existsSync(f)) return 0;
+    const o = JSON.parse(fs.readFileSync(f, 'utf8'));
+    const n = OPS.affinity.restoreBindings(o && o.bindings ? o.bindings : {});
+    if (n) info('SYS', `[亲和] 已恢复 ${n} 个 钱包→代理 粘性绑定(${CFG.PROXY_BINDINGS_FILE})；重启后同一钱包仍走同一出口`);
+    return n;
+  } catch (e) { warnOnce('SYS', `[亲和] 读取 ${CFG.PROXY_BINDINGS_FILE} 失败(忽略，将重新分配): ${formatError(e).slice(0, 100)}`, 60000); return 0; }
+}
+let bindingsSaveTimer = null;
+function scheduleSaveBindings() {
+  if (bindingsSaveTimer || !OPS.affinity) return;
+  bindingsSaveTimer = setTimeout(() => { bindingsSaveTimer = null; saveProxyBindings(); }, 1000);
+  if (typeof bindingsSaveTimer.unref === 'function') bindingsSaveTimer.unref();
+}
+function saveProxyBindings() {
+  if (!OPS.affinity) return;
+  try {
+    const f = proxyBindingsPath();
+    const tmp = f + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ updatedAt: new Date().toISOString(), bindings: OPS.affinity.exportBindings() }, null, 2));
+    fs.renameSync(tmp, f);
+  } catch (e) { warnOnce('SYS', `[亲和] 保存 ${CFG.PROXY_BINDINGS_FILE} 失败: ${formatError(e).slice(0, 100)}`, 60000); }
+}
+/** 代理↔RPC 同区亲和: 取该代理对应地域的 RPC 节点(避免代理地域与 RPC 地域错配)；没有匹配返回 null(沿用当前节点)。 */
+function affinityNodeFor(proxyId) {
+  if (!OPS.affinity || !nodePool.enabled) return null;
+  try {
+    const r = OPS.affinity.rpcFor(proxyId);
+    if (!r || !r.url) return null;
+    return nodePool.nodes.find(n => n.url === r.url) || null;
+  } catch (e) { return null; }
+}
+function applyProxyAffinity(inst, { bindNew = false } = {}) {
+  if (!inst || !OPS.affinity || !OPS.pool || !OPS.pool.size) return null;
+  let pid = inst.proxyId || OPS.affinity.proxyOf(inst.address);
+  if (!pid && bindNew) pid = OPS.affinity.bindWallet(inst.address);
+  if (!pid) return null;
+  if (inst.proxyId !== pid) { inst.proxyId = pid; scheduleSaveBindings(); }
+  const n = affinityNodeFor(pid);
+  if (n && inst.node !== n) {
+    bind(inst, n.provider, n);
+    info(inst.address, `[亲和] 钱包→代理 ${proxyLabelOf(pid)}; 同区 RPC 节点已绑定: ${String(n.url).replace('https://', '')}`);
+  }
+  return pid;
+}
+/** 把钱包迁移到新的干净代理(并同步切换同区 RPC)。返回新 proxyId 或 null。 */
+function migrateWalletProxy(inst, fromProxyId) {
+  if (!inst || !OPS.affinity || !OPS.pool || !OPS.pool.size) return null;
+  const np = OPS.affinity.rebindWallet(inst.address, { exclude: fromProxyId ? [fromProxyId] : [] });
+  inst.proxyId = np;
+  if (np) { applyProxyAffinity(inst); scheduleSaveBindings(); }
+  return np;
+}
+/** 启动时代理体检: 经每个代理向许可 API 同源主机:端口开 TCP 隧道(CONNECT/SOCKS，不发业务数据)。失败→冷却(不封禁)。 */
+async function healthCheckProxies() {
+  if (!CFG.PROXY_HEALTHCHECK || !OPS.pool || !OPS.pool.size || typeof V9OPS.probeProxyTunnel !== 'function') return null;
+  let host = 'fatris.fans', port = 443;
+  try { const u = new URL(CFG.PERMIT_API_BASE); host = u.hostname; port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80); } catch (e) { }
+  const list = OPS.pool.list().filter(p => !p.banned);
+  const timeoutMs = Math.max(1000, Number(CFG.PROXY_HEALTH_TIMEOUT_MS) || 8000);
+  const res = await Promise.all(list.map(async p => {
+    let r;
+    try { r = await V9OPS.probeProxyTunnel({ proxyUrl: p.url, host, port, timeoutMs }); } catch (e) { r = { ok: false, error: String(e && e.message || e) }; }
+    return { p, ok: !!(r && r.ok), latencyMs: r && r.latencyMs, error: r && r.error };
+  }));
+  const good = res.filter(x => x.ok), bad = res.filter(x => !x.ok);
+  info('SYS', `[代理体检] 经代理 CONNECT ${host}:${port} 隧道探测: 可用 ${good.length}/${res.length} 个代理${good.length ? ' (' + good.map(x => x.p.label + ' ' + x.latencyMs + 'ms').join(', ').slice(0, 200) + ')' : ''}`);
+  if (bad.length && good.length === 0) {
+    // 全部失败更像是探测目标(host:port)在该网络不可达，而不是代理全都坏了 → 不冷却，按正常流程继续
+    warn('SYS', `[代理体检] ${res.length} 个代理隧道探测全部失败(可能探测目标 ${host}:${port} 不可达)；不做冷却，继续按正常流程调度: ${bad.map(x => `${x.p.label}(${String(x.error || '').slice(0, 50)})`).join('; ').slice(0, 240)}`);
+  } else if (bad.length) {
+    const cool = Math.max(CFG.PROXY_COOLDOWN_MS, 60000);
+    for (const x of bad) { try { OPS.pool.markCooldown(x.p.id, cool); } catch (e) { } }
+    warn('SYS', `[代理体检] ${bad.length} 个代理隧道失败 → 冷却 ${Math.round(cool / 1000)}s 并暂停使用(不封禁；冷却到期自动恢复): ${bad.map(x => `${x.p.label}(${String(x.error || '').slice(0, 50)})`).join('; ').slice(0, 240)}`);
+  }
+  OPS.health = { at: Date.now(), host, port, ok: good.length, total: res.length };
+  return OPS.health;
+}
+
 // ---- 资源提醒: P × C vs W ----
 function activeSchedWallets() {
-  return instances.filter(i => i && !i.quarantined && !i.swept);
+  return instances.filter(i => i && i.canPlay && !i.quarantined && !i.swept);
 }
 function capacitySnapshot() {
   let proxies;
@@ -7557,6 +8374,7 @@ function permitGate(inst) {
   while (proxyId) {
     if (OPS.pool.tryAcquirePermit(proxyId)) {
       inst.proxyId = proxyId;
+      applyProxyAffinity(inst);   // 钱包→代理 粘性绑定(持久化) + 代理↔RPC 同区亲和
       return { allowed: true, proxyId, proxyUrl: OPS.pool.get(proxyId).url };
     }
     tried.push(proxyId);
@@ -7578,20 +8396,33 @@ function recordPermitEvidence(inst, ctx) {
   }
   const cls = V9OPS.classifyPermitError(ctx.error);
   OPS.attributor.record(Object.assign(base, { kind: cls.kind, status: cls.status, code: cls.code, detail: String(ctx.error && ctx.error.message || '').slice(0, 200) }));
+  if (cls.kind === V9OPS.OUTCOME.BUSINESS) {
+    // v1.13.0: 正常业务/竞态/本地校验结果(轮次变化、许可过期/不匹配、房间无效、已入场、会话过期、登录签名竞态…)
+    // —— 永远不是封禁证据：不冷却代理、不换代理、不累计钱包证据、不触发换钱包。
+    return;
+  }
   if (cls.kind === V9OPS.OUTCOME.NGINX_403) {
     if (OPS.pool) OPS.pool.markBanned(base.proxyId, 'nginx403');
     warn('SYS', `[归因] IP 封禁(高置信度): 代理 ${proxyLabelOf(base.proxyId)} 返回 nginx 裸 403 → 标记 banned 并停用；受影响钱包迁移到新代理`);
-  } else if (cls.kind === V9OPS.OUTCOME.CAPTCHA_REQUIRED) {
+    migrateWalletProxy(inst, base.proxyId);
+  } else if (cls.kind === V9OPS.OUTCOME.CAPTCHA_REQUIRED || cls.kind === V9OPS.OUTCOME.CAPTCHA_FAILED) {
     if (OPS.pool) OPS.pool.onCaptcha(base.proxyId);
-    warnOnce('SYS', `[归因] CAPTCHA_REQUIRED → IP 级频控信号: 代理 ${proxyLabelOf(base.proxyId)} 冷却 ${Math.round(CFG.PROXY_COOLDOWN_MS / 1000)}s 并轮换; 不判为钱包封禁, 不废弃钱包 (code=${cls.code || '-'})`, 30000);
+    warnOnce('SYS', `[归因] ${cls.kind === V9OPS.OUTCOME.CAPTCHA_REQUIRED ? 'CAPTCHA_REQUIRED' : 'CAPTCHA_FAILED'} → IP 级频控信号: 代理 ${proxyLabelOf(base.proxyId)} 冷却 ${Math.round(CFG.PROXY_COOLDOWN_MS / 1000)}s 并轮换; 不判为钱包封禁, 不废弃钱包 (code=${cls.code || '-'})`, 30000);
+    migrateWalletProxy(inst, base.proxyId);
+  } else if (cls.kind === V9OPS.OUTCOME.RATE_LIMITED) {
+    // v1.13.0: 429/限流 → IP 级限频(冷却 + 轮换代理)，绝不当作钱包证据
+    const cool = Math.max(CFG.PROXY_COOLDOWN_MS, 60000);
+    if (OPS.pool) OPS.pool.markCooldown(base.proxyId, cool);
+    warnOnce('SYS', `[归因] RATE_LIMITED(429/限流) → IP 级限频: 代理 ${proxyLabelOf(base.proxyId)} 冷却 ${Math.round(cool / 1000)}s 并轮换; 不判为钱包封禁 (code=${cls.code || '-'})`, 30000);
+    migrateWalletProxy(inst, base.proxyId);
   } else if (cls.kind === V9OPS.OUTCOME.NETWORK || cls.kind === V9OPS.OUTCOME.TRANSIENT) {
     if (OPS.pool) OPS.pool.onFailure(base.proxyId, cls.code || cls.kind);
-  } else if (cls.kind === V9OPS.OUTCOME.APP_ERROR) {
-    // 应用层拒绝(非 CAPTCHA / 非 nginx 裸 403): 不立即定罪。换一个干净代理复核:
+  } else if (cls.kind === V9OPS.OUTCOME.APP_ERROR || cls.kind === V9OPS.OUTCOME.WALLET_REJECTED) {
+    // 应用层拒绝 / 明确的"钱包被拒"类 code: 不立即定罪。换一个干净代理复核:
     //   换代理后恢复 → 支持 IP 侧问题(多钱包同代理失败+干净代理恢复)；多个干净代理仍被拒 → 钱包受限证据。
     if (OPS.pool && OPS.affinity) {
       const cur = base.proxyId;
-      const np = OPS.affinity.rebindWallet(inst.address, { exclude: [cur] });
+      const np = migrateWalletProxy(inst, cur);
       if (np) warnOnce(inst.address, `[归因] 应用层拒绝(code=${cls.code || cls.status || '-'}) → 换干净代理复核: ${proxyLabelOf(cur)} → ${proxyLabelOf(np)}`, 30000);
       else warnOnce(inst.address, `[归因] 应用层拒绝(code=${cls.code || cls.status || '-'})，暂无其它可用代理可复核(不据此判钱包封禁)`, 30000);
     }
@@ -7611,13 +8442,28 @@ function processAttribution() {
     if (OPS.pool && OPS.pool.get(v.proxyId) && !OPS.pool.get(v.proxyId).banned) OPS.pool.markBanned(v.proxyId, v.reason);
     warn('SYS', `[归因] IP 封禁/限频(高置信度) → 代理 ${proxyLabelOf(v.proxyId)} 标记 banned 并停用; 原因=${v.reason}; 证据=${JSON.stringify(v.evidence)}; 迁移 ${v.wallets.length} 个受影响钱包到新代理`);
     for (const w of v.wallets) {
-      OPS.affinity.releaseWallet(w);
       const it = instances.find(i => i && i.address.toLowerCase() === w);
-      const np = OPS.affinity.bindWallet(w, { exclude: [v.proxyId] });
-      if (it) it.proxyId = np;
-      if (it) info(it.address, np ? `[归因] 钱包已迁移到新代理 ${proxyLabelOf(np)}` : '[归因] 暂无可用干净代理，钱包排队等待');
+      if (it) {
+        const np = migrateWalletProxy(it, v.proxyId);
+        info(it.address, np ? `[归因] 钱包已迁移到新代理 ${proxyLabelOf(np)}` : '[归因] 暂无可用干净代理，钱包排队等待');
+      } else {
+        OPS.affinity.releaseWallet(w);
+        OPS.affinity.bindWallet(w, { exclude: [v.proxyId] });
+      }
     }
     reassessCapacity('proxy-banned');
+  }
+  for (const c of res.captchaCooldowns || []) {
+    const key = 'captcha|' + c.proxyId;
+    if (OPS.appliedVerdicts.has(key)) continue;
+    OPS.appliedVerdicts.add(key);
+    if (OPS.pool && OPS.pool.get(c.proxyId) && !OPS.pool.get(c.proxyId).banned) OPS.pool.onCaptcha(c.proxyId);
+  }
+  for (const c of res.rateLimitCooldowns || []) {
+    const key = 'rate_limit|' + c.proxyId;
+    if (OPS.appliedVerdicts.has(key)) continue;
+    OPS.appliedVerdicts.add(key);
+    if (OPS.pool && OPS.pool.get(c.proxyId) && !OPS.pool.get(c.proxyId).banned) OPS.pool.markCooldown(c.proxyId, Math.max(CFG.PROXY_COOLDOWN_MS, 60000));
   }
   for (const v of res.walletBans || []) {
     const key = V9OPS.verdictKey(v);
@@ -7644,10 +8490,23 @@ async function handleWalletBanVerdict(v) {
   const it = instances.find(i => i && i.address.toLowerCase() === v.wallet);
   warn('SYS', `[归因] 钱包封禁/受限(高置信度) → 钱包 ${v.wallet} 在 ${v.proxies.length} 个干净代理上被拒且其它钱包在同代理正常: 停用/观察旧钱包; 证据=${JSON.stringify(v.evidence)}`);
   if (it) {
+    // v1.13.0: 被封禁的钱包只标记为「不可进行游戏」(quarantined)，绝不删除记录/私钥；
+    // 标记后立即把该钱包剩余资金(先代币后 BNB，预留 gas)转回它的列表账户(资金账户/归集目标)，
+    // 钱包记录保持 STATUS=quarantined，次日不会被重新注资/重新调度。
     it.quarantined = true; it.quarantinedAt = Date.now(); it.quarantineReason = v.reason;
     if (OPS.affinity) OPS.affinity.releaseWallet(v.wallet);
+    if (it.conf) { it.conf.STATUS = 'quarantined'; it.conf.QUARANTINE_REASON = v.reason; }
     markWalletRecord(v.wallet, { STATUS: 'quarantined', QUARANTINE_REASON: v.reason, QUARANTINED_AT: new Date().toISOString() });
-    info(it.address, '[归因] 旧钱包已停用并标记 quarantined(保留私钥与资产，待人工处理)');
+    info(it.address, '[归因] 旧钱包已停用并标记 quarantined(不可进行游戏；保留私钥与记录、不删除)；把资金转回列表账户');
+    try {
+      const sr = await sweepAllWallets({ trigger: 'wallet-quarantined', only: [v.wallet], keepStatus: true });
+      const rr = sr && Array.isArray(sr.results) ? sr.results[0] : null;
+      if (rr && rr.ok) {
+        info(it.address, `[归因] 受限钱包资金已转回列表账户 ${rr.target}: ${(rr.swept || []).map(x => x.asset).join(',') || '无余额'}; 钱包保持 quarantined(不可进行游戏)`);
+      } else {
+        warn('SYS', `[归因] 受限钱包 ${v.wallet} 资金转回未完成(${rr ? rr.status + (rr.error ? ': ' + rr.error : '') : (sr && sr.reason) || 'no-result'})；记录保持 quarantined，将在下次日终归集/手动 core.js sweep 时重试`);
+      }
+    } catch (e) { warn('SYS', '[归因] 受限钱包资金转回异常: ' + formatError(e)); }
   }
   if (CFG.WALLET_AUTO_CREATE) {
     try { await createAndFundWorkingWallet({ reason: 'wallet-banned', replaced: v.wallet }); }
@@ -7668,9 +8527,13 @@ async function acquirePermitViaOps(inst, { profile = 'v9', room, expectedRound, 
   if (!gate.allowed) return { ok: false, queued: true, reason: gate.reason };
   const t0 = Date.now();
   try {
+    const proxyObj = gate.proxyId && OPS.pool ? OPS.pool.get(gate.proxyId) : null;
+    // v1.13.0: 把代理对象(含 id/label/url)交给 V9 引擎 —— 浏览器(受管 Chrome)与 Node 传输都经同一代理出口；
+    // 默认不再允许回退直连(旧版 proxyUrl-only 会在浏览器路径上悄悄跳过代理直接用本机 IP)。
     const raw = await V9ENGINE.acquirePermit({
       profile, address: inst.address, privateKey: inst.pk, room, expectedRound: String(expectedRound),
-      proxyUrl: gate.proxyUrl || undefined, proxyStrict: CFG.PROXY_STRICT, proxyFallbackDirect: CFG.PROXY_FALLBACK_DIRECT,
+      proxy: proxyObj ? { id: gate.proxyId, url: proxyObj.url, label: proxyObj.label } : null,
+      proxyStrict: CFG.PROXY_STRICT, proxyFallbackDirect: CFG.PROXY_FALLBACK_DIRECT === true,
     });
     recordPermitEvidence(inst, { proxyId: gate.proxyId, channel: profile, ok: true, latencyMs: Date.now() - t0 });
     return { ok: true, permit: raw && raw.permit, signature: raw && raw.signature, proxyId: gate.proxyId };
@@ -7682,9 +8545,19 @@ async function acquirePermitViaOps(inst, { profile = 'v9', room, expectedRound, 
 
 /** 由 wallets.json 记录构造运行时实例（主循环与自动创建的新钱包共用）。 */
 function buildInstance(w) {
+  // v1.13.0 (2.txt): 钱包角色 —— 列表账号(资金账户)只出资不参与游戏；游戏钱包(脚本生成)才入场
+  const role = walletRoleOf(w);
+  const st = String(w.STATUS || '').toLowerCase();
   const inst = {
     conf: w, pk: w.pk, address: w.wallet.address, wallet: null, provider: null, queue: null, usdt: null,
     referrer: w.REFERRER,
+    role, canPlay: role === 'game',
+    fundedBy: String(w.FUNDED_BY || w.SOURCE || '').trim() || null,
+    // 日终归集后(STATUS=swept/empty)的游戏钱包，在次日重新注资前不参与入场；隔离(quarantined)的钱包重启后也不再入场
+    swept: role === 'game' && (st === 'swept' || st === 'empty'),
+    quarantined: st === 'quarantined',
+    quarantinedAt: st === 'quarantined' ? (Date.parse(w.QUARANTINED_AT || '') || Date.now()) : 0,
+    quarantineReason: st === 'quarantined' ? (w.QUARANTINE_REASON || null) : null,
     min: num(w.SNIPE_MIN_COUNT, CFG.SNIPE_MIN_COUNT),
     max: num(w.SNIPE_MAX_COUNT, CFG.SNIPE_MAX_COUNT),
     delayMs: num(w.SNIPE_DELAY_MS, CFG.SNIPE_DELAY_MS),
@@ -7699,19 +8572,24 @@ function buildInstance(w) {
 }
 
 /**
- * 自动创建/派生新钱包: 本地生成私钥 → 加密登记 wallets.json(来源母账户/列表账户) →
- * 从母账户下发最小运营资金(少量 BNB gas + 必要 USDT 门票额度) → 进入调度。
+ * 自动创建并添加游戏钱包: 本地生成私钥 → 加密登记 wallets.json(ROLE=game, 记录出资的资金账户 FUNDED_BY/SOURCE) →
+ * 由资金账户(列表账号)下发最小运营资金(少量 BNB gas + 必要 USDT 门票 [+ FTS]) → 进入调度。
+ * 列表账号只出资；游戏钱包每天打完归集回资金账户，次日由资金账户重新注资。
  */
 async function createAndFundWorkingWallet({ reason = 'auto', replaced = null } = {}) {
   if (DRY_RUN) { info('SYS', `[新钱包] DRY-RUN: 跳过创建(${reason})`); return null; }
-  const parentAddr = String(CFG.WALLET_PARENT_ACCOUNT || '').trim();
-  if (!/^0x[a-fA-F0-9]{40}$/.test(parentAddr)) { warn('SYS', '[新钱包] 未配置 WALLET_PARENT_ACCOUNT(母账户/列表账户)，无法自动创建并下发'); return null; }
-  const parentInst = instances.find(i => i && i.address.toLowerCase() === parentAddr.toLowerCase() && !i.quarantined);
-  if (!parentInst) { warn('SYS', `[新钱包] 母账户 ${parentAddr} 不在当前已加载钱包列表中，无法下发资金`); return null; }
+  const cfgParent = String(CFG.WALLET_PARENT_ACCOUNT || '').trim();
+  // v1.13.0 (2.txt): 游戏钱包的资金只能来自资金账户(列表账号)；资金账户本身永不入场
+  const funderInst = await pickFunderInstance();
+  if (!funderInst) {
+    warn('SYS', `[新钱包] 未找到可用的资金账户(列表账号)${/^0x[a-fA-F0-9]{40}$/.test(cfgParent) && cfgParent ? '（WALLET_PARENT_ACCOUNT=' + cfgParent + ' 不在当前钱包列表中）' : ''}，无法创建并下发游戏钱包；请先在 wallets.json/向导添加列表账号`);
+    return null;
+  }
   const wl = ethers.Wallet.createRandom();
   const rec = {
-    PRIVATE_KEY: wl.privateKey.replace(/^0x/, ''), ADDRESS: wl.address, REFERRER: parentInst.referrer || ZERO_ADDR,
-    SOURCE: parentInst.address, ORIGIN: 'auto-created', MANAGED: true, CREATED_AT: new Date().toISOString(),
+    PRIVATE_KEY: wl.privateKey.replace(/^0x/, ''), ADDRESS: wl.address, REFERRER: funderInst.referrer || ZERO_ADDR,
+    ROLE: 'game', SOURCE: funderInst.address, FUNDED_BY: funderInst.address,
+    ORIGIN: 'auto-created', MANAGED: true, CREATED_AT: new Date().toISOString(),
     REASON: String(reason).slice(0, 80), STATUS: 'active',
   };
   if (replaced) rec.REPLACED = replaced;
@@ -7720,18 +8598,23 @@ async function createAndFundWorkingWallet({ reason = 'auto', replaced = null } =
   r.plain.wallets.push(rec);
   writeWalletsPlain(r.plain, { quiet: true });
   OPS.pkByAddr.set(wl.address.toLowerCase(), wl.privateKey);
-  ok('SYS', `[新钱包] 已创建并加密登记: ${wl.address} (来源母账户 ${parentInst.address}; 原因 ${reason}); 私钥不落日志`);
+  ok('SYS', `[新钱包] 已创建并加密登记: ${wl.address} (来源资金账户 ${funderInst.address}; 原因 ${reason}); 私钥不落日志`);
   if (CFG.WALLET_AUTO_FUND) {
     try {
       const bnb = ethers.parseEther(String(CFG.WALLET_FUND_BNB));
       if (bnb > 0n) {
-        const r1 = await sendTxResult(parentInst, { label: `[新钱包] 下发 gas ${CFG.WALLET_FUND_BNB} BNB → ${wl.address.slice(0, 10)}…`, native: true, to: wl.address, value: bnb });
+        const r1 = await sendTxResult(funderInst, { label: `[新钱包] 下发 gas ${CFG.WALLET_FUND_BNB} BNB → ${wl.address.slice(0, 10)}…`, native: true, to: wl.address, value: bnb });
         if (r1.ok) ok('SYS', `[新钱包] 已下发最小运营 BNB gas: ${CFG.WALLET_FUND_BNB} BNB`); else warn('SYS', `[新钱包] 下发 gas 失败: ${r1.failure || 'unknown'}`);
       }
       const usdt = ethers.parseUnits(String(CFG.WALLET_FUND_USDT), 18);
       if (usdt > 0n) {
-        const r2 = await sendTxResult(parentInst, { label: `[新钱包] 下发门票额度 ${CFG.WALLET_FUND_USDT} USDT → ${wl.address.slice(0, 10)}…`, contract: parentInst.usdt, method: 'transfer', args: [wl.address, usdt] });
+        const r2 = await sendTxResult(funderInst, { label: `[新钱包] 下发门票额度 ${CFG.WALLET_FUND_USDT} USDT → ${wl.address.slice(0, 10)}…`, contract: funderInst.usdt, method: 'transfer', args: [wl.address, usdt] });
         if (r2.ok) ok('SYS', `[新钱包] 已下发必要门票资金: ${CFG.WALLET_FUND_USDT} USDT`); else warn('SYS', `[新钱包] 下发 USDT 失败: ${r2.failure || 'unknown'}`);
+      }
+      const ftsFund = Number(CFG.WALLET_FUND_FTS) > 0 ? ethers.parseUnits(String(CFG.WALLET_FUND_FTS), 18) : 0n;
+      if (ftsFund > 0n) {
+        const r3 = await sendTxResult(funderInst, { label: `[新钱包] 下发 FTS 门票额度 ${CFG.WALLET_FUND_FTS} FTS → ${wl.address.slice(0, 10)}…`, contract: funderInst.ftsToken, method: 'transfer', args: [wl.address, ftsFund] });
+        if (r3.ok) ok('SYS', `[新钱包] 已下发 FTS 门票资金: ${CFG.WALLET_FUND_FTS} FTS`); else warn('SYS', `[新钱包] 下发 FTS 失败: ${r3.failure || 'unknown'}`);
       }
     } catch (e) { warn('SYS', '[新钱包] 下发运营资金异常: ' + formatError(e)); }
   }
@@ -7740,6 +8623,7 @@ async function createAndFundWorkingWallet({ reason = 'auto', replaced = null } =
   instances.push(inst);
   const np = OPS.affinity ? OPS.affinity.bindWallet(wl.address) : null;
   inst.proxyId = np;
+  applyProxyAffinity(inst);
   startGapFixer(inst);
   claimLoop(inst); if (CFG.FSTAR_ENABLED) fstarClaimLoop(inst); if (CFG.MINER_ENABLED) minerLoop(inst); if (CFG.MINING_CLAIM) miningClaimLoop(inst);
   ok(inst.address, `[新钱包] 已进入调度${np ? ' → 代理 ' + proxyLabelOf(np) : ''}`);
@@ -7771,7 +8655,13 @@ function isManagedWorkingWallet(w, protectedSet) {
   const addr = String(w.ADDRESS).toLowerCase();
   if (protectedSet && protectedSet.has(addr)) return false;
   if (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main' || w.PROTECTED === true) return false;
-  return w.MANAGED === true || w.ORIGIN === 'auto-created' || w.SWEEPABLE === true;
+  // 游戏钱包(脚本生成并添加)都归集；用户添加的列表账号(资金账户)永不归集
+  return w.MANAGED === true || w.ORIGIN === 'auto-created' || w.SWEEPABLE === true || w.ROLE === 'game';
+}
+/** 归集目标: SWEEP_ACCOUNT(全局指定) → 该游戏钱包的出资账户(FUNDED_BY/SOURCE) → WALLET_PARENT_ACCOUNT(母账户) */
+function sweepTargetFor(w) {
+  const pick = a => { const s = String(a || '').trim(); return /^0x[a-fA-F0-9]{40}$/.test(s) ? ethers.getAddress(s.toLowerCase()) : ''; };
+  return pick(CFG.SWEEP_ACCOUNT) || pick(w && (w.FUNDED_BY || w.SOURCE)) || pick(CFG.WALLET_PARENT_ACCOUNT) || '';
 }
 function makeSweepChain() {
   const erc20 = new ethers.Interface(FSTAR_ERC20_ABI);
@@ -7824,21 +8714,80 @@ function makeSweepChain() {
   };
 }
 
-/** 日终归集: 把脚本创建/轮换出的工作钱包剩余资产转回指定列表账户/母账户（先代币，后 BNB，预留 gas）。 */
-async function sweepAllWallets({ trigger = 'manual' } = {}) {
+/**
+ * v1.13.0 归集前 gas 预补: 游戏钱包还持有代币(USDT/FTS/FSTAR)但 BNB 不够付「代币归集 + 最后 BNB 归集」的 gas 时，
+ * 由归集目标(列表账户/资金账户；需在本机钱包列表里有私钥)先补一小笔 BNB —— 只补到 1.5×所需 gas(多出的部分会随 BNB 归集一起回到列表账户)，
+ * 避免代币因为没 gas 卡在游戏钱包里转不回列表账户。
+ */
+async function topUpSweepGas(chain, walletAddr, targetAddr, tokens, bufferPct, dustMap) {
+  let gasPrice = 0n;
+  try { gasPrice = BigInt(await chain.getGasPrice()); } catch (e) { return { ok: false, reason: 'gasprice' }; }
+  if (gasPrice <= 0n) return { ok: false, reason: 'gasprice' };
+  const buf = BigInt(bufferPct || 130);
+  let tokenCount = 0;
+  for (const t of tokens) {
+    let bal = 0n;
+    try { bal = BigInt(await chain.getTokenBalance(t, walletAddr)); } catch (e) { continue; }
+    const dust = dustMap[t] || 0n;
+    if (bal > 0n && !(dust > 0n && bal <= dust)) tokenCount++;
+  }
+  if (!tokenCount) return { ok: true, topped: false };
+  let native = 0n;
+  try { native = BigInt(await chain.getNativeBalance(walletAddr)); } catch (e) { return { ok: false, reason: 'balance' }; }
+  // 预留: 每个代币 65000 gas + 最后原生 BNB 转账 21000 gas，各按 bufferPct 上浮
+  const need = ((65000n * BigInt(tokenCount) + 21000n) * gasPrice * buf) / 100n;
+  if (native >= need) return { ok: true, topped: false };
+  const short = need + need / 2n - native;   // 补到 1.5×need
+  if (short <= 0n) return { ok: true, topped: false };
+  const tLow = String(targetAddr).toLowerCase();
+  const funderInst = instances.find(i => i && i.address.toLowerCase() === tLow);
+  if (!funderInst && !OPS.pkByAddr.has(tLow)) {
+    warnOnce('SYS', `[归集] ${walletAddr} 有代币但 BNB 不够付归集 gas(差 ${ethers.formatEther(short)} BNB)，归集目标 ${targetAddr} 不在本机钱包列表中，无法预补 gas`, 300000);
+    return { ok: false, reason: 'no-funder-key' };
+  }
+  try {
+    if (funderInst) {
+      // 运行模式: 走资金账户实例的 nonce 锁/预检/确认流程(与它给游戏钱包下发资金同一套)
+      const r = await sendTxResult(funderInst, { label: `[归集] 预补 gas ${ethers.formatEther(short)} BNB → ${walletAddr.slice(0, 10)}… (游戏钱包有代币但缺归集 gas)`, native: true, to: walletAddr, value: short });
+      if (!r.ok) throw new Error(r.failure || 'send-failed');
+    } else {
+      const hash = await chain.sendNative({ from: targetAddr, to: walletAddr, value: short, gasLimit: 21000n });
+      const rc = await chain.waitReceipt(hash);
+      if (!rc || Number(rc.status) !== 1) throw new Error('预补 gas 交易未成功: ' + hash);
+    }
+    info('SYS', `[归集] 预补 gas: 列表账户 ${targetAddr} → 游戏钱包 ${walletAddr} ${ethers.formatEther(short)} BNB (钱包有 ${tokenCount} 种代币但 BNB 不够付归集 gas，先补足以保证代币能转回列表账户；多余部分随 BNB 归集回到列表账户)`);
+    return { ok: true, topped: true, amount: short };
+  } catch (e) {
+    warn('SYS', `[归集] 预补 gas 失败(${walletAddr}): ${formatError(e).slice(0, 140)}；仍尝试归集`);
+    return { ok: false, reason: 'send-failed' };
+  }
+}
+
+/**
+ * 日终归集: 把脚本创建/轮换出的游戏钱包剩余资产全部转回列表账户（先代币，后 BNB，预留 gas）。
+ * v1.13.0: 每个游戏钱包的目标 = SWEEP_ACCOUNT(全局指定) → 它自己的出资账户(FUNDED_BY/SOURCE) → WALLET_PARENT_ACCOUNT。
+ *   only: 只归集指定地址(如被封禁的 quarantined 钱包)；keepStatus: 不把记录改成 swept/empty(quarantined 记录始终保留隔离状态)。
+ *   归集前若钱包有代币但 BNB 不够付归集 gas，会先由列表账户预补少量 gas，保证代币能转回。
+ */
+async function sweepAllWallets({ trigger = 'manual', only = null, keepStatus = false } = {}) {
   if (!V9OPS || typeof V9OPS.runWalletSweep !== 'function') { warn('SYS', '[归集] 归集模块未加载，放弃'); return { ok: false, results: [], reason: 'ops-missing' }; }
-  const target = String(CFG.SWEEP_ACCOUNT || CFG.WALLET_PARENT_ACCOUNT || '').trim();
-  if (!/^0x[a-fA-F0-9]{40}$/.test(target)) { warn('SYS', '[归集] 未配置 SWEEP_ACCOUNT(归集目标: 列表账户/母账户地址)，已放弃归集'); return { ok: false, results: [], reason: 'no-target' }; }
   let plain;
   try { plain = readWalletsPlain().plain; } catch (e) { warn('SYS', '[归集] 读取 wallets.json 失败: ' + e.message); return { ok: false, results: [], reason: 'wallets-unreadable' }; }
   const all = plain.wallets || [];
-  const protectedAddrs = [target, CFG.WALLET_PARENT_ACCOUNT, ...(CFG.SWEEP_WHITELIST || [])].filter(a => /^0x[a-fA-F0-9]{40}$/.test(String(a || '')));
+  const onlySet = Array.isArray(only) && only.length ? new Set(only.map(a => String(a || '').toLowerCase())) : null;
+  const globalTarget = /^0x[a-fA-F0-9]{40}$/.test(String(CFG.SWEEP_ACCOUNT || '').trim()) ? ethers.getAddress(String(CFG.SWEEP_ACCOUNT).trim().toLowerCase()) : '';
+  // 受保护账户 = 归集目标 + 母账户 + 白名单 + 所有列表/资金账户(钱包记录里非游戏钱包的都是资金账户，其资产永不被归集)
+  const protectedAddrs = [globalTarget, CFG.SWEEP_ACCOUNT, CFG.WALLET_PARENT_ACCOUNT, ...(CFG.SWEEP_WHITELIST || [])].filter(a => /^0x[a-fA-F0-9]{40}$/.test(String(a || '')));
   const protSet = new Set(protectedAddrs.map(a => a.toLowerCase()));
   for (const w of all) if (w && (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main' || w.PROTECTED === true)) protSet.add(String(w.ADDRESS || '').toLowerCase());
+  for (const w of all) if (w && !isGameWalletRecord(w) && /^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || ''))) protSet.add(String(w.ADDRESS).toLowerCase());
   const whitelist = (CFG.SWEEP_WHITELIST || []).map(String).filter(Boolean);
-  const working = all.filter(w => isManagedWorkingWallet(w, protSet));
-  info('SYS', `[归集] 触发=${trigger} 目标=${target} 工作钱包=${working.length} 个; 受保护账户(列表/母账户/主账户)=${protSet.size} 个: 其资产永不被归集`);
+  const working = all.filter(w => isManagedWorkingWallet(w, protSet) && (!onlySet || onlySet.has(String(w.ADDRESS || '').toLowerCase())));
+  const targets = [...new Set(working.map(w => sweepTargetFor(w)).filter(Boolean))];
+  const targetDesc = targets.length === 1 ? targets[0] : (targets.length > 1 ? `各游戏钱包的出资账户(${targets.length} 个)` : (globalTarget || String(CFG.WALLET_PARENT_ACCOUNT || '').trim() || '(未配置)'));
+  info('SYS', `[归集] 触发=${trigger} 目标=${targetDesc} 工作钱包=${working.length} 个; 受保护账户(列表/母账户/主账户)=${protSet.size} 个: 其资产永不被归集`);
   if (!working.length) return { ok: true, results: [] };
+  if (!targets.length) { warn('SYS', '[归集] 未配置 SWEEP_ACCOUNT / WALLET_PARENT_ACCOUNT，且游戏钱包记录里没有出资账户(FUNDED_BY/SOURCE)，已放弃归集'); return { ok: false, results: [], reason: 'no-target' }; }
   for (const w of all) if (w && /^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || '')) && /^(0x)?[0-9a-fA-F]{64}$/.test(String(w.PRIVATE_KEY || ''))) {
     OPS.pkByAddr.set(String(w.ADDRESS).toLowerCase(), String(w.PRIVATE_KEY).startsWith('0x') ? w.PRIVATE_KEY : '0x' + w.PRIVATE_KEY);
   }
@@ -7848,15 +8797,23 @@ async function sweepAllWallets({ trigger = 'manual' } = {}) {
   const results = [];
   for (const w of working) {
     const addr = ethers.getAddress(String(w.ADDRESS).toLowerCase());
-    const safety = V9OPS.sweepSafety({ wallet: addr, target, whitelist, protectedAddresses: [...protSet] });
+    const target = sweepTargetFor(w);
+    if (!target) { warn('SYS', `[归集] ${addr} 没有归集目标(未配置 SWEEP_ACCOUNT/WALLET_PARENT_ACCOUNT 且无 FUNDED_BY/SOURCE)，跳过`); results.push({ address: addr, ok: false, status: 'no-target' }); continue; }
+    // 每个钱包的归集白名单: 全局白名单(若非空) + 它自己的出资账户(来自 wallets.json 的受保护资金账户)
+    const funder = String(w.FUNDED_BY || w.SOURCE || '').trim();
+    const wl = (whitelist.length && /^0x[a-fA-F0-9]{40}$/.test(funder) && target.toLowerCase() === funder.toLowerCase() && !whitelist.some(x => String(x).toLowerCase() === funder.toLowerCase())) ? [...whitelist, funder] : whitelist;
+    const safety = V9OPS.sweepSafety({ wallet: addr, target, whitelist: wl, protectedAddresses: [...protSet] });
     if (!safety.ok) { warn('SYS', `[归集] 拒绝 ${addr}: ${safety.code} ${safety.message || ''}`); results.push({ address: addr, ok: false, status: 'refused', reason: safety.code }); continue; }
     if (!OPS.pkByAddr.has(addr.toLowerCase())) { warn('SYS', `[归集] 缺少 ${addr} 的私钥，跳过`); results.push({ address: addr, ok: false, status: 'no-key' }); continue; }
+    // v1.13.0: 归集前 gas 预补 — 钱包还有代币但 BNB 不够付归集 gas 时，先由列表账户补一小笔 gas，保证代币能转回(不留在游戏钱包里)
+    try { await topUpSweepGas(chain, addr, target, CFG.SWEEP_TOKENS.map(s => String(s).toUpperCase()), CFG.SWEEP_GAS_RESERVE_PCT, dust); }
+    catch (e) { warnOnce('SYS', `[归集] 预补 gas 检查异常: ${formatError(e).slice(0, 120)}`, 60000); }
     let res;
     try {
       res = await V9OPS.runWalletSweep({
         wallet: addr, target, chain,
         tokens: CFG.SWEEP_TOKENS.map(s => String(s).toUpperCase()),
-        whitelist, protectedAddresses: [...protSet], dustWei: dust, nativeDustWei: nativeDust,
+        whitelist: wl, protectedAddresses: [...protSet], dustWei: dust, nativeDustWei: nativeDust,
         bufferPct: CFG.SWEEP_GAS_RESERVE_PCT,
         onEvent: (ev, d) => {
           if (ev === 'swept') info(addr, `[归集] ${d.asset} 已归集 ${d.amount} → ${target} tx=${d.hash}`);
@@ -7866,13 +8823,30 @@ async function sweepAllWallets({ trigger = 'manual' } = {}) {
         },
       });
     } catch (e) { res = { ok: false, status: 'failed', error: String(e && e.message || e), swept: [], skipped: [] }; }
-    results.push({ address: addr, ok: res.ok, status: res.status, swept: res.swept || [], skipped: res.skipped || [], error: res.error || res.reason || null });
+    results.push({ address: addr, ok: res.ok, status: res.status, swept: res.swept || [], skipped: res.skipped || [], error: res.error || res.reason || null, target });
     if (res.ok) {
       const rec = all.find(x => String(x.ADDRESS || '').toLowerCase() === addr.toLowerCase());
-      if (rec) { rec.STATUS = res.status === 'swept' ? 'swept' : 'empty'; rec.SWEPT_AT = new Date().toISOString(); rec.SWEPT_TRIGGER = trigger; rec.SWEPT_TARGET = target; }
       const inst = instances.find(i => i && i.address.toLowerCase() === addr.toLowerCase());
-      if (inst) { inst.swept = true; if (OPS.affinity) OPS.affinity.releaseWallet(addr); }
-      ok(addr, `[归集] 完成: ${res.status} 归集 ${(res.swept || []).length} 笔[${(res.swept || []).map(x => x.asset).join(',') || '-'}], 跳过 ${(res.skipped || []).length} 项; 钱包标记 ${res.status === 'swept' ? '已归集(swept)' : '空(empty)'} 待回收`);
+      // 已隔离(quarantined)的钱包: 资金照常转回列表账户，但记录保持 STATUS=quarantined(不可进行游戏、次日不会被重新注资)
+      const quarantined = keepStatus || (rec && String(rec.STATUS || '').toLowerCase() === 'quarantined') || !!(inst && inst.quarantined);
+      const sweptAt = new Date().toISOString();
+      if (rec) {
+        if (!quarantined) rec.STATUS = res.status === 'swept' ? 'swept' : 'empty';
+        rec.SWEPT_AT = sweptAt; rec.SWEPT_TRIGGER = trigger; rec.SWEPT_TARGET = target;
+        if (quarantined) rec.QUARANTINE_SWEEP_AT = sweptAt;
+      }
+      if (inst) {
+        if (quarantined) {
+          if (inst.conf) { inst.conf.STATUS = 'quarantined'; inst.conf.SWEPT_AT = sweptAt; }
+        } else {
+          inst.swept = true;
+          if (inst.conf) inst.conf.STATUS = rec ? rec.STATUS : inst.conf.STATUS;
+        }
+        if (OPS.affinity) { OPS.affinity.releaseWallet(addr); scheduleSaveBindings(); }
+      }
+      const desc = `${res.status} 归集 ${(res.swept || []).length} 笔[${(res.swept || []).map(x => x.asset).join(',') || '-'}], 跳过 ${(res.skipped || []).length} 项`;
+      if (quarantined) ok(addr, `[归集] 完成: ${desc}; 钱包保持 已隔离(quarantined，不可进行游戏)，资金已转回列表账户 ${target}`);
+      else ok(addr, `[归集] 完成: ${desc}; 钱包标记 ${res.status === 'swept' ? '已归集(swept)' : '空(empty)'} 待回收`);
     } else {
       warn(addr, `[归集] 失败: ${res.status} ${res.error || res.reason || ''}`);
     }
@@ -7881,7 +8855,113 @@ async function sweepAllWallets({ trigger = 'manual' } = {}) {
   reassessCapacity('wallet-swept');
   const total = results.filter(r => r.ok).reduce((n, r) => n + (r.swept ? r.swept.length : 0), 0);
   ok('SYS', `[归集] 结束(触发=${trigger}): ${results.filter(r => r.ok).length}/${results.length} 个钱包成功, 共 ${total} 笔归集(先代币后 BNB, 已预留 gas)`);
-  return { ok: results.every(r => r.ok), results, target, trigger };
+  return { ok: results.every(r => r.ok), results, target: targets.length === 1 ? targets[0] : targets, trigger };
+}
+
+/** 归集(swept)→次日重新注资 后: 重新绑定代理出口并持久化 */
+function refreshInstanceScheduling(inst) {
+  if (!inst) return;
+  if (OPS.affinity && OPS.pool && OPS.pool.size) {
+    inst.proxyId = OPS.affinity.bindWallet(inst.address);
+    applyProxyAffinity(inst);
+  }
+  scheduleSaveBindings();
+}
+
+/**
+ * v1.13.0 (2.txt): 次日重新注资 —— 昨日日终归集的游戏钱包(STATUS=swept/empty)在 GAME_WALLET_FUND_TIME(默认 08:50 UTC+8)
+ * 由出资的列表账户重新下发 BNB gas + USDT 门票(+ FTS)，随后重新进入调度参与当天游戏。
+ * 判定基于记录本身(SWEPT_AT 的 UTC+8 日期 < 今天 且 当前时间 >= 注资时间)：重启/错过整点也不会漏。
+ */
+async function reactivateSweptGameWallets({ trigger = 'schedule', force = false } = {}) {
+  if (DRY_RUN) return { ok: true, reactivated: 0, results: [], remaining: 0 };
+  const nowMs = Date.now();
+  const todayCst = cstDayKey(nowMs);
+  if (!force && cstHHMM(nowMs) < String(CFG.GAME_WALLET_FUND_TIME || '08:50')) return { ok: true, reactivated: 0, remaining: 0, skipped: 'not-yet' };
+  let plain;
+  try { plain = readWalletsPlain().plain; } catch (e) { warn('SYS', '[回收注资] 读取 wallets.json 失败: ' + e.message); return { ok: false, reactivated: 0, remaining: 1, reason: 'wallets-unreadable' }; }
+  const all = plain.wallets || [];
+  const pending = all.filter(w => {
+    if (!isGameWalletRecord(w) || w.PROTECTED === true || w.ROLE === 'list') return false;
+    const st = String(w.STATUS || '').toLowerCase();
+    if (st !== 'swept' && st !== 'empty') return false;
+    const sweptDay = w.SWEPT_AT ? cstDayKey(Date.parse(w.SWEPT_AT)) : '';
+    if (sweptDay && sweptDay >= todayCst) return false;   // 今天刚归集 → 明天再注资
+    return true;
+  });
+  if (!pending.length) return { ok: true, reactivated: 0, remaining: 0 };
+  info('SYS', `[回收注资] 触发=${trigger}: 昨日已归集的游戏钱包 ${pending.length} 个 → 由资金账户(列表账号)重新注资(BNB gas + USDT 门票${Number(CFG.WALLET_FUND_FTS) > 0 ? ' + FTS' : ''})，重新进入今日调度`);
+  const results = [];
+  let reactivated = 0;
+  for (const w of pending) {
+    const addr = ethers.getAddress(String(w.ADDRESS).toLowerCase());
+    const inst = instances.find(i => i && i.address.toLowerCase() === addr.toLowerCase());
+    if (!inst) { warn('SYS', `[回收注资] ${addr} 不在当前实例列表中，跳过`); results.push({ address: addr, ok: false, reason: 'no-instance' }); continue; }
+    if (inst.quarantined) continue;
+    if (!CFG.WALLET_AUTO_FUND) {
+      // 没有自动下发资金: 仅把钱包状态恢复为 active(资金由用户自己转)
+      w.STATUS = 'active'; w.REACTIVATED_AT = new Date().toISOString();
+      if (inst.conf) inst.conf.STATUS = 'active';
+      inst.swept = false; inst.nonce = null; inst.bnbCache = null;
+      refreshInstanceScheduling(inst);
+      reactivated++; results.push({ address: addr, ok: true });
+      continue;
+    }
+    let funder = null;
+    try { funder = await resolveFunderFor(inst); } catch (e) { funder = null; }
+    if (!funder) { warn('SYS', `[回收注资] ${addr} 没有可用资金账户(列表账号)，无法重新注资，保持 swept 状态`); results.push({ address: addr, ok: false, reason: 'no-funder' }); continue; }
+    const shortAddr = addr.slice(0, 10) + '…';
+    let okAll = true;
+    // v1.13.0: 重试时先看钱包现有余额 —— 上次部分成功(如 gas 已到、门票失败)时只补缺的那项，不重复下发(多发也只会多一笔转账，资金不会丢)
+    const readBal = async fn => { try { return BigInt(await mgr.rpc(fn, null, inst.node)); } catch (e) { return null; } };
+    const bnb = ethers.parseEther(String(CFG.WALLET_FUND_BNB));
+    if (bnb > 0n) {
+      const curBnb = await readBal(p => p.getBalance(addr));
+      if (curBnb !== null && curBnb >= bnb) {
+        info(addr, `[回收注资] 钱包已有 ${ethers.formatEther(curBnb)} BNB(≥ ${CFG.WALLET_FUND_BNB})，跳过重复下发 gas`);
+      } else {
+        const r = await sendTxResult(funder, { label: `[回收注资] 重新下发 gas ${CFG.WALLET_FUND_BNB} BNB → ${shortAddr}`, native: true, to: addr, value: bnb });
+        if (!r.ok) { okAll = false; warn(addr, `[回收注资] 下发 gas 失败(${r.failure || 'unknown'})，保持 swept 状态，下次重试`); }
+      }
+    }
+    if (okAll) {
+      const usdt = ethers.parseUnits(String(CFG.WALLET_FUND_USDT), 18);
+      if (usdt > 0n) {
+        const curUsdt = await readBal(p => usdtOf(p).balanceOf(addr));
+        if (curUsdt !== null && curUsdt >= usdt) {
+          info(addr, `[回收注资] 钱包已有 ${ethers.formatUnits(curUsdt, 18)} USDT(≥ ${CFG.WALLET_FUND_USDT})，跳过重复下发门票`);
+        } else {
+          const r = await sendTxResult(funder, { label: `[回收注资] 重新下发门票 ${CFG.WALLET_FUND_USDT} USDT → ${shortAddr}`, contract: funder.usdt, method: 'transfer', args: [addr, usdt] });
+          if (!r.ok) { okAll = false; warn(addr, `[回收注资] 下发 USDT 失败(${r.failure || 'unknown'})，保持 swept 状态，下次重试`); }
+        }
+      }
+    }
+    if (okAll) {
+      const ftsFund = Number(CFG.WALLET_FUND_FTS) > 0 ? ethers.parseUnits(String(CFG.WALLET_FUND_FTS), 18) : 0n;
+      if (ftsFund > 0n) {
+        const curFts = await readBal(p => fstarFtsOf(p).balanceOf(addr));
+        if (curFts !== null && curFts >= ftsFund) {
+          info(addr, `[回收注资] 钱包已有 ${ethers.formatUnits(curFts, 18)} FTS(≥ ${CFG.WALLET_FUND_FTS})，跳过重复下发门票`);
+        } else {
+          const r = await sendTxResult(funder, { label: `[回收注资] 重新下发门票 ${CFG.WALLET_FUND_FTS} FTS → ${shortAddr}`, contract: funder.ftsToken, method: 'transfer', args: [addr, ftsFund] });
+          if (!r.ok) { okAll = false; warn(addr, `[回收注资] 下发 FTS 失败(${r.failure || 'unknown'})，保持 swept 状态，下次重试`); }
+        }
+      }
+    }
+    if (!okAll) { results.push({ address: addr, ok: false }); continue; }
+    w.STATUS = 'active'; w.REACTIVATED_AT = new Date().toISOString(); w.LAST_FUNDED_AT = w.REACTIVATED_AT; w.LAST_FUNDED_BY = funder.address;
+    if (inst.conf) { inst.conf.STATUS = 'active'; inst.conf.LAST_FUNDED_BY = funder.address; }
+    inst.swept = false; inst.nonce = null; inst.bnbCache = null; inst.lastTxFailure = null;
+    refreshInstanceScheduling(inst);
+    reactivated++;
+    results.push({ address: addr, ok: true, funder: funder.address });
+    ok(addr, `[回收注资] 已由资金账户 ${funder.address} 重新注资(${CFG.WALLET_FUND_USDT} USDT + ${CFG.WALLET_FUND_BNB} BNB${Number(CFG.WALLET_FUND_FTS) > 0 ? ' + ' + CFG.WALLET_FUND_FTS + ' FTS' : ''})，重新进入今日调度`);
+  }
+  if (reactivated) { try { writeWalletsPlain({ wallets: all }, { quiet: true }); } catch (e) { warn('SYS', '[回收注资] 更新 wallets.json 失败: ' + e.message); } }
+  reassessCapacity('wallet-reactivated');
+  const remaining = pending.length - reactivated;
+  if (reactivated) ok('SYS', `[回收注资] 结束(触发=${trigger}): ${reactivated}/${pending.length} 个游戏钱包已重新注资并恢复调度`);
+  return { ok: true, reactivated, results, remaining };
 }
 
 async function cmdSweep() {
@@ -7905,22 +8985,41 @@ async function cmdSweep() {
 }
 
 function startSweepScheduler() {
-  if (!CFG.SWEEP_ENABLED || MODE !== 'run') return;
-  let lastRunDay = '';
-  const tick = async () => {
-    try {
-      const cn = new Date(Date.now() + 8 * 3600 * 1000);
-      const hhmm = String(cn.getUTCHours()).padStart(2, '0') + ':' + String(cn.getUTCMinutes()).padStart(2, '0');
-      const day = cn.toISOString().slice(0, 10);
-      if (hhmm === CFG.SWEEP_TIME && lastRunDay !== day) {
-        lastRunDay = day;
-        info('SYS', `[归集] 到达每日归集时间 ${CFG.SWEEP_TIME}(UTC+8)，开始日终归集`);
-        await sweepAllWallets({ trigger: 'schedule' });
-      }
-    } catch (e) { warnOnce('SYS', '[归集] 定时器异常: ' + formatError(e), 60000); }
-  };
-  setInterval(tick, Math.max(1000, CFG.SWEEP_CHECK_MS));
-  info('SYS', `[归集] 日终定时归集已开启: 每日 ${CFG.SWEEP_TIME}(UTC+8) → ${CFG.SWEEP_ACCOUNT || CFG.WALLET_PARENT_ACCOUNT || '(未配置目标)'}（也可随时手动: core.js sweep）`);
+  if (MODE !== 'run') return;
+  if (CFG.SWEEP_ENABLED) {
+    let lastRunDay = '';
+    const tick = async () => {
+      try {
+        const cn = new Date(Date.now() + 8 * 3600 * 1000);
+        const hhmm = String(cn.getUTCHours()).padStart(2, '0') + ':' + String(cn.getUTCMinutes()).padStart(2, '0');
+        const day = cn.toISOString().slice(0, 10);
+        if (hhmm === CFG.SWEEP_TIME && lastRunDay !== day) {
+          lastRunDay = day;
+          info('SYS', `[归集] 到达每日归集时间 ${CFG.SWEEP_TIME}(UTC+8)，开始日终归集`);
+          await sweepAllWallets({ trigger: 'schedule' });
+        }
+      } catch (e) { warnOnce('SYS', '[归集] 定时器异常: ' + formatError(e), 60000); }
+    };
+    setInterval(tick, Math.max(1000, CFG.SWEEP_CHECK_MS));
+    info('SYS', `[归集] 日终定时归集已开启: 每日 ${CFG.SWEEP_TIME}(UTC+8) → ${CFG.SWEEP_ACCOUNT || '各游戏钱包的出资账户(列表账号)'}（也可随时手动: core.js sweep）`);
+  }
+  // v1.13.0 (2.txt): 次日重新注资 —— 昨日归集回列表账号的钱，在 GAME_WALLET_FUND_TIME 重新下发给游戏钱包
+  if (CFG.SWEEP_ENABLED && CFG.WALLET_AUTO_CREATE && CFG.GAME_WALLET_DAILY_REACTIVATE) {
+    let lastFundDay = '';
+    const tickFund = async () => {
+      try {
+        const day = cstDayKey(Date.now());
+        if (cstHHMM(Date.now()) < String(CFG.GAME_WALLET_FUND_TIME || '08:50') || lastFundDay === day) return;
+        // 注资失败(资金账户余额不足等)时每 10 分钟重试一次，直到成功或当天结束
+        if (OPS.fundRetryAt && Date.now() - OPS.fundRetryAt < 600000) return;
+        OPS.fundRetryAt = Date.now();
+        const r = await reactivateSweptGameWallets({ trigger: 'schedule' });
+        if (!r || !r.remaining) lastFundDay = day;
+      } catch (e) { warnOnce('SYS', '[回收注资] 定时器异常: ' + formatError(e), 60000); }
+    };
+    setInterval(tickFund, Math.max(1000, CFG.SWEEP_CHECK_MS));
+    info('SYS', `[回收注资] 次日重新注资已开启: 每日 ${CFG.GAME_WALLET_FUND_TIME}(UTC+8) 由资金账户(列表账号)给昨日归集的游戏钱包重新注资 BNB gas + USDT 门票，重新进入当天调度`);
+  }
 }
 
 // ---- Gas 统计/告警 ----
@@ -7971,20 +9070,28 @@ async function readConsensus(fn, label, preferred) {
   let second;
   try { second = await mgr.rpc(p => fn(p, other), String(label) + ':crosscheck', other); } catch (e) { return primary; }
   if (normReadValue(primary) === normReadValue(second)) return primary;
-  // 不一致: 用区块高度判定谁滞后(读取滞后/陈旧状态)
+  // 不一致: 用区块高度判定谁滞后。v1.13.0: 块高差 ≥2 才算真滞后 ——
+  // 旧版只要 hA < hB(哪怕只差 1 块)就判"读取滞后静默失败"，而两次读取+两次高度读取之间存在时间差，
+  // 恰好跨块(状态在块边界正常变化)时健康节点也会被误判静默失败并轮换 → 假阳性。
   try {
     const hA = usedNode ? Number(await withTimeout(usedNode.provider.getBlockNumber(), 5000, 'hA')) : NaN;
-    const hB = Number(await withTimeout(other.provider.getBlockNumber(), 5000, 'hB'));
-    if (Number.isFinite(hA) && Number.isFinite(hB) && hA < hB) {
+    const hB = await withTimeout(other.provider.getBlockNumber(), 5000, 'hB').then(Number);
+    if (Number.isFinite(hA) && Number.isFinite(hB) && hB - hA >= 2) {
       markNodeSilent(usedNode, V9OPS.SILENT_KINDS.STATE_STALE, `${label} 与第二节点不一致且块高落后(${hA} < ${hB})`, label);
       await mgr.rotate();
       return second;
     }
-    if (Number.isFinite(hA) && Number.isFinite(hB) && hB < hA) {
+    if (Number.isFinite(hA) && Number.isFinite(hB) && hA - hB >= 2) {
       markNodeSilent(other, V9OPS.SILENT_KINDS.STATE_STALE, `${label} 与主节点不一致且块高落后(${hB} < ${hA})`, label);
       return primary;
     }
   } catch (e) { /* 高度读不到 → 不归因 */ }
+  // 块高相同/相差 1: 可能是状态刚在块边界变化 —— 主节点重读一次最新值再比对，一致则无需归因
+  try {
+    const again = await mgr.rpc(p => fn(p, usedNode), String(label) + ':recheck', usedNode);
+    if (normReadValue(again) === normReadValue(second)) return second;
+    if (normReadValue(again) !== normReadValue(primary)) return again;
+  } catch (e) { /* 重读失败 → 走下方告知 */ }
   warnOnce('SYS', `[静默失败] ${label} 两节点读取不一致且块高相同，无法归因(不封禁、不采信单边): 主=${normReadValue(primary).slice(0, 60)} 次=${normReadValue(second).slice(0, 60)}`, 30000);
   return primary;
 }
@@ -7998,14 +9105,31 @@ async function verifyTxOnChain(inst, txHash, receipt, nonce, usedNode) {
   if (others.length) {
     const other = others[(OPS.rr = (OPS.rr + 1) % others.length)];
     try {
-      // 注意: 用原始 p.send 绕过 ethers v6 的 250ms 同请求缓存(#performCache)，否则刚广播后的 nonce 读可能拿到旧值
-      const r2 = await mgr.rpc(p => p.send('eth_getTransactionReceipt', [txHash]), 'verify-receipt', other);
+      // v1.13.0: 第二节点视角要排除"正常的 1 块延迟"。
+      // 旧逻辑: 第二节点回执为 null 且 latest nonce <= nonce → 直接判第二节点静默失败(RECEIPT_MISSING)并轮换；
+      // 但刚确认的交易在其它节点晚 1 个块才可见是常态 → 健康节点被误判、被冷却，节点池越用越少。
+      // 现在: 回执为 null 时重试(短暂等待)；只有第二节点块高【已越过】该交易所在区块(≥ blk+1)且仍无回执、nonce 未推进，才算证据。
+      const blk = Number(receipt && receipt.blockNumber || 0);
+      let r2 = null, latest = 0, hB = NaN;
+      for (let k = 0; k < 4; k++) {
+        // 注意: 用原始 p.send 绕过 ethers v6 的 250ms 同请求缓存(#performCache)，否则刚广播后的 nonce 读可能拿到旧值
+        r2 = await mgr.rpc(p => p.send('eth_getTransactionReceipt', [txHash]), 'verify-receipt', other);
+        if (r2) break;
+        latest = Number(await mgr.rpc(p => p.send('eth_getTransactionCount', [inst.address, 'latest']), 'verify-nonce', other));
+        if (latest > Number(nonce)) break;
+        try { hB = Number(await mgr.rpc(p => p.send('eth_blockNumber', []), 'verify-height', other)); } catch (e) { hB = NaN; }
+        if (Number.isFinite(hB) && blk > 0 && hB >= blk + 1 && k >= 1) break;   // 已越过该块(且重试过一次)仍隐藏 → 判定
+        await sleep(350);
+      }
       if (r2) {
         const v2 = V9OPS.verifyReceipt(r2, { expectedStatus: 1, expectTxHash: txHash });
         if (!v2.ok) return { ok: false, kind: v2.kind, detail: '第二节点回执异常: ' + v2.detail, node: other };
-      } else {
-        const latest = Number(await mgr.rpc(p => p.send('eth_getTransactionCount', [inst.address, 'latest']), 'verify-nonce', other));
-        if (!(latest > Number(nonce))) return { ok: false, kind: V9OPS.SILENT_KINDS.RECEIPT_MISSING, detail: '第二节点无回执且 nonce 未推进', node: other };
+      } else if (!(latest > Number(nonce))) {
+        if (Number.isFinite(hB) && blk > 0 && hB < blk + 1) {
+          // 第二节点尚未追到该区块 → 属正常延迟，不归因、不轮换
+        } else {
+          return { ok: false, kind: V9OPS.SILENT_KINDS.RECEIPT_MISSING, detail: '第二节点已越过交易区块仍无回执且 nonce 未推进', node: other };
+        }
       }
     } catch (e) { /* 第二节点读失败: 不据此定罪 */ }
   }
@@ -8068,7 +9192,7 @@ async function fetchBindingReferrer(addr) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) { } }, 12000);
     try {
-      const res = await fetch(url, { signal: ctrl.signal, headers: { accept: 'application/json' } });
+      const res = await fetch(url, { signal: ctrl.signal, headers: { accept: 'application/json', 'user-agent': SITE_FETCH_UA, 'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8' } });
       if (!res.ok) return '';
       const d = await res.json();
       if (d && d.bound && typeof d.referrer === 'string' && /^0x[a-fA-F0-9]{40}$/.test(d.referrer) && d.referrer.toLowerCase() !== addr.toLowerCase()) return d.referrer;
@@ -8360,6 +9484,7 @@ class BlockStream {
         let idx = 0;
         for (const inst of instances) {
           if (!inst || inst.busy) continue;
+          if (!inst.canPlay || inst.quarantined || inst.swept) continue;   // 资金账户(列表账号)/已归集待注资/已隔离：不参与入场
           const delay = Math.min(idx * CFG.ACCOUNT_STAGGER_MS, 300);
           idx++;
           const fire = () => snipeWithState(inst, rooms, fstarRooms).catch(e => err(inst.address, '抢单异常: ' + formatError(e)));
@@ -8375,8 +9500,8 @@ class BlockStream {
 }
 
 // ---------------- 房间标签 ----------------
-// 0=10U 1=50U 2=100U；若链上票价与预设不符，直接显示真实票价
-const ROOM_NAMES = { 0: '10U', 1: '50U', 2: '100U' };
+// 0=10U 1=50U 2=100U(旧房)；v1.13.0 官网新增 3=10U 主房(200席·4中奖)。若链上票价与预设不符，直接显示真实票价
+const ROOM_NAMES = { 0: '10U', 1: '50U', 2: '100U', 3: '10U' };
 function roomLabel(room, ticketPrice) {
   const preset = ROOM_NAMES[room];
   if (ticketPrice === null || ticketPrice === undefined) return `房间${room}${preset ? '(' + preset + ')' : ''}`;
@@ -8628,8 +9753,14 @@ async function ensureFunds(inst, ticketPrice, room) {
     return false;
   }
   if (bal < ticketPrice) {
+    // v1.13.0 (2.txt): 游戏钱包缺门票 → 先由所属资金账户(列表账号)按需补足差额(只动列表账号的钱，不动其它游戏钱包)
+    if (CFG.GAME_WALLET_TOPUP && inst.canPlay) {
+      const short = ticketPrice - bal;
+      const topped = await funderTopUp(inst, { usdt: short, reason: `V9 门票 ${tag}` });
+      if (topped) { try { bal = await readConsensus(p => usdtOf(p).balanceOf(inst.address), 'usdtBalance', inst.node); } catch (e) { } }
+    }
     // 仅"报资金不足"时才触发灵活决策(默认关闭=no-op): 尝试从富余账号凑 USDT，补后重读
-    if (CFG.FLEX_ENABLED) {
+    if (bal < ticketPrice && CFG.FLEX_ENABLED) {
       await tryFlexTopUp(inst, ticketPrice, 0n);
       try { bal = await readConsensus(p => usdtOf(p).balanceOf(inst.address), 'usdtBalance', inst.node); } catch (e) { }
     }
@@ -8646,8 +9777,15 @@ async function ensureFunds(inst, ticketPrice, room) {
     }
     const gasNeed = ethers.parseEther(String(CFG.MIN_BNB_GAS));
     if (inst.bnbCache.v < gasNeed) {
+      // v1.13.0: 游戏钱包 gas 不足 → 先由所属资金账户(列表账号)补差额(+20% 转账余量)
+      if (CFG.GAME_WALLET_TOPUP && inst.canPlay) {
+        const shortB = gasNeed - inst.bnbCache.v;
+        const wantB = shortB + shortB / 5n;
+        const topped = await funderTopUp(inst, { bnb: wantB, reason: `gas ${tag}` });
+        if (topped) inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
+      }
       // 仅 BNB(gas) 不足时才触发灵活决策(默认关闭=no-op): 从富余账号匀一笔，补后重读
-      if (CFG.FLEX_ENABLED) {
+      if (inst.bnbCache.v < gasNeed && CFG.FLEX_ENABLED) {
         await tryFlexTopUp(inst, 0n, gasNeed);
         inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
       }
@@ -9206,6 +10344,47 @@ function v9DailyLimitReached(cfg, nowSec = Math.floor(Date.now() / 1000)) {
   const day = Math.floor((nowSec + 8 * 3600) / 86400);
   return Number(cfg.todayRoundsDay) === day && Number(cfg.todayRounds) >= limit;
 }
+// v1.13.0 官网对齐: 用链上 roomCount() 自动纳入全部房间。
+// 2026-12-23 官方把 V9 主房切到 Room 3 (10U·200席)，Room 0/2 停用；旧版默认 ROOMS=[0,1,2] 会永远看不到
+// 正在开场的 Room 3 → 表现为"脚本完全识别不到入场信息"。官网大厅本身按 roomCount() 遍历所有房间，
+// 这里采用同样口径：ROOMS = 用户配置 ∪ [0..roomCount-1]。
+async function alignRoomsWithChain(tag = 'startup') {
+  if (!CFG.ROOMS_AUTO) return null;
+  try {
+    const rc = Number(await readConsensus(p => queueOf(p).roomCount(), 'roomCount'));
+    if (!Number.isInteger(rc) || rc <= 0) return null;
+    const n = Math.min(rc, CFG.ROOM_COUNT_MAX);
+    const added = [];
+    for (let r = 0; r < n; r++) if (!CFG.ROOMS.includes(r)) { CFG.ROOMS.push(r); added.push(r); }
+    CFG.ROOMS.sort((a, b) => a - b);
+    if (added.length) {
+      info('SYS', `[官网对齐] 链上 roomCount()=${rc} → 自动纳入房间 ${added.join(',')}；当前参与房间=[${CFG.ROOMS.join(',')}] (官网大厅同样按 roomCount 遍历全部房间)`);
+    } else if (tag === 'startup') {
+      info('SYS', `[官网对齐] 链上 roomCount()=${rc} → 参与房间=[${CFG.ROOMS.join(',')}]`);
+    }
+    // 顺带把各房间的当前状态(启用/票价/今日场次)打一行摘要，便于一眼确认"看得到官方正在开的房"
+    if (tag === 'startup' || added.length) try {
+      const rows = await Promise.all(CFG.ROOMS.slice(0, n).map(async room => {
+        try {
+          const c = await readConsensus(p => queueOf(p).roomConfigs(room), 'roomConfigs');
+          const price = Number(ethers.formatUnits(c.ticketPrice, 18));
+          const enable = c.enabled !== false;
+          const lim = Number(c.dailyRoundLimit) || 0;
+          const used = Number(c.todayRounds) || 0;
+          const today = Math.floor((Math.floor(Date.now() / 1000) + 8 * 3600) / 86400) === Number(c.todayRoundsDay);
+          const remain = lim > 0 ? Math.max(0, lim - (today ? used : 0)) : '∞';
+          return `房间${room}(${price}U ${enable ? '开放' : '停用'} 今日${today ? used : 0}/${lim || '∞'} 剩${remain})`;
+        } catch (e) { return `房间${room}(读取失败)`; }
+      }));
+      if (rows.length) info('SYS', `[官网对齐] 房间状态: ${rows.join(' | ')}`);
+    } catch (e) { /* 摘要失败不影响主流程 */ }
+    return { roomCount: rc, added };
+  } catch (e) {
+    warnOnce('SYS', `[官网对齐] 读取 roomCount() 失败(不影响运行): ${formatError(e).slice(0, 120)}`, 300000);
+    return null;
+  }
+}
+
 async function getSharedState(height) {
   if (sharedCache.rooms && sharedCache.height === height && Date.now() - sharedCache.at < 3000) return sharedCache.rooms;
   // 房间之间并行查(串行 3 房间 = 6 个 RTT，BSC 0.75s 出块根本来不及)
@@ -9564,7 +10743,9 @@ async function snipeV9WithState(inst, rooms) {
   }
 }
 async function snipeWithState(inst, rooms, fstarRooms = null) {
-  if (!inst || inst.busy) return;
+  // v1.13.0 (2.txt): 只有游戏钱包参与入场；资金账户(列表账号)只出资，严禁直接用于游戏。
+  // 日终已归集(swept)/被隔离(quarantined)的钱包在重新注资前也不入场。
+  if (!inst || inst.busy || !inst.canPlay || inst.quarantined || inst.swept) return;
   inst.busy = true;
   try {
     // v1.11.0: 子母币同时开场时【并行处理】，不再先跑完 V9 再跑 FStar。
@@ -9607,8 +10788,14 @@ async function ensureFStarFunds(inst, ticketFts, room) {
     return false;
   }
   if (bal < ticketFts) {
+    // v1.13.0 (2.txt): 游戏钱包缺 FTS 门票 → 先由所属资金账户(列表账号)按需补足差额
+    if (CFG.GAME_WALLET_TOPUP && inst.canPlay) {
+      const short = ticketFts - bal;
+      const topped = await funderTopUp(inst, { fts: short, reason: `FStar 门票 ${tag}` });
+      if (topped) { try { bal = BigInt(await readConsensus(p => fstarFtsOf(p).balanceOf(inst.address), 'ftsBalance', inst.node)); } catch (e) { } }
+    }
     // v1.11.0: 灵活资金决策覆盖子币 FTS 流转 —— 打 FStar 缺 FTS 时同样从富余账号凑
-    if (CFG.FLEX_ENABLED) {
+    if (bal < ticketFts && CFG.FLEX_ENABLED) {
       await tryFlexTopUp(inst, 0n, 0n, ticketFts);
       try { bal = BigInt(await readConsensus(p => fstarFtsOf(p).balanceOf(inst.address), 'ftsBalance', inst.node)); } catch (e) { }
     }
@@ -9624,7 +10811,13 @@ async function ensureFStarFunds(inst, ticketFts, room) {
     }
     const gasNeed = ethers.parseEther(String(CFG.MIN_BNB_GAS));
     if (inst.bnbCache.v < gasNeed) {
-      if (CFG.FLEX_ENABLED) {
+      if (CFG.GAME_WALLET_TOPUP && inst.canPlay) {
+        const shortB = gasNeed - inst.bnbCache.v;
+        const wantB = shortB + shortB / 5n;
+        const topped = await funderTopUp(inst, { bnb: wantB, reason: `gas ${tag}` });
+        if (topped) inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
+      }
+      if (inst.bnbCache.v < gasNeed && CFG.FLEX_ENABLED) {
         await tryFlexTopUp(inst, 0n, gasNeed, 0n);
         inst.bnbCache = { at: Date.now(), v: await mgr.rpc(p => p.getBalance(inst.address), null, inst.node) };
       }
@@ -10352,6 +11545,8 @@ async function selftest() {
 
   console.log('\n--- 1. RPC 节点探测 ---');
   try { await mgr.pickBest(); } catch (e) { fatal('SYS', formatError(e)); exitFlush(1); return; }
+  // v1.13.0: 体检测试也按链上 roomCount() 对齐房间清单(否则看不到官方正在开的 Room 3)
+  try { await alignRoomsWithChain('selftest'); } catch (e) { }
 
   console.log('\n--- 2. 合约存在性 ---');
   for (const [name, addr] of [['QUEUE', CFG.QUEUE_ADDR], ['USDT', CFG.USDT_ADDR], ['MINER_QUEUE', CFG.MINER_QUEUE_ADDR]]) {
@@ -10605,11 +11800,20 @@ const ABI_FINGERPRINTS = [
   { field: 'LEGACY_MINING_ADDR', need: ['pendingReward', 'machineOf'] },
   { field: 'PAIR_ADDR', need: ['getReserves', 'token0'] }
 ];
+// v1.13.0: 站点探测/合约同步统一用普通 Chrome UA(旧版 'FTS-Bot-Contract-Sync' 自我标识为机器人，易被官方风控针对)
+const SITE_FETCH_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 async function fetchText(url, timeoutMs) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), timeoutMs || 15000);
   try {
-    const r = await fetch(url, { signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 FTS-Bot-Contract-Sync' } });
+    const r = await fetch(url, {
+      signal: ctl.signal,
+      headers: {
+        'User-Agent': SITE_FETCH_UA,
+        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+      }
+    });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     return await r.text();
   } finally { clearTimeout(timer); }
@@ -10716,10 +11920,15 @@ async function probeWebContracts(gameUrl, marketUrl, deep) {
   let origin;
   try { origin = new URL(startPages0[0]).origin; } catch (e) { throw new Error('网址格式错误: ' + startPages0[0]); }
   // 站点任意网页都能作为入口: 统一补全同域的已知入口(游戏页/市场页/子币门户)，去重保序
-  const startPages = [...new Set([...startPages0.map(u => absoluteUrl(u, u) || u), origin + '/fstar/', origin + '/dapp/game', origin + '/dapp/market'])];
+  // v1.13.0: 轻量模式(启动时)也必须扫子币门户 /fstar/ —— 2026-12-25 官方把 FStar 队列换成了新地址，
+  // 只抓主站 bundle 发现不了 VITE_LOTTERY_QUEUE → FStar 会一直打已停用的旧队列(表现为完全没有 FStar 入场)。
+  // 主站 /dapp/game 与 /dapp/market 是同一份 SPA 外壳(内容指纹相同，第二个会被去重)，所以轻量模式固定取 [入口页, /fstar/]。
+  const startPages = deep
+    ? [...new Set([...startPages0.map(u => absoluteUrl(u, u) || u), origin + '/fstar/', origin + '/dapp/game', origin + '/dapp/market'])]
+    : [...new Set([absoluteUrl(startPages0[0], startPages0[0]) || startPages0[0], origin + '/fstar/'])];
   const isFstarStart = /\/fstar(\/|$)/i.test(String(gameUrl || '')) || /\/fstar(\/|$)/i.test(String(marketUrl || ''));
 
-  const MAX_PAGES = deep ? 15 : 2, MAX_JS = deep ? 40 : 8;
+  const MAX_PAGES = deep ? 15 : 2, MAX_JS = deep ? 40 : 12;
   const pagesSeen = new Set(), jsSeen = new Set(), jsQueue = [];
   const found = {}, all = {};
   const acc = { apiPaths: {}, permit: {}, portal: isFstarStart ? '/fstar/' : null, fromFstarPage: isFstarStart };
@@ -11410,6 +12619,8 @@ async function cmdWalletAdmin() {
       const r = load();
       out(JSON.stringify(r.plain.wallets.map((w, i) => ({
         index: i, address: w.ADDRESS, referrer: w.REFERRER,
+        role: walletRoleOf(w),
+        status: w.STATUS || null, fundedBy: w.FUNDED_BY || w.SOURCE || null,
         dailyLimitEnabled: w.DAILY_ENTRY_LIMIT_ENABLED, dailyLimit: w.DAILY_ENTRY_LIMIT
       }))));
       return;
@@ -11424,7 +12635,8 @@ async function cmdWalletAdmin() {
         else if (Number(w.DAILY_ENTRY_LIMIT) > 0) lim = `${Math.floor(Number(w.DAILY_ENTRY_LIMIT))} 场`;
         else lim = '跟随全局';
         const ref = /^0x[a-fA-F0-9]{40}$/.test(String(w.REFERRER || '')) ? w.REFERRER : '未设置';
-        out(`    [${i + 1}] ${w.ADDRESS}   推荐人 ${ref}   每日场次 ${lim}`);
+        const roleTxt = walletRoleOf(w) === 'game' ? '游戏钱包(脚本生成·入场)' : '资金账户·列表账号(只出资不入场)';
+        out(`    [${i + 1}] ${w.ADDRESS}   推荐人 ${ref}   每日场次 ${lim}   角色 ${roleTxt}`);
       });
       return;
     }
@@ -11449,7 +12661,8 @@ async function cmdWalletAdmin() {
       const refNorm = /^0x[a-fA-F0-9]{40}$/.test(refRaw) ? ethers.getAddress(refRaw.toLowerCase()) : ZERO_ADDR;
       const r = load();
       if (r.plain.wallets.some(w => String(w.ADDRESS || '').toLowerCase() === addrNorm.toLowerCase())) die(2, '该地址已在列表中');
-      r.plain.wallets.push({ PRIVATE_KEY: pkRaw, ADDRESS: addrNorm, REFERRER: refNorm });
+      // ROLE=list: 用户添加的列表账号 = 资金账户，只出资不入场(游戏钱包由脚本按代理数生成并添加)
+      r.plain.wallets.push({ PRIVATE_KEY: pkRaw, ADDRESS: addrNorm, REFERRER: refNorm, ROLE: 'list' });
       save(r.plain);
       return;
     }
@@ -11632,6 +12845,8 @@ async function main() {
       warnOnce('SYS', `站点自动探测失败(不影响运行，使用内置/配置地址): ${formatError(e).slice(0, 140)}`, 300000);
     }
   }
+  // v1.13.0: 官网对齐 —— 用链上 roomCount() 自动纳入全部房间（官方当前主房 Room 3 / Room 1 等）
+  await alignRoomsWithChain('startup');
   // v1.9.0: 初始化 V9/FStar 许可与受管浏览器引擎(使用探测后的 CFG)。configure 不启动浏览器；首次入场时才懒加载。
   const v9Loaded = initV9Engine();
   hookV9Shutdown();
@@ -11649,9 +12864,16 @@ async function main() {
     info('SYS', 'FStar 联动=关（可在设置 → 子币 / FStar 开启，或手改 config.json 的 FSTAR_ENABLED）');
   }
   info('SYS', `浏览器自动化=${CFG.BROWSER_AUTO ? `开(${CFG.BROWSER_HEADLESS ? '无头' : '有头'})` : '关(Node 最小请求头)'} | 自动安装=${CFG.BROWSER_AUTO_INSTALL ? '开' : '关'} | 扩展=${CFG.EXTENSION_MODE} | 验证码自动识别=${CFG.CAPTCHA_AUTO_SOLVE ? '开' : '关'}(最多${CFG.CAPTCHA_MAX_ATTEMPTS}次/暂停${Math.round(CFG.CAPTCHA_PAUSE_MS / 1000)}s)`);
+  // 2026-12-26 真实环境观测: FStar 许可 API 在 Node 最小请求头通道返回 403 CLIENT_FORBIDDEN("请通过官方 DApp 浏览器页面参与")；
+  // 受管浏览器页面上下文通道正常签发 → BROWSER_AUTO=false 时 FStar 拿不到许可，必须提醒
+  if (CFG.FSTAR_ENABLED && !CFG.BROWSER_AUTO) warn('SYS', '[FStar] 真实环境观测(2026-12-26): FStar 许可 API 要求官方 DApp 浏览器页面上下文；BROWSER_AUTO=false 时 Node 最小请求头通道会得到 403 CLIENT_FORBIDDEN("请通过官方 DApp 浏览器页面参与")，FStar 将无法取得许可 → 请保持 BROWSER_AUTO=true(默认)，或关闭 FSTAR_ENABLED');
   info('SYS', `队列合约=${CFG.QUEUE_ADDR} | 授权模式=${CFG.APPROVE_MODE} | 中奖自动领取=${CFG.CLAIM_WIN ? '开' : '关'} | 组矿机=${CFG.MINER_ENABLED ? `${CFG.MINER_MODE}(固定${CFG.MINER_USD}U/老队列 ${CFG.MINER_QUEUE_ADDR})` : '关'} | 矿机产出领取=${CFG.MINING_CLAIM ? `开(每${Math.round(CFG.MINING_CLAIM_MS / 1000)}s检测)` : '关'}`);
   info('SYS', `每日场次限制: V9=${CFG.DAILY_ENTRY_LIMIT_ENABLED ? `开(${CFG.DAILY_ENTRY_LIMIT} 场)` : '关(不限)'} | FStar=${CFG.FSTAR_DAILY_ENTRY_LIMIT_ENABLED ? `开(${CFG.FSTAR_DAILY_ENTRY_LIMIT} 场)` : '关(不限)'}`);
   info('SYS', `[v1.12.0] 多代理调度=${OPS.pool && OPS.pool.size ? '开(' + OPS.pool.size + ' 个代理, 每代理容量 C=' + CFG.PROXY_CAPACITY_C + ')' : '关(未配置 PROXY_POOL, 直连)'} | 封禁归因=${CFG.PROXY_ATTRIBUTION ? '开' : '关'} | 容量策略=${CFG.CAPACITY_POLICY} | 静默失败检测=${CFG.SILENT_FAIL_DETECT ? '开' : '关'} | Gas 统计=开 | 自动建钱包=${CFG.WALLET_AUTO_CREATE ? '开' : '关'} | 日终归集=${CFG.SWEEP_ENABLED ? '开(' + CFG.SWEEP_TIME + ' UTC+8)' : '关(可手动 core.js sweep)'}`);
+  {
+    const dw = desiredGameWalletCount();
+    info('SYS', `[v1.13.0] 钱包角色: 列表账号(资金账户)=只出资不入场(严禁直接游戏) | 游戏钱包=脚本按代理数生成并添加: ${dw.direct ? '直连 P=1' : '可用代理 P=' + dw.P} × 每代理 ${dw.perProxy} 个 = 目标 ${dw.target} 个 | 自动生成=${CFG.WALLET_AUTO_CREATE && CFG.WALLET_PROVISION ? '开' : '关'} | 资金账户按需补足=${CFG.GAME_WALLET_TOPUP ? '开' : '关'} | 次日重新注资=${CFG.GAME_WALLET_DAILY_REACTIVATE ? CFG.GAME_WALLET_FUND_TIME + ' UTC+8' : '关'}`);
+  }
   // 网页合约写回(默认关闭 WEB_AUTO_SYNC=false): 开启后也只在链上校验通过且非资金字段时写回 config.json。
   if (CFG.WEB_AUTO_SYNC && MODE === 'run') {
     syncWebContracts(true, false)   // 启动用轻量扫描(不拖带宽)，--probe 开头的网页探测才是完整扫描
@@ -11665,12 +12887,27 @@ async function main() {
     const inst = buildInstance(w);
     acctIdx++;
     instances.push(inst);
-    ok(inst.address, `账号加载完成${inst.node ? ' → 节点 ' + inst.node.url.replace('https://', '') : ''}`);
+    ok(inst.address, `账号加载完成${inst.node ? ' → 节点 ' + inst.node.url.replace('https://', '') : ''} | ${inst.canPlay ? '游戏钱包(参与入场)' : '资金账户(列表账号, 只出资不入场)'}${inst.swept ? ' [昨日已归集, 待 ' + CFG.GAME_WALLET_FUND_TIME + '(UTC+8) 重新注资]' : ''}${inst.quarantined ? ' [已隔离, 不入场]' : ''}`);
   }
 
   // 排水并行做: 串行时 10 个账号最坏要等 5 分钟才能开始抢第一单
-  await Promise.all(instances.map(i => resolveReferrer(i)));
+  // v1.13.0 (2.txt): 只有游戏钱包需要解析推荐人；资金账户(列表账号)不参与游戏
+  await Promise.all(instances.filter(i => i.canPlay).map(i => resolveReferrer(i)));
   await Promise.all(instances.map(i => drainPending(i)));
+
+  // v1.13.0: 启动时代理体检(经每个代理向许可 API 同源主机开隧道，失败只冷却不封禁)
+  await healthCheckProxies();
+  // v1.13.0: 恢复钱包→代理粘性绑定(重启后同一钱包仍走同一出口) + 代理↔RPC 同区亲和(地域匹配的 RPC 节点)
+  if (OPS.affinity && OPS.pool && OPS.pool.size) {
+    restoreProxyBindings();
+    for (const inst of instances) applyProxyAffinity(inst, { bindNew: inst.canPlay });
+    saveProxyBindings();
+  }
+
+  // v1.13.0 (2.txt): 昨日日终归集回列表账号的钱 → 到点(默认 08:50 UTC+8)由资金账户重新注资，游戏钱包重新进入今日调度
+  try { await reactivateSweptGameWallets({ trigger: 'startup' }); } catch (e) { warn('SYS', '[回收注资] 启动检查异常: ' + formatError(e)); }
+  // v1.13.0 (2.txt): 按可用代理数生成并添加游戏钱包(不是固定数值；列表账号只出资不入场；受资金账户余额约束)
+  try { await provisionGameWallets('startup'); } catch (e) { warn('SYS', '[钱包生成] 异常: ' + formatError(e)); }
 
   // v1.12.0: 启动前资源评估（P×C vs W）—— 按 CAPACITY_POLICY 告警 / 节流 / 阻止启动
   const capStart = reassessCapacity('startup');
@@ -11682,7 +12919,7 @@ async function main() {
   }
   if (OPS.pool && OPS.pool.size) {
     const pv = OPS.pool.snapshot();
-    info('SYS', `[代理池] 当前可用 ${pv.usable}/${pv.total} 个代理 (每代理 C=${CFG.PROXY_CAPACITY_C}); 活跃钱包 ${activeSchedWallets().length} 个`);
+    info('SYS', `[代理池] 当前可用 ${pv.usable}/${pv.total} 个代理 (每代理 C=${CFG.PROXY_CAPACITY_C}); 活跃游戏钱包 ${activeSchedWallets().length} 个`);
   }
 
   let loopIdx = 0;
@@ -11692,21 +12929,23 @@ async function main() {
     // 100 账号同时开扫时，首轮领取扫描会瞬间打出数千个 staticCall，把公共节点打出
     // 偶发超时并触发连锁冷却。错峰把启动风暴摊平(100 账号约 12s 内陆续开扫)；
     // 领取窗口是分钟~48小时级，秒级错峰对时效零影响；单账号用户 delay=0 行为不变。
+    // v1.13.0 (2.txt): 组矿机(minerLoop)只对游戏钱包启动；资金账户(列表账号)只出资不入场。
+    //   领取循环(claimLoop/fstarClaimLoop/miningClaimLoop)对资金账户保留 —— 只领回账号自己的退款/空投，不算参与游戏。
     const loopDelay = loopIdx++ * CFG.ACCOUNT_STAGGER_MS;
-    if (loopDelay > 0) {
-      setTimeout(() => claimLoop(inst), loopDelay);
-      if (CFG.FSTAR_ENABLED) setTimeout(() => fstarClaimLoop(inst), loopDelay);   // v1.11.0: 子币自动领取(与母币同一套机制)
-      if (CFG.MINER_ENABLED) setTimeout(() => minerLoop(inst), loopDelay);
-      if (CFG.MINING_CLAIM) setTimeout(() => miningClaimLoop(inst), loopDelay);
-    } else {
+    const startLoops = () => {
       claimLoop(inst);
-      if (CFG.FSTAR_ENABLED) fstarClaimLoop(inst);
-      if (CFG.MINER_ENABLED) minerLoop(inst);
+      if (CFG.FSTAR_ENABLED) fstarClaimLoop(inst);   // v1.11.0: 子币自动领取(与母币同一套机制)
+      if (inst.canPlay && CFG.MINER_ENABLED) minerLoop(inst);
       if (CFG.MINING_CLAIM) miningClaimLoop(inst);
-    }
+    };
+    if (loopDelay > 0) setTimeout(startLoops, loopDelay); else startLoops();
   }
-  // FTS 买卖只用第一个账号跑，避免多账号重复吃同一笔单/重复挂单
-  if (CFG.TRADE_BUY_ENABLED || CFG.TRADE_SELL_ENABLED) startTrading(instances[0]);
+  // FTS 买卖只用第一个游戏钱包跑，避免多账号重复吃同一笔单/重复挂单；列表账号(资金账户)不参与
+  if (CFG.TRADE_BUY_ENABLED || CFG.TRADE_SELL_ENABLED) {
+    const tradeInst = instances.find(i => i && i.canPlay) || null;
+    if (tradeInst) startTrading(tradeInst);
+    else warn('SYS', '[交易] 已开启 FTS 买卖但没有游戏钱包(只有列表账号/资金账户不参与交易)，交易循环未启动');
+  }
 
   const au = userCfg.AUTO_UPDATE;
   const autoUpdateOn = !(au === false || au === 0 || au === '0' || au === 'false' || au === 'off');
@@ -11716,6 +12955,9 @@ async function main() {
   stream.start();
   // v1.12.0: 日终定时归集（SWEEP_ENABLED=true 时每日 SWEEP_TIME(UTC+8) 触发；手动: core.js sweep）
   startSweepScheduler();
+  // v1.13.0: 每 5 分钟复核一次链上 roomCount（官方新增房间时自动纳入，不用改配置/重启）
+  const roomAlignTimer = setInterval(() => { alignRoomsWithChain('periodic').catch(() => { }); }, 300000);
+  if (roomAlignTimer && typeof roomAlignTimer.unref === 'function') roomAlignTimer.unref();
 
   // 崩溃自愈测试钩子
   if (process.env.FTS_CRASH_TEST === '1') {
@@ -12452,7 +13694,7 @@ if ($Mode -eq 'probe') {
 # --update: 原地替换脚本（私有仓库需在向导里设置 GitHub Token，自动加密保存）
 if ($Mode -eq 'update') {
     Write-Host ""
-    & $Script:NodeExe update.js --apply --current="1.12.0" --asset=autofts.ps1
+    & $Script:NodeExe update.js --apply --current="1.13.0" --asset=autofts.ps1
     exit $LASTEXITCODE
 }
 
@@ -12464,7 +13706,7 @@ if ($Mode -eq 'update') {
 #          授权默认无限额度 / 每日场次 0 就是 0 场 / 验证码只有一个开关；
 #          网站只填 GAME_URL 自动探测子母币合约与许可方式；GitHub Token 只加密保存。
 
-$Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
+$Script:WizRooms = '0,1,2,3'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
 $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
 $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
 $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
@@ -12592,7 +13834,7 @@ console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===
         if ("$l" -match '^([A-Z_]+)=(.*)$') {
             $k = $Matches[1]; $v = $Matches[2]
             switch ($k) {
-                'ROOMS'             { if ($v -match '^[0-2](,[0-2])*$') { $Script:WizRooms = $v } }
+                'ROOMS'             { if ($v -match '^([0-9]|1[0-5])(,([0-9]|1[0-5]))*$') { $Script:WizRooms = $v } }
                 'SNIPE_MIN_COUNT'   { if (Test-IsNum $v) { $Script:WizMin = $v } }
                 'SNIPE_MAX_COUNT'   { if (Test-IsNum $v) { $Script:WizMax = $v } }
                 'SNIPE_DELAY_MS'    { if (Test-IsNum $v) { $Script:WizDelay = $v } }
@@ -13204,14 +14446,15 @@ function Edit-Rooms {
     Show-WizHeader
     Write-Host "    ---- V9 参与房间 ----"
     Write-Host "    选择参与的房间(可多选，逗号分隔)"
-    Write-Host "      0 = 10U    1 = 50U    2 = 100U"
+    Write-Host "      0 = 10U(旧)  1 = 50U  2 = 100U(旧)  3 = 10U 主房(200席)"
+    Write-Host "      提示: 默认 ROOMS_AUTO=true 会按链上 roomCount() 自动纳入官方全部房间，这里只是附加清单"
     Write-Host "    当前: $($Script:WizRooms)"
-    $v = Read-Menu "    请输入(如 0 或 0,1)"
+    $v = Read-Menu "    请输入(如 0,1,2,3)"
     if ([string]::IsNullOrWhiteSpace($v)) { $v = $Script:WizRooms }
     $v = $v -replace '\s', ''
-    if ($v -notmatch '^[0-2](,[0-2])*$') { Write-WarnMsg "只能填 0/1/2，用英文逗号分隔"; Start-Sleep -Seconds 1; return }
+    if ($v -notmatch '^([0-9]|1[0-5])(,([0-9]|1[0-5]))*$') { Write-WarnMsg "只能填 0~15 的房间号，用英文逗号分隔"; Start-Sleep -Seconds 1; return }
     $out = @()
-    foreach ($i in '0', '1', '2') { if (",$v," -like "*,$i,*") { $out += $i } }
+    foreach ($i in 0..15) { if (",$v," -like "*,$i,*") { $out += [string]$i } }
     $Script:WizRooms = ($out -join ',')
 }
 
@@ -13495,7 +14738,7 @@ function Reset-Defaults {
     Show-WizHeader
     $a = Read-Menu "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N)"
     if ($a -match '^[Yy]') {
-        $Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
+        $Script:WizRooms = '0,1,2,3'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
         $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
         $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
         $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
@@ -13581,7 +14824,7 @@ try{c=JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,""))}ca
 if(!c||typeof c!=="object"||Array.isArray(c))c={};
 const e=process.env;
 const wizInt=(v,d,lo,hi)=>{const n=Math.floor(Number(v));if(!Number.isFinite(n))return d;if(n<lo)return lo;if(n>hi)return hi;return n;};
-c.ROOMS=String(e.WIZ_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
+c.ROOMS=String(e.WIZ_ROOMS||"0,1,2,3").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
 c.SNIPE_MIN_COUNT=Number(e.WIZ_MIN);
 c.SNIPE_MAX_COUNT=Number(e.WIZ_MAX);
 c.SNIPE_DELAY_MS=Number(e.WIZ_DELAY);
@@ -13711,6 +14954,32 @@ try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { tr
     return $true
 }
 
+# 一键转回: 把脚本新建/托管的游戏钱包剩余资金(先代币后 BNB, 预留 gas)全部转回各自的列表账户(资金账户)；
+# 列表账号本身受保护永不被转出；被封禁(quarantined)的游戏钱包资金同样会转回。立即执行 core.js sweep。
+function Invoke-SweepBack {
+    Write-Host ""
+    Write-Host "    ---- 一键转回（新建游戏钱包 → 列表账户）----"
+    Write-Host "    把脚本新建/托管的所有游戏钱包的剩余资金(先 USDT/FTS/FSTAR 代币，后 BNB，预留 gas)"
+    Write-Host "    全部转回各自的列表账户(资金账户；配置了 SWEEP_ACCOUNT 则转回该账户)。"
+    Write-Host "    列表账号本身是受保护账户，永不被转出；被封禁(quarantined)的游戏钱包资金同样会被转回。"
+    Write-Host "    说明: 使用已保存的 config.json / wallets.json；若刚在本向导改过设置，请先选 [9] 保存再执行。"
+    $yn = Read-Menu "    确认现在执行一键转回? [y/N]"
+    if ($yn -notmatch '^([Yy]|是)') { Write-Host "    已取消（未做任何转账）"; return }
+    Write-Host "    正在执行归集(可能需要几十秒)..."
+    $out = Invoke-Core @('sweep')
+    $rc = $Script:LastNodeExit
+    foreach ($l in $out) { Write-Host "$l" }
+    $txt = ($out | Out-String)
+    if ($rc -ne 0) {
+        Write-WarnMsg "一键转回未完全成功(退出码 $rc)，请查看上方 [归集] 日志；失败的钱包保持原状态，下次归集/重试会继续"
+    } elseif ($txt -match '工作钱包=0 个') {
+        Write-WarnMsg "没有可转回的游戏钱包(当前只有列表账号，或游戏钱包已全部归集为空)"
+    } else {
+        Write-Ok "一键转回完成: 游戏钱包的资金已转回列表账户"
+    }
+    if (-not [Console]::IsInputRedirected) { $null = Read-Host "    按回车返回菜单..." }
+}
+
 function Show-MainMenu {
     Write-Host "  -- 设置分类 ----------------------------------------"
     Write-Host "    [1] 账号管理      查看 / 添加 / 删除账号、单账号场次限制"
@@ -13722,6 +14991,7 @@ function Show-MainMenu {
     Write-Host "    [7] 手续费 / Gas"
     Write-Host "    [8] 恢复默认值"
     Write-Host "    [9] 保存并退出"
+    Write-Host "    [10] 一键转回    新建游戏钱包 → 列表账户（立即执行归集: 先代币后 BNB，预留 gas）"
     Write-Host "    [0] 不保存退出"
     Write-Host "  ----------------------------------------------------"
 }
@@ -13844,6 +15114,7 @@ function Invoke-Wizard {
             '7' { Edit-Gas }
             '8' { Reset-Defaults }
             '9' { if (Save-Wiz) { return $true } }
+            '10' { Invoke-SweepBack }
             '0' { Write-Host ""; Write-Host "  已退出，未做任何修改"; return $false }
         }
     }

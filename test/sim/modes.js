@@ -81,7 +81,7 @@ class ShellSim {
     for (let i = 0; i < n; i++) {
       const w = ethers.Wallet.createRandom();
       this.world.fund(w.address, { bnb, usdt });
-      list.push({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO });
+      list.push({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO, ROLE: 'game' });
     }
     fs.writeFileSync(path.join(this.dir, 'wallets.json'), JSON.stringify({ wallets: list }, null, 2));
     return list;
@@ -458,6 +458,87 @@ mode('M11 --init PowerShell 配置向导(管道输入): 与 bash 版同一套菜
     check('ps1 向导: 顶层菜单为重排后的 7 大分类', ['[1] 账号管理', '[2] 入场与房间', '[3] 子币 FStar', '[4] 资金与授权', '[5] 市场与领取', '[6] 网站与自动化', '[7] 手续费'].every(s => clean.includes(s)));
     check('ps1 向导: 子菜单包含 删除单个账号 / 单账号每日场次限制', clean.includes('删除单个账号') && clean.includes('单账号每日场次限制'));
   } finally { sim.cleanup(); }
+}, 150000);
+
+// ---- M12/M13 共用: --init 向导 [10] 一键转回(新建游戏钱包 → 列表账户) ----
+function sweepBackWorld(sim) {
+  const list = ethers.Wallet.createRandom();
+  const g = ethers.Wallet.createRandom();
+  sim.world.fund(list.address, { bnb: 5, usdt: 0 });
+  sim.world.fund(g.address, { bnb: 0.05, usdt: 12, fts: 2, fstar: 0 });
+  const wallets = { wallets: [
+    { ADDRESS: list.address, PRIVATE_KEY: list.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'list' },
+    { ADDRESS: g.address, PRIVATE_KEY: g.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, FUNDED_BY: list.address, SOURCE: list.address, STATUS: 'active' },
+  ] };
+  return { list, g, wallets };
+}
+function verifySweepBack(sim, w, label) {
+  const al = sim.world.acct(w.list.address), ag = sim.world.acct(w.g.address);
+  check(`${label}: 向导 [10] 一键转回 实际执行归集并提示完成`, /一键转回完成: 游戏钱包的资金已转回列表账户/.test(sim.text()) && /\[归集\] 结束\(触发=manual\): 1\/1 个钱包成功/.test(sim.text()));
+  check(`${label}: 游戏钱包代币清零(12 USDT / 2 FTS), 列表账户收到 12 USDT + 2 FTS`, BigInt(ag.usdt) === 0n && BigInt(ag.fts) === 0n && BigInt(al.usdt) === ethers.parseUnits('12', 18) && BigInt(al.fts) === ethers.parseUnits('2', 18), JSON.stringify({ gu: String(ag.usdt), gf: String(ag.fts), lu: String(al.usdt), lf: String(al.fts) }));
+  check(`${label}: 剩余 BNB 回到列表账户(+约 0.05 减去预留 gas), 游戏钱包只剩 gas 预留零头`, BigInt(al.bnb) > ethers.parseEther('5.049') && BigInt(al.bnb) < ethers.parseEther('5.05') && BigInt(ag.bnb) > 0n && BigInt(ag.bnb) < ethers.parseEther('0.00001'), JSON.stringify({ lb: String(al.bnb), gb: String(ag.bnb) }));
+}
+
+mode('M12 --init 一键转回(向导 [10]): 新建游戏钱包资金立即全部转回列表账户', async () => {
+  const sim = new ShellSim('M12');
+  try {
+    await sim.addNode({});
+    const w = sweepBackWorld(sim);
+    sim.writeConfig({ SWEEP_ENABLED: true, SWEEP_ACCOUNT: '', WALLET_PARENT_ACCOUNT: w.list.address, SWEEP_TOKENS: ['USDT', 'FTS', 'FSTAR'] });
+    fs.writeFileSync(path.join(sim.dir, 'wallets.json'), JSON.stringify(w.wallets, null, 2));
+    const ex = await sim.run(['--init'], { input: '10\ny\n0\n', env: { FTS_ALLOW_PIPE_INIT: '1', FTS_WALLET_PASSWORD: '' }, timeout: 90000 });
+    check('sh 向导 [10] 退出码 0', ex.code === 0, 'exit=' + JSON.stringify(ex) + ' tail=' + sim.lines.slice(-6).join(' | ').replace(/\x1b\[[0-9;]*m/g, ''));
+    check('sh 向导主菜单含 [10] 一键转回 并进入一键转回页面', /\[10\] 一键转回/.test(sim.text()) && /---- 一键转回（新建游戏钱包 → 列表账户）----/.test(sim.text()));
+    verifySweepBack(sim, w, 'sh');
+    const wl = sim.wadmin(['list']);
+    let listed = [];
+    try { listed = JSON.parse(wl.stdout.trim().split('\n').pop()); } catch (e) { listed = []; }
+    check('sh 一键转回后 wallets.json: 游戏钱包 STATUS=swept, 列表账号记录保留', wl.code === 0 && listed.length === 2 && listed.some(x => x.role === 'game' && x.status === 'swept') && listed.some(x => x.role === 'funding' && lc(x.address) === lc(w.list.address)), JSON.stringify(listed.map(x => [x.role, x.status])));
+  } finally { await sim.stop(); sim.cleanup(); }
+}, 120000);
+
+mode('M13 --init PowerShell 向导 [10] 一键转回: 新建游戏钱包资金立即全部转回列表账户', async () => {
+  const hasPwsh = cp.spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8' }).status === 0;
+  if (!hasPwsh) { console.log('    (跳过: 未找到 pwsh)'); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fts-psweep-'));
+  let outText = '';
+  const world = new World();
+  let node = null;
+  try {
+    fs.copyFileSync(DIST_PS1, path.join(dir, 'autofts.ps1'));
+    try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(dir, 'node_modules'), 'junction'); } catch (e) { try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(dir, 'node_modules'), 'dir'); } catch (e2) { } }
+    node = await new MockNode(world, {}).listen();
+    const w = sweepBackWorld({ world });
+    const cfg = Object.assign({}, BASE_CONFIG, { HTTP_POOL: [node.url], WSS_POOL: [], SWEEP_ENABLED: true, SWEEP_ACCOUNT: '', WALLET_PARENT_ACCOUNT: w.list.address, SWEEP_TOKENS: ['USDT', 'FTS', 'FSTAR'] });
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg, null, 2));
+    fs.writeFileSync(path.join(dir, 'wallets.json'), JSON.stringify(w.wallets, null, 2));
+    const r = await new Promise(resolve => {
+      const child = cp.spawn('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'autofts.ps1'), '--init'], {
+        cwd: dir,
+        env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, { FTS_ALLOW_PIPE_INIT: '1', FTS_WALLET_PASSWORD: '', FTS_BROWSER_AUTO: 'false' }),
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      child.stdout.on('data', d => { outText += String(d); });
+      child.stderr.on('data', d => { outText += String(d); });
+      try { child.stdin.end('10\ny\n0\n'); } catch (e) { }
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { } }, 110000);
+      child.on('close', code => { clearTimeout(t); resolve({ code }); });
+      child.on('error', e => { outText += String(e); clearTimeout(t); resolve({ code: -1 }); });
+    });
+    const clean = outText.replace(/\x1b\[[0-9;]*m/g, '');
+    const fakeSim = { world, text: () => clean };
+    check('ps1 管道向导 [10] 正常完成 exit 0', r.code === 0, 'exit=' + r.code + ' tail=' + clean.split('\n').slice(-10).join(' | '));
+    check('ps1 向导主菜单含 [10] 一键转回 并进入一键转回页面', /\[10\] 一键转回/.test(clean) && /---- 一键转回（新建游戏钱包 → 列表账户）----/.test(clean));
+    verifySweepBack(fakeSim, w, 'ps1');
+    const wl = cp.spawnSync(process.execPath, [path.join(dir, 'core.js'), 'wadmin', 'list'], { cwd: dir, encoding: 'utf8', env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE) });
+    let listed = [];
+    try { listed = JSON.parse(String(wl.stdout).trim().split('\n').pop()); } catch (e) { }
+    check('ps1 一键转回后 wallets.json: 游戏钱包 STATUS=swept, 列表账号记录保留', wl.status === 0 && listed.length === 2 && listed.some(x => x.role === 'game' && x.status === 'swept') && listed.some(x => x.role === 'funding' && lc(x.address) === lc(w.list.address)), String(wl.stdout).slice(0, 200));
+  } finally {
+    if (node) { try { await node.close(); } catch (e) { } }
+    try { fs.rmSync(path.join(dir, 'node_modules'), { recursive: true, force: true }); } catch (e) { }
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { }
+  }
 }, 150000);
 
 // ---------------- 主入口 ----------------

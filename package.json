@@ -1,6 +1,6 @@
 {
   "name": "fts-queue-bot",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "private": true,
   "description": "FTS-Queue-Bot (fatris.fans V9/FStar 自动排队助手) — 单文件 Node 脚本 + 可选 MV3 扩展",
   "license": "MIT",

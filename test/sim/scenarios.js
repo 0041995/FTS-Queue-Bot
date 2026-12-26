@@ -48,12 +48,19 @@
  *   --- v1.12.0 多代理调度 / 归因 / 轮换 / 归集 / 静默失败 / Gas / 容量 ---
  *   S38 多代理调度: 每代理容量 C 时间窗计数 + 粘性亲和 + 容量满自动排队(不超额发证)
  *   S39 IP 封禁归因: nginx 裸 403 / 多钱包同代理失败+干净代理恢复 → 代理 banned + 钱包迁移
- *   S40 钱包受限归因(多干净代理仍被拒) + 自动创建新钱包并下发最小运营资金(BNB+USDT)继续入场
+ *   S40 钱包受限归因(多干净代理仍被拒) → 旧钱包标记 quarantined(不可进行游戏、不删除)并把资金转回列表账户 + 自动创建新钱包并下发最小运营资金(BNB+USDT)继续入场
  *   S41 节点静默失败: 返回 hash 被丢弃(同 nonce 重发不重复广播) / 回执隐藏已上链(不重发) / 状态滞后交叉核验切换
  *   S42 Gas 节省: allowance 足够跳过 approve / 预检失败零广播 / 动态 gasPrice 上限 / gas 统计与异常告警
  *   S43 资源不足提醒: P×C<W 告警(P/W/C/缺口) + throttle 自动排队 + 代理被封后动态重估
  *   S44 资源不足策略: block 阻止启动(exit 31) / warn 仅告警继续(窗口内不超额)
  *   S45 日终归集 core.js sweep: 先代币后 BNB 预留 gas / 精确余额 / 灰尘跳过 / 白名单与母账户永不被归集
+ *   --- v1.13.0 (2.txt) 钱包角色 / 按代理数生成 / 出资账户 / 次日重新注资 / 代理体检+亲和 ---
+ *   S46 钱包角色: 列表账号只出资不入场 + 按代理数生成游戏钱包(P×每代理)并下发资金
+ *   S47 资金账户按需补足: 游戏钱包缺 USDT → 所属列表账号补足门票 → 入场
+ *   S48 归集默认目标: 未配置 SWEEP_ACCOUNT → 各游戏钱包归集回自己的出资列表账号
+ *   S49 次日重新注资: 昨日 swept 的游戏钱包按 GAME_WALLET_FUND_TIME 重新注资 → 恢复调度入场
+ *   S50 代理体检 + 代理↔RPC 同区亲和 + 钱包→代理绑定持久化
+ *   S51 归集安全加固: 钱包有代币缺 BNB gas → 列表账户预补 gas 后全部转回(资金守恒无损失) + quarantined 钱包资金转回但记录保持 quarantined
  *
  * 用法: node test/sim/scenarios.js [--only S9] [--list] [--v9] [--ops]
  * 说明: 全程本地回环(链节点 + 许可 API + 官网绑定 API 都是本进程起的 mock), 不访问外网, 不花真钱。
@@ -93,7 +100,9 @@ const BASE_CONFIG = {
   //          SITE_DISCOVERY 默认关(仿真 GAME_URL 是拒绝连接的本地端口)；站点探测场景单独打开
   BROWSER_AUTO: false, EXTENSION_MODE: 'off', CAPTCHA_AUTO_SOLVE: false, FSTAR_ENABLED: false,
   SITE_DISCOVERY: false,
-  FSTAR_ROOMS: [0, 1, 2]
+  FSTAR_ROOMS: [0, 1, 2],
+  // v1.13.0: 新默认(日终归集/次日注资/代理体检)由专门场景验证；旧场景显式关掉，避免时间/网络依赖造成偶发
+  SWEEP_ENABLED: false, PROXY_HEALTHCHECK: false
 };
 const BASE_ENV = {
   FTS_POLL_MS: '300', FTS_TX_WAIT_MS: '5000', FTS_DRAIN_MS: '1500',
@@ -158,7 +167,8 @@ class Sim {
     for (let i = 0; i < n; i++) {
       const w = ethers.Wallet.createRandom();
       this.world.fund(w.address, { bnb, usdt, fts });
-      this.wallets.push({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO, w });
+      // v1.13.0 (2.txt): 仿真账号 = 脚本生成的游戏钱包(ROLE=game)；列表账号(只出资)由专门场景用 rawWallets 构造
+      this.wallets.push({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO, ROLE: 'game', w });
       out.push(w);
     }
     return out;
@@ -178,7 +188,7 @@ class Sim {
     }
     fs.writeFileSync(path.join(this.dir, 'config.json'), JSON.stringify(Object.assign({}, BASE_CONFIG, config), null, 2));
     fs.writeFileSync(path.join(this.dir, 'wallets.json'),
-      JSON.stringify(rawWallets || { wallets: this.wallets.map(({ ADDRESS, PRIVATE_KEY, REFERRER }) => ({ ADDRESS, PRIVATE_KEY, REFERRER })) }, null, 2));
+      JSON.stringify(rawWallets || { wallets: this.wallets.map(({ ADDRESS, PRIVATE_KEY, REFERRER, ROLE }) => ({ ADDRESS, PRIVATE_KEY, REFERRER, ROLE })) }, null, 2));
   }
   start(mode = 'run', env = {}) {
     const poolEnv = {
@@ -518,7 +528,7 @@ scenario('S8 v1.11.0 每日场次新语义: 开启 1 场 / 开启 0 场(不是�
     const w = ethers.Wallet.createRandom();
     simD.world.fund(w.address, { bnb: 1, usdt: 1000 });
     openRoom0(simD.world, { count: 35, round: 1 });
-    simD.writeFiles({}, { rawWallets: { wallets: [{ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO, DAILY_ENTRY_LIMIT_ENABLED: true, DAILY_ENTRY_LIMIT: 0 }] } });
+    simD.writeFiles({}, { rawWallets: { wallets: [{ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO, ROLE: 'game', DAILY_ENTRY_LIMIT_ENABLED: true, DAILY_ENTRY_LIMIT: 0 }] } });
     simD.start('run');
     check('账号级 0 场: 提示本账号不允许入场', await simD.waitLog(/跳过入场: 本账号每日场次限制为 0 场\(不允许入场/, 15000), simD.lines.slice(-5).join(' | '));
     await sleep(1200);
@@ -1326,9 +1336,9 @@ scenario('S33 灵活资金决策 FTS 凑单: 子币门票不足从富余账号�
     }, {
       rawWallets: {
         wallets: [
-          { ADDRESS: wA.address, PRIVATE_KEY: wA.privateKey, REFERRER: ADDR.ZERO },
+          { ADDRESS: wA.address, PRIVATE_KEY: wA.privateKey, REFERRER: ADDR.ZERO, ROLE: 'game' },
           // B 只是资金 donor(抢位区间设成永远不满足), 避免 B 自己也入场干扰账目
-          { ADDRESS: wB.address, PRIVATE_KEY: wB.privateKey, REFERRER: ADDR.ZERO, SNIPE_MIN_COUNT: 500, SNIPE_MAX_COUNT: 600 }
+          { ADDRESS: wB.address, PRIVATE_KEY: wB.privateKey, REFERRER: ADDR.ZERO, ROLE: 'game', SNIPE_MIN_COUNT: 500, SNIPE_MAX_COUNT: 600 }
         ]
       }
     });
@@ -1659,20 +1669,21 @@ scenario('S40 钱包受限归因 + 自动创建新钱包并下发最小运营资
     const px1 = await sim.addProxy({ name: 'px1' });
     const px2 = await sim.addProxy({ name: 'px2' });
     openRoom0(sim.world, { count: 35, round: 1 });
-    const rec = w => ({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey.slice(2), REFERRER: ADDR.ZERO });
+    const rec = w => ({ ADDRESS: w.address, PRIVATE_KEY: w.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'game' });
     sim.writeFiles({
       PROXY_POOL: [{ url: px1.url }, { url: px2.url }], PROXY_CAPACITY_C: 6, PROXY_WINDOW_MS: 60000,
       WALLET_AUTO_CREATE: true, WALLET_PARENT_ACCOUNT: parent.address, WALLET_AUTO_FUND: true, WALLET_FUND_BNB: 0.01, WALLET_FUND_USDT: 20,
     }, { rawWallets: { wallets: [
       rec(w0), rec(w1), rec(w2),
-      Object.assign(rec(parent), { SNIPE_MIN_COUNT: 999, SNIPE_MAX_COUNT: 1000, ROLE: 'list' }),
+      Object.assign(rec(parent), { SNIPE_MIN_COUNT: 999, SNIPE_MAX_COUNT: 1000, ROLE: 'list' }),   // 列表账号=资金账户, 只出资不入场
     ] } });
     const parentUsdt0 = BigInt(sim.world.acct(parent.address).usdt);
     sim.start('run');
     const stopPump = pumpBlocks(sim);
     check('S40 应用层拒绝 → 换干净代理复核(留证据)', await sim.waitLog(/\[归因\] 应用层拒绝\(code=WALLET_REJECTED\) → 换干净代理复核/, 20000));
     check('S40 钱包受限归因(多个干净代理被拒, 其它钱包正常)', await sim.waitLog(/\[归因\] 钱包封禁\/受限\(高置信度\) → 钱包 .* 在 2 个干净代理上被拒且其它钱包在同代理正常/, 30000));
-    check('S40 旧钱包停用/隔离(保留私钥与资产, 待人工处理)', await sim.waitLog(/\[归因\] 旧钱包已停用并标记 quarantined/, 10000));
+    check('S40 旧钱包停用/隔离(标记 quarantined=不可进行游戏, 保留私钥与记录不删除)', await sim.waitLog(/\[归因\] 旧钱包已停用并标记 quarantined\(不可进行游戏；保留私钥与记录、不删除\)/, 10000));
+    check('S40 隔离后立即把旧钱包资金转回列表账户(USDT 1000 + BNB → 母账户/列表账户)', await sim.waitLog(new RegExp('\\[归因\\] 受限钱包资金已转回列表账户 ' + parent.address + ': USDT,BNB; 钱包保持 quarantined'), 25000) && await sim.waitLog(/\[归集\] 完成: swept 归集 2 笔\[USDT,BNB\], 跳过 2 项; 钱包保持 已隔离\(quarantined，不可进行游戏\)，资金已转回列表账户/, 15000));
     check('S40 自动创建新钱包并加密登记', await sim.waitLog(/\[新钱包\] 已创建并加密登记: 0x[0-9a-fA-F]{40}/, 15000));
     const m = /\[新钱包\] 已创建并加密登记: (0x[0-9a-fA-F]{40})/.exec(sim.text());
     const newAddr = m ? m[1].toLowerCase() : null;
@@ -1686,13 +1697,13 @@ scenario('S40 钱包受限归因 + 自动创建新钱包并下发最小运营资
     check('S40 旧钱包 w0 从未入场(被拒), 其它两个正常钱包已入场', !sim.world.joined.has(lc(w0.address) + ':0:1') && sim.world.joined.has(lc(w1.address) + ':0:1') && sim.world.joined.has(lc(w2.address) + ':0:1'),
       JSON.stringify({ w0: sim.world.joined.has(lc(w0.address) + ':0:1'), w1: sim.world.joined.has(lc(w1.address) + ':0:1'), w2: sim.world.joined.has(lc(w2.address) + ':0:1') }));
     const parentA = sim.world.acct(parent.address);
-    check('S40 母账户下发 20 USDT 给新钱包', parentUsdt0 - BigInt(parentA.usdt) === parseUnits('20', 18), String(parentUsdt0 - BigInt(parentA.usdt)));
+    check('S40 列表账户(母账户)资金: +1000 USDT(隔离钱包归集转回) − 20 USDT(新钱包门票) = +980 USDT; BNB 约 +0.99(归集 1−gas 预留 − 下发 0.01)', BigInt(parentA.usdt) - parentUsdt0 === parseUnits('980', 18) && BigInt(parentA.bnb) - parseEther('1') > parseEther('0.989') && BigInt(parentA.bnb) - parseEther('1') < parseEther('0.99'), JSON.stringify({ du: String(BigInt(parentA.usdt) - parentUsdt0), db: String(BigInt(parentA.bnb) - parseEther('1')) }));
     check('S40 新钱包入账: USDT 20 − 门票 10 = 10; BNB 只下发最小运营 gas 0.01(仿真链不扣 gas 费, 精确等于下发额)', newAddr && BigInt(sim.world.acct(newAddr).usdt) === parseUnits('10', 18) && BigInt(sim.world.acct(newAddr).bnb) === parseEther('0.01'), newAddr ? JSON.stringify({ usdt: String(sim.world.acct(newAddr).usdt), bnb: String(sim.world.acct(newAddr).bnb) }) : 'n/a');
-    check('S40 旧钱包 w0 资产保留(未被转走/未归集), 仅消耗过 gas', BigInt(sim.world.acct(w0.address).usdt) === parseUnits('1000', 18) && BigInt(sim.world.acct(w0.address).bnb) > parseEther('0.9'));
+    check('S40 旧钱包 w0 代币已全部转回列表账户(USDT 清零), BNB 只剩 gas 预留零头(>0 且 <0.00001, 未丢失)', BigInt(sim.world.acct(w0.address).usdt) === 0n && BigInt(sim.world.acct(w0.address).bnb) > 0n && BigInt(sim.world.acct(w0.address).bnb) < parseEther('0.00001'), JSON.stringify({ u: String(sim.world.acct(w0.address).usdt), b: String(sim.world.acct(w0.address).bnb) }));
     const wl = sim.wadmin(['list']);
     let listed = [];
     try { listed = JSON.parse(wl.stdout.trim().split('\n').pop()); } catch (e) { listed = []; }
-    check('S40 wallets.json 已登记新钱包(共 5 条, 新钱包在列表中)', wl.code === 0 && listed.length === 5 && listed.some(x => String(x.address).toLowerCase() === newAddr), 'listed=' + listed.length);
+    check('S40 wallets.json 已登记新钱包(共 5 条, 新钱包在列表中; 旧钱包记录保留且 STATUS=quarantined 不可进行游戏)', wl.code === 0 && listed.length === 5 && listed.some(x => String(x.address).toLowerCase() === newAddr) && listed.some(x => String(x.address).toLowerCase() === lc(w0.address) && x.status === 'quarantined'), 'listed=' + listed.length + ' ' + JSON.stringify(listed.map(x => [x.role, x.status])));
     check('S40 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
   } finally { await sim.stop(); }
 }, 150000);
@@ -1905,7 +1916,8 @@ scenario('S45 日终归集(core.js sweep): 先代币后 BNB 预留 gas / 精确�
     sim.start('sweep');
     const ex = await sim.waitExit(60000);
     check('S45 core.js sweep 正常退出(exit 0)', !!ex && ex.code === 0, ex ? ('exit ' + ex.code) : '未退出');
-    check('S45 只把托管工作钱包列入归集(2 个), 受保护账户=2 个永不被归集', await sim.waitLog(new RegExp('\\[归集\\] 触发=manual 目标=' + parent.address + ' 工作钱包=2 个; 受保护账户\\(列表/母账户/主账户\\)=2 个'), 5000));
+    // v1.13.0: 非游戏钱包(未托管/普通账号)一律视为资金账户(列表账号) → 也受保护；这里受保护 = parent + w4 + w2 = 3
+    check('S45 只把托管工作钱包列入归集(2 个), 受保护账户=3 个(含非游戏钱包 w2)永不被归集', await sim.waitLog(new RegExp('\\[归集\\] 触发=manual 目标=' + parent.address + ' 工作钱包=2 个; 受保护账户\\(列表/母账户/主账户\\)=3 个'), 5000));
     const sw = sim.world.stats.sends.filter(s => lc(s.from) === lc(w1.address));
     const order = sw.map(s => lc(s.to) === lc(parent.address) ? 'BNB' : (lc(s.to) === lc(ADDR.USDT) ? 'USDT' : (lc(s.to) === lc(ADDR.FSTAR_FTS) ? 'FTS' : (lc(s.to) === lc(ADDR.FSTAR_TOKEN) ? 'FSTAR' : lc(s.to)))));
     check('S45 归集顺序: 先代币(USDT→FTS→FSTAR) 后原生 BNB, 共 4 笔', order.join(',') === 'USDT,FTS,FSTAR,BNB', order.join(','));
@@ -1923,6 +1935,204 @@ scenario('S45 日终归集(core.js sweep): 先代币后 BNB 预留 gas / 精确�
     const wl = sim.wadmin(['count']);
     check('S45 归集后 wallets.json 仍可读(5 个钱包)', wl.code === 0 && wl.stdout.trim() === '5', wl.out.trim().slice(0, 120));
     check('S45 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+
+// ================= v1.13.0 (2.txt): 钱包角色 / 按代理数生成游戏钱包 / 资金账户按需补足 / 归集回列表账号 / 次日重新注资 / 代理体检+亲和 =================
+
+scenario('S46 钱包角色(2.txt): 列表账号只出资不入场 + 脚本按代理数生成游戏钱包并下发资金', async () => {
+  const sim = new Sim('S46');
+  try {
+    await sim.addNode({});
+    await sim.addPermitApi();
+    const px1 = await sim.addProxy({ name: 'px1' });
+    const px2 = await sim.addProxy({ name: 'px2' });
+    const list = ethers.Wallet.createRandom();
+    sim.world.fund(list.address, { bnb: 1, usdt: 100 });
+    openRoom0(sim.world, { count: 35, round: 1 });
+    sim.writeFiles({
+      PROXY_POOL: [{ url: px1.url, type: 'datacenter' }, { url: px2.url, type: 'datacenter' }],
+      PROXY_CAPACITY_C: 6, PROXY_WINDOW_MS: 60000,
+      WALLET_AUTO_CREATE: true, WALLET_AUTO_FUND: true, WALLET_FUND_BNB: 0.01, WALLET_FUND_USDT: 10,
+      GAME_WALLETS_PER_PROXY: 1,
+    }, { rawWallets: { wallets: [
+      { ADDRESS: list.address, PRIVATE_KEY: list.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'list' },
+    ] } });
+    sim.start('run');
+    const stopPump = pumpBlocks(sim);
+    check('S46 启动摘要: 列表账号只出资不入场 / 游戏钱包按代理数生成(P=2 × 每代理 1 = 目标 2 个)', await sim.waitLog(/\[v1\.13\.0\] 钱包角色: 列表账号\(资金账户\)=只出资不入场.*可用代理 P=2 × 每代理 1 个 = 目标 2 个/, 15000));
+    check('S46 列表账号加载为资金账户(不参与入场)', await sim.waitLog(/账号加载完成.*资金账户\(列表账号, 只出资不入场\)/, 10000));
+    check('S46 按代理数生成: 现有 0 → 新生成并添加 2 个游戏钱包(资金账户=列表账号)', await sim.waitLog(new RegExp('\\[钱包生成\\] 按代理数生成游戏钱包: 可用代理 P=2 × 每代理 1 个 = 目标 2 个；现有游戏钱包 0 个 → 新生成并添加 2 个；资金账户=' + list.address), 15000));
+    await sim.waitLog(/\[钱包生成\] 完成: 新生成并添加 2\/2 个游戏钱包/, 30000);
+    for (let i = 0; i < 200 && sim.v9Sends().length < 2; i++) { sim.world.advance(1); await sleep(150); }
+    const senders = [...new Set(sim.v9Sends().map(s => lc(s.from)))];
+    check('S46 生成的 2 个游戏钱包全部入场(各 1 笔, 共 2 笔)', sim.v9Sends().length === 2 && senders.length === 2 && !senders.includes(lc(list.address)), 'sends=' + sim.v9Sends().length + ' senders=' + senders.length);
+    check('S46 列表账号(资金账户)从未入场(无链上 joined 记录)', ![...sim.world.joined.keys()].some(k => k.startsWith(lc(list.address) + ':')), JSON.stringify([...sim.world.joined.keys()]));
+    check('S46 资金账户为每个游戏钱包下发 0.01 BNB gas + 10 USDT 门票(各 2 次)', (sim.text().match(/已下发最小运营 BNB gas: 0\.01 BNB/g) || []).length === 2 && (sim.text().match(/已下发必要门票资金: 10 USDT/g) || []).length === 2, 'gas=' + (sim.text().match(/已下发最小运营 BNB gas: 0\.01 BNB/g) || []).length + ' usdt=' + (sim.text().match(/已下发必要门票资金: 10 USDT/g) || []).length);
+    const listSends = sim.world.stats.sends.filter(s => lc(s.from) === lc(list.address));
+    check('S46 列表账号只做过 4 笔下发转账(BNB/USDT × 2), 从未 approve/入场', listSends.length === 4 && listSends.every(s => s.fn === 'transfer' || s.fn === 'transfer-native') && listSends.filter(s => s.fn === 'transfer').length === 2 && listSends.filter(s => s.fn === 'transfer-native').length === 2, JSON.stringify(listSends.map(s => s.fn)));
+    check('S46 列表账号 USDT: 100 - 2×10(下发) = 80, 门票由游戏钱包自己付', BigInt(sim.world.acct(list.address).usdt) === parseUnits('80', 18), String(sim.world.acct(list.address).usdt));
+    check('S46 两个游戏钱包经不同代理入场(粘性亲和把 2 个钱包分到 2 个代理)', px1.stats.requests > 0 && px2.stats.requests > 0, JSON.stringify({ p1: px1.stats.requests, p2: px2.stats.requests }));
+    const wl = sim.wadmin(['list']);
+    const listed = wl.code === 0 ? JSON.parse(wl.stdout) : [];
+    const game = listed.filter(x => x.role === 'game');
+    check('S46 wallets.json 登记: 2 个游戏钱包(ROLE=game, FUNDED_BY=列表账号) + 1 个列表账号(资金账户)', listed.length === 3 && game.length === 2 && game.every(g => lc(g.fundedBy) === lc(list.address)) && listed.some(x => x.role === 'funding' && lc(x.address) === lc(list.address)), JSON.stringify(listed.map(x => [x.role, x.fundedBy])));
+    check('S46 入场的正是脚本生成的 2 个游戏钱包地址', game.length === 2 && senders.every(a => game.some(g => lc(g.address) === a)), JSON.stringify({ game: game.map(g => lc(g.address)), senders }));
+    stopPump();
+    check('S46 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 120000);
+
+scenario('S47 资金账户按需补足(2.txt): 游戏钱包缺 USDT 时由所属列表账号补足门票 → 入场成功', async () => {
+  const sim = new Sim('S47');
+  try {
+    await sim.addNode({});
+    await sim.addPermitApi();
+    const [wGame] = sim.addWallets(1, { bnb: 0.02, usdt: 0 });
+    const list = ethers.Wallet.createRandom();
+    sim.world.fund(list.address, { bnb: 1, usdt: 100 });
+    openRoom0(sim.world, { count: 35, round: 1 });
+    sim.writeFiles({ WALLET_AUTO_CREATE: true, GAME_WALLET_TOPUP: true, GAME_WALLETS_PER_PROXY: 1 }, { rawWallets: { wallets: [
+      { ADDRESS: list.address, PRIVATE_KEY: list.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'list' },
+      { ADDRESS: wGame.address, PRIVATE_KEY: wGame.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, FUNDED_BY: list.address, SOURCE: list.address, STATUS: 'active' },
+    ] } });
+    sim.start('run');
+    const stopPump = pumpBlocks(sim);
+    check('S47 游戏钱包 USDT 不足 → 由所属资金账户(列表账号)按需补足 10 USDT', await sim.waitLog(new RegExp('\\[资金账户\\] 已从 ' + list.address + ' 补 10\\.0 USDT'), 25000));
+    check('S47 链上转账: 列表账号 → USDT 合约 transfer(游戏钱包, 10 U)', await sim.waitSend(s => s.fn === 'transfer' && lc(s.from) === lc(list.address) && lc(s.to) === lc(ADDR.USDT) && lc(s.args[0]) === lc(wGame.address) && s.args[1] === parseUnits('10', 18).toString(), 15000, 'funder topup USDT'));
+    const en = await sim.waitV9Send(30000, 'V9 entry after topup');
+    check('S47 补足后游戏钱包成功入场', !!en && lc(en.from) === lc(wGame.address), en ? lc(en.from) : 'none');
+    check('S47 列表账号(资金账户)自己从未入场/从未授权', sim.v9Sends().every(s => lc(s.from) !== lc(list.address)) && ![...sim.world.joined.keys()].some(k => k.startsWith(lc(list.address) + ':')) && !sim.world.stats.sends.some(s => lc(s.from) === lc(list.address) && s.fn === 'approve'));
+    stopPump();
+    check('S47 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+scenario('S48 归集默认目标(2.txt): 未配置 SWEEP_ACCOUNT 时游戏钱包把全部资产转回自己的出资列表账号', async () => {
+  const sim = new Sim('S48');
+  try {
+    await sim.addNode({});
+    const list = ethers.Wallet.createRandom();
+    const w1 = ethers.Wallet.createRandom();
+    sim.world.fund(list.address, { bnb: 5, usdt: 100 });
+    sim.world.fund(w1.address, { bnb: 0.05, usdt: 12, fts: 5, fstar: 3 });
+    sim.writeFiles({ SWEEP_ENABLED: true, SWEEP_ACCOUNT: '', WALLET_PARENT_ACCOUNT: '', SWEEP_TOKENS: ['USDT', 'FTS', 'FSTAR'] }, { rawWallets: { wallets: [
+      { ADDRESS: list.address, PRIVATE_KEY: list.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'list' },
+      { ADDRESS: w1.address, PRIVATE_KEY: w1.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, FUNDED_BY: list.address, SOURCE: list.address, STATUS: 'active' },
+    ] } });
+    sim.start('sweep');
+    const ex = await sim.waitExit(60000);
+    check('S48 core.js sweep 正常退出(exit 0)', !!ex && ex.code === 0, ex ? ('exit ' + ex.code) : '未退出');
+    check('S48 未配置 SWEEP_ACCOUNT → 目标自动取游戏钱包的出资账户(列表账号)', await sim.waitLog(new RegExp('\\[归集\\] 触发=manual 目标=' + list.address + ' 工作钱包=1 个'), 5000));
+    const pa = sim.world.acct(list.address), a1 = sim.world.acct(w1.address);
+    check('S48 代币全部转回列表账号(12 USDT / 5 FTS / 3 FSTAR), 游戏钱包代币清零', BigInt(a1.usdt) === 0n && BigInt(a1.fts) === 0n && BigInt(a1.fstar) === 0n && BigInt(pa.usdt) - parseUnits('100', 18) === parseUnits('12', 18) && BigInt(pa.fts) === parseUnits('5', 18) && BigInt(pa.fstar) === parseUnits('3', 18), JSON.stringify({ u: String(a1.usdt), f: String(a1.fts), s: String(a1.fstar), pu: String(pa.usdt), pf: String(pa.fts), ps: String(pa.fstar) }));
+    check('S48 剩余 BNB 也归集回列表账号(列表账号约 +0.05 BNB, 游戏钱包只剩 gas 预留零头)', BigInt(pa.bnb) > parseEther('5.049') && BigInt(pa.bnb) < parseEther('5.05') && BigInt(a1.bnb) > 0n && BigInt(a1.bnb) < parseEther('0.00001'), JSON.stringify({ p: String(BigInt(pa.bnb) - parseEther('5')), w: String(a1.bnb) }));
+    check('S48 列表账号(资金账户)从未被归集/从未发起交易(4 笔都来自游戏钱包)', sim.world.stats.sends.every(s => lc(s.from) === lc(w1.address)) && sim.world.stats.sends.length === 4, 'sends=' + sim.world.stats.sends.length);
+    const wl = sim.wadmin(['list']);
+    const listed = wl.code === 0 ? JSON.parse(wl.stdout) : [];
+    const g = listed.find(x => x.role === 'game');
+    check('S48 归集后 wallets.json 标记游戏钱包 STATUS=swept(待次日重新注资)', wl.code === 0 && listed.length === 2 && !!g && g.status === 'swept', JSON.stringify(listed.map(x => [x.role, x.status])));
+    check('S48 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+scenario('S49 次日重新注资(2.txt): 昨日已归集的游戏钱包由资金账户重新注资(BNB+USDT) → 重新进入今日调度并入场', async () => {
+  const sim = new Sim('S49');
+  try {
+    await sim.addNode({});
+    await sim.addPermitApi();
+    const list = ethers.Wallet.createRandom();
+    const wGame = ethers.Wallet.createRandom();
+    sim.world.fund(list.address, { bnb: 1, usdt: 50 });
+    sim.world.fund(wGame.address, { bnb: 1000000000n, usdt: 0 });   // 昨日归集后只剩零头
+    const yest = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    openRoom0(sim.world, { count: 35, round: 1 });
+    sim.writeFiles({
+      WALLET_AUTO_CREATE: true, WALLET_AUTO_FUND: true, WALLET_FUND_BNB: 0.01, WALLET_FUND_USDT: 10,
+      GAME_WALLET_FUND_TIME: '00:00', GAME_WALLET_DAILY_REACTIVATE: true, SWEEP_ENABLED: true,
+    }, { rawWallets: { wallets: [
+      { ADDRESS: list.address, PRIVATE_KEY: list.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'list' },
+      { ADDRESS: wGame.address, PRIVATE_KEY: wGame.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, FUNDED_BY: list.address, SOURCE: list.address, STATUS: 'swept', SWEPT_AT: yest, SWEPT_TARGET: list.address },
+    ] } });
+    sim.start('run');
+    const stopPump = pumpBlocks(sim);
+    check('S49 启动加载: 游戏钱包标记 [昨日已归集, 待重新注资]', await sim.waitLog(/账号加载完成.*游戏钱包\(参与入场\).*昨日已归集/, 15000));
+    check('S49 到达注资时间(00:00) → 昨日已归集的游戏钱包 1 个 → 由资金账户重新注资', await sim.waitLog(/\[回收注资\] 触发=startup: 昨日已归集的游戏钱包 1 个/, 15000) && await sim.waitLog(/\[回收注资\] 重新下发 gas 0\.01 BNB/, 15000) && await sim.waitLog(/\[回收注资\] 重新下发门票 10 USDT/, 15000));
+    check('S49 注资完成日志: 由资金账户重新注资(10 USDT + 0.01 BNB)，重新进入今日调度', await sim.waitLog(/\[回收注资\] 已由资金账户 .* 重新注资\(10 USDT \+ 0\.01 BNB\).*重新进入今日调度/, 15000));
+    check('S49 资金账户余额: 50-10=40 USDT, BNB 1-0.01≈0.99', BigInt(sim.world.acct(list.address).usdt) === parseUnits('40', 18) && BigInt(sim.world.acct(list.address).bnb) > parseEther('0.98') && BigInt(sim.world.acct(list.address).bnb) <= parseEther('1'), JSON.stringify({ u: String(sim.world.acct(list.address).usdt), b: String(sim.world.acct(list.address).bnb) }));
+    const en = await sim.waitV9Send(30000, 'V9 entry after reactivation');
+    check('S49 重新注资后游戏钱包重新进入调度并入场成功', !!en && lc(en.from) === lc(wGame.address) && sim.world.joined.has(lc(wGame.address) + ':0:1'), en ? lc(en.from) : 'none');
+    check('S49 列表账号只出资, 从未入场', sim.v9Sends().every(s => lc(s.from) !== lc(list.address)) && ![...sim.world.joined.keys()].some(k => k.startsWith(lc(list.address) + ':')));
+    const wl = sim.wadmin(['list']);
+    const listed = wl.code === 0 ? JSON.parse(wl.stdout) : [];
+    check('S49 注资后 wallets.json 记录恢复 STATUS=active, 未重复生成新钱包', wl.code === 0 && listed.length === 2 && listed.some(x => x.role === 'game' && x.status === 'active'), JSON.stringify(listed.map(x => [x.role, x.status])));
+    stopPump();
+    check('S49 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 90000);
+
+scenario('S50 代理体检 + 代理↔RPC 同区亲和 + 钱包→代理绑定持久化: 死代理被冷却, 健康代理承接全部流量并绑定同区 RPC', async () => {
+  const sim = new Sim('S50');
+  try {
+    const n1 = await sim.addNode({ name: 'n1' });
+    const n2 = await sim.addNode({ name: 'n2' });
+    await sim.addPermitApi();
+    const pxGood = await sim.addProxy({ name: 'good' });
+    const pxBad = await sim.addProxy({ name: 'bad', mode: 'blackhole' });
+    sim.addWallets(2);
+    openRoom0(sim.world, { count: 35, round: 1 });
+    sim.writeFiles({
+      PROXY_POOL: [{ url: pxBad.url, type: 'datacenter', region: 'sg' }, { url: pxGood.url, type: 'datacenter', region: 'jp' }],
+      PROXY_CAPACITY_C: 6, PROXY_WINDOW_MS: 60000, PROXY_HEALTHCHECK: true, PROXY_HEALTH_TIMEOUT_MS: 1200,
+      RPC_REGION_MAP: { [n1.url]: 'us', [n2.url]: 'jp' },
+    });
+    sim.start('run');
+    const stopPump = pumpBlocks(sim);
+    check('S50 启动代理体检: 经代理 CONNECT 许可 API 主机:端口 隧道探测 可用 1/2 个代理', await sim.waitLog(/\[代理体检\] 经代理 CONNECT 127\.0\.0\.1:\d+ 隧道探测: 可用 1\/2 个代理/, 25000));
+    check('S50 不健康代理被冷却停用(不封禁；到期自动恢复)', await sim.waitLog(/\[代理体检\] 1 个代理隧道失败 → 冷却 \d+s 并暂停使用\(不封禁；冷却到期自动恢复\)/, 5000));
+    check('S50 代理↔RPC 同区亲和: 钱包绑定 jp 代理 → 同区 RPC 节点已绑定(' + n2.url.replace('https://', '') + ')', await sim.waitLog(new RegExp('\\[亲和\\] 钱包→代理 http://127\\.0\\.0\\.1:\\d+; 同区 RPC 节点已绑定: ' + n2.url.replace(/[.:]/g, '\\$&')), 15000));
+    const e = await sim.waitSend(() => sim.v9Sends().length >= 2, 40000, 'entries via healthy proxy');
+    check('S50 2 个钱包全部经健康代理入场(死代理不阻塞)', !!e && sim.v9Sends().length === 2 && pxGood.stats.forwarded >= 4, JSON.stringify({ good: pxGood.stats.forwarded, bad: pxBad.stats.requests }));
+    check('S50 死代理只收到体检 CONNECT(1 次请求), 无业务流量', pxBad.stats.requests <= 1 && pxBad.stats.forwarded === 0, 'badReq=' + pxBad.stats.requests);
+    check('S50 钱包→代理 粘性绑定已持久化(proxy-bindings.json 含 2 个钱包→同一健康代理)', await (async () => { for (let i = 0; i < 60; i++) { const f = path.join(sim.dir, 'proxy-bindings.json'); if (fs.existsSync(f)) { try { const j = JSON.parse(fs.readFileSync(f, 'utf8')); const vals = Object.values(j.bindings || {}); if (vals.length >= 2 && new Set(vals).size === 1) return true; } catch (x) { } } await sleep(250); } return false; })());
+    stopPump();
+    check('S50 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
+  } finally { await sim.stop(); }
+}, 120000);
+
+
+scenario('S51 归集安全加固(2.txt): (A) 游戏钱包有代币但缺 BNB gas → 列表账户先预补 gas → 代币+BNB 全部转回; (B) 已隔离(quarantined)钱包资金转回列表账户但记录保持 quarantined(不删除/不改 swept)', async () => {
+  const sim = new Sim('S51');
+  try {
+    await sim.addNode({});
+    const list = ethers.Wallet.createRandom();
+    const wA = ethers.Wallet.createRandom();   // 游戏钱包: 有代币但 BNB 几乎为 0(不够付归集 gas)
+    const wB = ethers.Wallet.createRandom();   // 已隔离(quarantined)的游戏钱包: 有余额待转回列表账户
+    sim.world.fund(list.address, { bnb: 5, usdt: 0 });
+    sim.world.fund(wA.address, { bnb: 1000000000n, usdt: 25, fts: 10, fstar: 0 });
+    sim.world.fund(wB.address, { bnb: 0.02, usdt: 7, fts: 0, fstar: 0 });
+    sim.writeFiles({ SWEEP_ENABLED: true, SWEEP_ACCOUNT: '', WALLET_PARENT_ACCOUNT: list.address, SWEEP_TOKENS: ['USDT', 'FTS', 'FSTAR'] }, { rawWallets: { wallets: [
+      { ADDRESS: list.address, PRIVATE_KEY: list.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'list' },
+      { ADDRESS: wA.address, PRIVATE_KEY: wA.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, FUNDED_BY: list.address, SOURCE: list.address, STATUS: 'active' },
+      { ADDRESS: wB.address, PRIVATE_KEY: wB.privateKey.slice(2), REFERRER: ADDR.ZERO, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, FUNDED_BY: list.address, SOURCE: list.address, STATUS: 'quarantined', QUARANTINE_REASON: 'test', QUARANTINED_AT: new Date().toISOString() },
+    ] } });
+    sim.start('sweep');
+    const ex = await sim.waitExit(60000);
+    check('S51 core.js sweep 正常退出(exit 0)', !!ex && ex.code === 0, ex ? ('exit ' + ex.code) : '未退出');
+    check('S51 (A) 归集前检测到游戏钱包有代币但 BNB 不够付归集 gas → 列表账户预补 gas', await sim.waitLog(new RegExp('\\[归集\\] 预补 gas: 列表账户 ' + list.address + ' → 游戏钱包 ' + wA.address + ' 0\\.0000\\d+ BNB'), 5000));
+    const aA = sim.world.acct(wA.address), aB = sim.world.acct(wB.address), al = sim.world.acct(list.address);
+    check('S51 (A) 预补后代币全部转回列表账户: wA USDT/FTS 清零, 列表账户 USDT=32(25+7), FTS=10', BigInt(aA.usdt) === 0n && BigInt(aA.fts) === 0n && BigInt(aB.usdt) === 0n && BigInt(al.usdt) === parseUnits('32', 18) && BigInt(al.fts) === parseUnits('10', 18), JSON.stringify({ au: String(aA.usdt), af: String(aA.fts), bu: String(aB.usdt), lu: String(al.usdt), lf: String(al.fts) }));
+    check('S51 (A/B) 资金守恒无损失: 列表账户 BNB + 两个游戏钱包剩余 BNB 零头 === 初始 BNB 总额(5 + 0.02 + 0.000000001)', BigInt(al.bnb) + BigInt(aA.bnb) + BigInt(aB.bnb) === parseEther('5') + parseEther('0.02') + 1000000000n, JSON.stringify({ l: String(al.bnb), a: String(aA.bnb), b: String(aB.bnb) }));
+    check('S51 (A/B) 两个游戏钱包 BNB 只剩 gas 预留/灰尘零头(wA 预补后余 <0.0001 灰尘阈值, wB 预留 <0.00001), 其余全部回到列表账户(+0.01998 BNB)', BigInt(aA.bnb) > 0n && BigInt(aA.bnb) < parseEther('0.0001') && BigInt(aB.bnb) > 0n && BigInt(aB.bnb) < parseEther('0.00001') && BigInt(al.bnb) > parseEther('5.0199') && BigInt(al.bnb) < parseEther('5.02'), JSON.stringify({ a: String(aA.bnb), b: String(aB.bnb), l: String(al.bnb) }));
+    check('S51 (B) 隔离钱包归集日志: 钱包保持 已隔离(quarantined，不可进行游戏)，资金已转回列表账户', await sim.waitLog(/\[归集\] 完成: swept 归集 2 笔\[USDT,BNB\], 跳过 2 项; 钱包保持 已隔离\(quarantined，不可进行游戏\)，资金已转回列表账户/, 5000));
+    const wl = sim.wadmin(['list']);
+    const listed = wl.code === 0 ? JSON.parse(wl.stdout) : [];
+    const rA = listed.find(x => lc(x.address) === lc(wA.address));
+    const rB = listed.find(x => lc(x.address) === lc(wB.address));
+    check('S51 (B) wallets.json: 隔离钱包记录保留且 STATUS=quarantined(未被改成 swept、未删除), 普通游戏钱包 STATUS=swept', wl.code === 0 && listed.length === 3 && !!rA && rA.status === 'swept' && !!rB && rB.status === 'quarantined' && rB.role === 'game', JSON.stringify(listed.map(x => [x.role, x.status])));
+    check('S51 列表账户只发过 1 笔交易(预补 gas), 从未发起归集/入场', sim.world.stats.sends.filter(s => lc(s.from) === lc(list.address)).length === 1 && sim.world.stats.sends.filter(s => lc(s.from) === lc(list.address))[0].fn === 'transfer-native', JSON.stringify(sim.world.stats.sends.map(s => [s.from.slice(0, 8), s.fn])));
+    check('S51 无未捕获异常', !/未捕获异常|FATAL/.test(sim.text()));
   } finally { await sim.stop(); }
 }, 90000);
 

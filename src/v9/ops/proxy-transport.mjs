@@ -1,11 +1,11 @@
 /**
- * v1.12.0 代理出口传输层：HTTP / HTTPS / SOCKS5（socks5 / socks5h，支持用户名密码认证）。
+ * v1.12.0 代理出口传输层：HTTP / HTTPS / SOCKS4 / SOCKS4a / SOCKS5 / SOCKS5h。
+ * v1.13.0: 补齐常见协议与参数（默认端口、SOCKS4/4a、HTTPS 代理 TLS 选项、超时/SNI 等）。
  *
  * 只负责把一次 HTTP(S) 请求经指定代理发出，返回 { status, headers, text }；不伪造 TLS 指纹，
- * 也不依赖伪造 TLS。用于许可 API 的 Node 侧传输（受管浏览器路径仍走真实页面上下文/浏览器代理）。
+ * 也不依赖伪造 TLS。用于许可 API 的 Node 侧传输与本地代理中继（受管浏览器路径走真实浏览器代理）。
  *
- * 错误对象带 code: 'PROXY_CONNECT_FAILED' | 'PROXY_AUTH_FAILED' | 'ETIMEDOUT' | 'ECONNREFUSED' 等，
- * 调用方据此决定「降级直连并告警」还是「严格模式停止」。
+ * 错误对象带 code: 'PROXY_CONNECT_FAILED' | 'PROXY_AUTH_FAILED' | 'ETIMEDOUT' | 'ECONNREFUSED' 等。
  */
 import net from 'node:net';
 import tls from 'node:tls';
@@ -13,19 +13,48 @@ import http from 'node:http';
 import https from 'node:https';
 import { FatrisError } from '../errors.mjs';
 
+export const PROXY_DEFAULT_PORTS = Object.freeze({ http: 80, https: 443, socks4: 1080, socks4a: 1080, socks5: 1080, socks5h: 1080 });
+export const PROXY_PROTOCOLS = Object.freeze(Object.keys(PROXY_DEFAULT_PORTS));
+
+function urlBool(v) {
+  return ['1', 'true', 'yes', 'on'].includes(String(v === undefined || v === null ? '' : v).trim().toLowerCase());
+}
+
 /**
- * Parse any supported proxy URL for this transport (HTTP/HTTPS/SOCKS4/5, SOCKS may carry user:pass).
- * Unlike network/proxy.mjs (browser launcher path), credentialed SOCKS is supported here.
+ * Parse any supported proxy URL / object for this transport.
+ * 支持: http:// https:// socks4:// socks4a:// socks5:// socks5h://，均可带 user:pass@（socks4 用 userid）。
+ * 常见参数（URL 查询串或对象字段）: timeoutMs/timeout、tlsInsecure/insecure(https 代理自签证书)、sni。
+ * 端口可省略（按协议默认 80/443/1080）。
  */
 export function parseProxyEndpoint(raw) {
+  let input = raw;
+  let extra = {};
+  if (raw && typeof raw === 'object') {
+    extra = raw;
+    input = raw.url || raw.proxy || raw.server || '';
+    if (input && typeof input === 'object') input = input.url || input.server || '';
+  }
   let u;
-  try { u = new URL(String(raw)); } catch { throw new FatrisError('PROXY_URL_INVALID', '代理 URL 无效'); }
-  if (!['http:', 'https:', 'socks4:', 'socks5:', 'socks5h:'].includes(u.protocol)) throw new FatrisError('PROXY_URL_INVALID', '代理协议不受支持');
-  if (!u.hostname || !u.port) throw new FatrisError('PROXY_URL_INVALID', '代理 URL 缺少主机或端口');
-  const protocol = u.protocol.replace(':', '');
-  const username = u.username ? decodeURIComponent(u.username) : null;
-  const password = u.password ? decodeURIComponent(u.password) : null;
-  return { protocol, host: u.hostname, port: Number(u.port), username, password, hasCredentials: Boolean(username || password) };
+  try { u = new URL(String(input)); } catch { throw new FatrisError('PROXY_URL_INVALID', '代理 URL 无效'); }
+  const protocol = u.protocol.replace(':', '').toLowerCase();
+  if (!PROXY_PROTOCOLS.includes(protocol)) throw new FatrisError('PROXY_URL_INVALID', `代理协议不受支持: ${protocol}（支持 ${PROXY_PROTOCOLS.join('/')}）`);
+  if (!u.hostname) throw new FatrisError('PROXY_URL_INVALID', '代理 URL 缺少主机');
+  const port = u.port ? Number(u.port) : PROXY_DEFAULT_PORTS[protocol];
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new FatrisError('PROXY_URL_INVALID', '代理端口无效');
+  // URL 里的用户名/密码优先；对象里也允许 username/user 与 password/pass 显式给出
+  const username = u.username ? decodeURIComponent(u.username) : (extra.username !== undefined && extra.username !== null ? String(extra.username) : (extra.user !== undefined && extra.user !== null ? String(extra.user) : null));
+  const password = u.password ? decodeURIComponent(u.password) : (extra.password !== undefined && extra.password !== null ? String(extra.password) : (extra.pass !== undefined && extra.pass !== null ? String(extra.pass) : null));
+  const q = u.searchParams;
+  const timeoutRaw = extra.timeoutMs ?? extra.timeout ?? q.get('timeoutMs') ?? q.get('timeout');
+  const timeoutMs = Number(timeoutRaw);
+  const tlsInsecure = urlBool(extra.tlsInsecure ?? extra.insecure ?? q.get('tlsInsecure') ?? q.get('insecure'));
+  const sni = extra.sni ? String(extra.sni) : (q.get('sni') || null);
+  return {
+    protocol, host: u.hostname, port, username, password,
+    hasCredentials: Boolean(username !== null || password !== null),
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : null,
+    tlsInsecure, sni,
+  };
 }
 
 function proxyErr(message, code) {
@@ -130,13 +159,48 @@ export async function socks5Connect({ proxyHost, proxyPort, username = null, pas
   }
 }
 
+/** SOCKS4 / SOCKS4a CONNECT（RFC/SOCKS4A 公开规范；userId 走 username 字段，无密码）。 */
+export async function socks4Connect({ proxyHost, proxyPort, userId = null, host, port, timeoutMs = 15000, useDomain = false }) {
+  const sock = await connectTcp(proxyHost, proxyPort, timeoutMs);
+  const reader = new SocketReader(sock);
+  try {
+    const portBuf = Buffer.from([(Number(port) >> 8) & 0xff, Number(port) & 0xff]);
+    const uid = Buffer.from(String(userId || ''), 'utf8');
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host));
+    let ipBuf = m ? Buffer.from(m.slice(1).map(Number)) : null;
+    let domainPart = Buffer.alloc(0);
+    // 主机名不是 IPv4（或显式 socks4a）→ SOCKS4a：DSTIP=0.0.0.1，域名跟在 USERID NUL 之后
+    if (!ipBuf || useDomain) {
+      ipBuf = Buffer.from([0, 0, 0, 1]);
+      domainPart = Buffer.concat([Buffer.from(String(host), 'utf8'), Buffer.from([0])]);
+    }
+    sock.write(Buffer.concat([Buffer.from([0x04, 0x01]), portBuf, ipBuf, uid, Buffer.from([0]), domainPart]));
+    const head = await reader.read(8);
+    if (head[0] !== 0x00 && head[0] !== 0x04) throw proxyErr('SOCKS4 响应版本错误', 'PROXY_CONNECT_FAILED');
+    if (head[1] !== 0x5a) {
+      const code = head[1] === 0x5c || head[1] === 0x5d ? 'PROXY_AUTH_FAILED' : 'PROXY_CONNECT_FAILED';
+      throw proxyErr(`SOCKS4 CONNECT 被拒绝 cd=0x${Number(head[1]).toString(16)}`, code);
+    }
+    reader.detach();
+    return sock;
+  } catch (e) {
+    try { sock.destroy(); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
 /** HTTP CONNECT tunnel through an HTTP(S) proxy. */
 export async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15000 }) {
   return new Promise((resolve, reject) => {
     const headers = { Host: `${host}:${port}`, Connection: 'keep-alive' };
     if (proxy.hasCredentials) headers['Proxy-Authorization'] = 'Basic ' + Buffer.from(`${proxy.username || ''}:${proxy.password || ''}`).toString('base64');
     const lib = proxy.protocol === 'https' ? https : http;
-    const req = lib.request({ host: proxy.host, port: proxy.port, method: 'CONNECT', path: `${host}:${port}`, headers, timeout: timeoutMs });
+    const opts = { host: proxy.host, port: proxy.port, method: 'CONNECT', path: `${host}:${port}`, headers, timeout: timeoutMs };
+    if (proxy.protocol === 'https') {
+      if (proxy.tlsInsecure) opts.rejectUnauthorized = false;
+      if (proxy.sni) opts.servername = proxy.sni;
+    }
+    const req = lib.request(opts);
     let settled = false;
     const done = (fn, v) => { if (settled) return; settled = true; fn(v); };
     req.once('connect', (res, socket, head) => {
@@ -148,6 +212,19 @@ export async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15000 }
     req.once('error', (e) => done(reject, e));
     req.end();
   });
+}
+
+/** Open a raw TCP tunnel to host:port through any supported proxy (http/https/socks4/4a/5/5h). */
+export async function openTunnelThroughProxy({ proxyUrl, host, port, timeoutMs = 15000 } = {}) {
+  const proxy = parseProxyEndpoint(proxyUrl);
+  const t = Number(timeoutMs) > 0 ? Number(timeoutMs) : (proxy.timeoutMs || 15000);
+  if (proxy.protocol === 'socks5' || proxy.protocol === 'socks5h') {
+    return socks5Connect({ proxyHost: proxy.host, proxyPort: proxy.port, username: proxy.username, password: proxy.password, host, port, timeoutMs: t });
+  }
+  if (proxy.protocol === 'socks4' || proxy.protocol === 'socks4a') {
+    return socks4Connect({ proxyHost: proxy.host, proxyPort: proxy.port, userId: proxy.username, host, port, timeoutMs: t, useDomain: proxy.protocol === 'socks4a' });
+  }
+  return httpConnectTunnel({ proxy, host, port, timeoutMs: t });
 }
 
 function normalizeHeaders(headers) {
@@ -194,8 +271,10 @@ function requestOverSocket({ socket, isHttps, host, port, path, method, headers,
  * Send a single HTTP(S) request through a proxy.
  * @returns {Promise<{status:number, headers:object, text:string}>}
  */
-export async function requestViaProxy({ proxyUrl, url, method = 'POST', headers = {}, body = '', timeoutMs = 20000 } = {}) {
+export async function requestViaProxy({ proxyUrl, url, method = 'POST', headers = {}, body = '', timeoutMs = null } = {}) {
   const proxy = parseProxyEndpoint(proxyUrl);      // throws FatrisError(PROXY_URL_INVALID) on malformed URL
+  const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : (proxy.timeoutMs || 20000);
+  timeoutMs = effectiveTimeout;
   const target = new URL(url);
   const isHttps = target.protocol === 'https:';
   const host = target.hostname;
@@ -208,10 +287,7 @@ export async function requestViaProxy({ proxyUrl, url, method = 'POST', headers 
   const path = (target.pathname || '/') + (target.search || '');
 
   if (proxy.protocol.startsWith('socks')) {
-    const socket = await socks5Connect({
-      proxyHost: proxy.host, proxyPort: proxy.port, username: proxy.username, password: proxy.password,
-      host, port, timeoutMs,
-    });
+    const socket = await openTunnelThroughProxy({ proxyUrl: proxyUrl, host, port, timeoutMs });
     return requestOverSocket({ socket, isHttps, host, port, path, method, headers: reqHeaders, body: bodyBuf, timeoutMs, servername: host });
   }
 
@@ -222,10 +298,12 @@ export async function requestViaProxy({ proxyUrl, url, method = 'POST', headers 
       const h = { ...reqHeaders };
       if (proxy.hasCredentials) h['proxy-authorization'] = 'Basic ' + Buffer.from(`${proxy.username || ''}:${proxy.password || ''}`).toString('base64');
       const lib = proxy.protocol === 'https' ? https : http;
+      const opts = { host: proxy.host, port: proxy.port, method, path: target.href, headers: h };
+      if (proxy.protocol === 'https') { if (proxy.tlsInsecure) opts.rejectUnauthorized = false; if (proxy.sni) opts.servername = proxy.sni; }
       let settled = false;
       const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); fn(v); };
       const timer = setTimeout(() => { try { req.destroy(); } catch { /* ignore */ } done(reject, proxyErr('代理请求超时', 'ETIMEDOUT')); }, timeoutMs);
-      const req = lib.request({ host: proxy.host, port: proxy.port, method, path: target.href, headers: h }, (res) => {
+      const req = lib.request(opts, (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
         res.on('end', () => done(resolve, { status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));

@@ -73,7 +73,7 @@ check('mgr.rpc 把节点故障纳入transient', /nodeBroken/.test(core) && /isNo
 check('能力型故障冷却5分钟', /isNodeCallUnsupported\(lastErr\)\s*\?\s*300000/.test(core));
 check('网络类抖动分级冷却(5s起指数升级封顶300s)', /Math\.min\(300000, 5000 \* Math\.pow\(2, Math\.max\(0, usedNode\.failed - 1\)\)\)/.test(core));
 check('成功后清零连续失败计数', /node\.failed = 0;/.test(core));
-check('后台循环按账号错峰启动', /loopIdx\+\+ \* CFG\.ACCOUNT_STAGGER_MS/.test(core) && /setTimeout\(\(\) => claimLoop\(inst\), loopDelay\)/.test(core));
+check('后台循环按账号错峰启动', /loopIdx\+\+ \* CFG\.ACCOUNT_STAGGER_MS/.test(core) && /if \(loopDelay > 0\) setTimeout\(startLoops, loopDelay\); else startLoops\(\);/.test(core) && /const startLoops = \(\) => \{\s*claimLoop\(inst\);/.test(core));
 
 // 3) rotate 并行
 const rotateFn = core.slice(core.indexOf('async _rotate()'), core.indexOf('async rpc(fn'));

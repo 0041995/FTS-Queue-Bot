@@ -1,4 +1,35 @@
-# 迁移指南：v1.8.6 / v1.9.0 / v1.10.0 / v1.11.0 → v1.12.0
+# 迁移指南：v1.8.6 / v1.9.0 / v1.10.0 / v1.11.0 / v1.12.0 → v1.13.0
+
+## 0. 从 v1.12.0 升到 v1.13.0（2026-12-26，最短路径）
+
+- **原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1`；`config.json` / `wallets.json` 自动兼容、无需改文件。
+- **行为变化（务必先读）**：
+  1. **列表账号 → 资金账户（只出资，不再直接入场）**：v1.12.0 及以前，`wallets.json` 里的账号直接参与入场。v1.13.0 起，没有 `ROLE=game` / `MANAGED=true` / `ORIGIN=auto-created` 的账号一律视为**资金账户（列表账号）**：不再抢单、不组矿机、不参与 FTS 买卖（领取循环仍保留，仅取回该账号自己的退款/空投）。真正的入场由脚本**按可用代理数自动生成并添加的游戏钱包**完成（`ROLE=game`，`FUNDED_BY/SOURCE` = 出资的列表账号）。
+     - 没有任何游戏钱包且 `PROXY_POOL` 未配置（直连 P=1）时：会从余额最富的列表账号生成 1 个游戏钱包（`wallets.json` 追加记录，本地随机私钥，不落日志），并下发 `WALLET_FUND_BNB` + `WALLET_FUND_USDT`。
+     - 想手动指定"旧账号继续入场"（不推荐）：给该记录加 `"ROLE": "game"`。
+  2. **默认开启日终归集**（`SWEEP_ENABLED=true`）：每日 `SWEEP_TIME`（23:55 UTC+8）把游戏钱包的 USDT/FTS/FSTAR + 剩余 BNB 转回 `SWEEP_ACCOUNT`；未配置时自动转回其出资列表账号（`FUNDED_BY/SOURCE` → `WALLET_PARENT_ACCOUNT`）。不想自动归集：`SWEEP_ENABLED=false`。
+  3. **默认开启次日重新注资**（`GAME_WALLET_DAILY_REACTIVATE=true`，`GAME_WALLET_FUND_TIME=08:50` UTC+8）：昨日归集的游戏钱包到点由出资资金账户重新下发 `WALLET_FUND_USDT` + `WALLET_FUND_BNB`（+ `WALLET_FUND_FTS`），恢复 `STATUS=active` 后重新入场。
+  4. **`PROXY_FALLBACK_DIRECT` 默认 false**：代理失败不再回退本机公网 IP；要旧行为请显式设 `true`。
+  5. **`WALLET_AUTO_CREATE` 默认 true，新增 `WALLET_PROVISION=true`**：按可用代理数 × `GAME_WALLETS_PER_PROXY`（默认 1，且 ≤ 每代理容量 C）补齐游戏钱包；`WALLET_PARENT_ACCOUNT` 不再是唯一出资来源（未配置时自动选余额最富的资金账户）。
+  6. **默认 `ROOMS=[0,1,2,3]` + `ROOMS_AUTO=true`**：官方 2026-12-23 起主房为 Room 3；启动与每 5 分钟按链上 `roomCount()` 自动纳入新房间。
+  7. **FStar 默认地址改为官方新队列**：`FSTAR_QUEUE_ADDR=0xDAaC64BCa20392279530D0f484185ea4E720a744`、`FSTAR_ENTRY_VERIFIER_ADDR=0x8f20Ad9877E696e6637e64C9c6EE02768472307D`。**若你的 `config.json` 显式写了旧值 `0x2DC7…`（v1.12.0 示例配置里的值），请删除该行或改成新地址**——旧队列链上已停用（`enabled=false`、`roundsRemainingToday=0`）。`SITE_DISCOVERY=true` 时启动浅探测也会从官网 `/fstar/` 自动发现新地址并覆盖内存配置（仅当链上 `getCode` 通过）。
+- **被封禁钱包的行为变化**：钱包受限判决后只把记录标 `STATUS=quarantined`（**不再删除**，保留私钥与记录），并立即把该钱包剩余资金（先代币后 BNB，预留 gas）转回它的列表账户；记录保持 `quarantined`，重启后不入场、次日不会被重新注资；之后每次日终归集 / `--sweep` / 向导一键转回都会继续把它账上资金转回（但不会把状态改成 `swept`）。若确认误判，可手动把 `wallets.json` 里该记录的 `STATUS` 改回 `active`（若已被归集，需要自己把资金转回该钱包）。
+- **归集前 gas 预补**：归集时若某游戏钱包还有代币但 BNB 不足付归集 gas，会先从它的列表账户补 1.5× 所需 gas（`[归集] 预补 gas`），多余部分随 BNB 归集回列表账户。
+- **`--init` 向导 [10] 一键转回**：主菜单新增 `[10] 一键转回`，确认后立即执行 `node core.js sweep`，把新建/托管的游戏钱包资金全部转回各自列表账户（等价 `--sweep`）。
+- **`WALLET_FUND_BNB` 默认值 0.003 → 0.005**（与 `MIN_BNB_GAS` 对齐，新钱包/重新注资后首场前不必再补一笔 gas）；次日重新注资重试会先读钱包现有余额，只补缺的资产，不重复下发。
+- **FStar 许可需浏览器页面上下文**（2026-12-26 真实观测）：`BROWSER_AUTO=false` 时 FStar 许可 API 返回 403 `CLIENT_FORBIDDEN`（已归为 `BUSINESS`，不再当作封禁证据；启动会告警）。请保持默认 `BROWSER_AUTO=true`（受管浏览器）。
+- **新文件**：`proxy-bindings.json`（钱包→代理粘性绑定；只含代理 id 与钱包地址，不含凭证/私钥）。旧版本会忽略它。
+- **升级后第一次启动会发生什么**：
+  1. `[官网对齐]` 打印链上 `roomCount()` 与各房间状态；
+  2. `[代理体检]`（配了 `PROXY_POOL` 时）经每个代理 CONNECT 许可 API 同源主机，失败者冷却 5 分钟（不封禁）；
+  3. `[亲和]` 恢复/分配 钱包→代理 绑定并绑定同区 RPC 节点；
+  4. `[回收注资]` 若昨日有 `STATUS=swept/empty` 的游戏钱包且当前已过 `GAME_WALLET_FUND_TIME` → 由资金账户重新注资；
+  5. `[钱包生成]` 若游戏钱包数量 < 目标（可用代理 P × `GAME_WALLETS_PER_PROXY`）→ 生成并下发资金。
+- **需要检查的配置**（仅当你在 v1.12.0 的 `config.json` 里显式覆盖过这些值）：`FSTAR_QUEUE_ADDR`、`FSTAR_ENTRY_VERIFIER_ADDR`（旧值）、`ROOMS`（写死 `[0,1,2]` 时会自动并入 3；如不想看某房间可设 `ROOMS_AUTO=false` 后只写需要的房间）、`PROXY_FALLBACK_DIRECT`、`WALLET_AUTO_CREATE`、`SWEEP_ENABLED`、`WALLET_PARENT_ACCOUNT`（可选：指定唯一出资账户）。
+- **代理条目**：现在支持 `http/https/socks4/socks4a/socks5/socks5h`，并可在对象里写 `timeoutMs`、`tlsInsecure`、`sni`（或 URL 查询串 `?timeout=…&tlsInsecure=1&sni=…`）；带认证的 SOCKS 代理也可以用了。
+- **回滚**：覆盖旧版脚本即可；`wallets.json` 里多出的 `ROLE/FUNDED_BY/SOURCE/REACTIVATED_AT/LAST_FUNDED_BY/QUARANTINE_SWEEP_AT/STATUS=swept|empty|quarantined` 等字段旧版会忽略（但旧版会让所有账号重新入场；`STATUS=quarantined` 的钱包回滚后旧版不认识该状态，回滚前请人工确认）。
+
+---
 
 ## 0. 从 v1.11.0 升到 v1.12.0（2026-12-26，最短路径）
 

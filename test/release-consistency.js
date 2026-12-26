@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 发行一致性检查（v1.12.0）
+ * 发行一致性检查（v1.13.0）
  *
  * 保证"源代码、发行版、README、文档"对得上：
  *   - VERSION / README / RELEASE_NOTES / docs / core.js / v9 / 扩展 manifest 的版本号一致
@@ -12,6 +12,9 @@
  *   - v1.11.0 关键能力标记在源码/模板/更新脚本里确实存在（自动加密、wadmin、推荐人三级解析、FStar 领取、
  *     无限授权、登录竞态重试、并行入场、站点探测、验证码自动求解、Node 自动安装）
  *   - v1.12.0 关键能力标记（多代理池/封禁归因/自动建钱包/日终归集/静默失败/Gas 统计/资源提醒）与配置默认值
+ *   - v1.13.0 关键能力标记（官网对齐 Room 3 / FStar 新队列 / ROOMS_AUTO、列表账号只出资不入场 + 按代理数生成游戏钱包、
+ *     资金账户按需补足、归集回出资列表账号、次日重新注资、多协议代理 + 每代理独立浏览器/本地中继、代理体检、
+ *     绑定持久化 + 代理↔RPC 同区亲和、归因/静默失败误报修复）与配置默认值
  *   - 版本一致：VERSION = package.json.version = extension/manifest.json.version（工作流里有独立校验步骤）
  *   - 发版工作流走 tag 触发、跑全量测试（24 项，含 ops-modules 与 ops-sim-e2e）、使用统一的 RELEASE_NOTES.md
  *
@@ -21,7 +24,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const ROOT = path.dirname(__dirname);
-const VER = '1.12.0';
+const VER = '1.13.0';
 
 let bad = 0;
 function check(name, cond, detail) {
@@ -88,6 +91,24 @@ check('v9.js 打包了 ops 模块（__FTSV9.ops）', v9src_early.includes('BanAt
 check('运维调度门禁文件存在（ops-modules.test.mjs / ops-sim-e2e.js）', exists('test/ops-modules.test.mjs') && exists('test/ops-sim-e2e.js'));
 check('模板含 --sweep 模式', read('templates/autofts.sh.tpl').includes('--sweep)    MODE="sweep"') && read('templates/autofts.ps1.tpl').includes("$a -eq '--sweep'"));
 
+console.log('\n--- v1.13.0 源码能力标记（core.js / v9 / 发行） ---');
+check('官网对齐: 默认 ROOMS=[0,1,2,3] + ROOMS_AUTO + 链上 roomCount 自动对齐', core.includes("cfgArr(userCfg.ROOMS, [0, 1, 2, 3]") && core.includes("ROOMS_AUTO: cfgBool(") && core.includes('async function alignRoomsWithChain(') && core.includes("alignRoomsWithChain('startup')") && core.includes("ROOM_NAMES = { 0: '10U', 1: '50U', 2: '100U', 3: '10U' }"));
+check('FStar 新队列/新验签默认 + 新 ABI + 浅探测抓 /fstar/', core.includes("'0xDAaC64BCa20392279530D0f484185ea4E720a744'") && core.includes("'0x8f20Ad9877E696e6637e64C9c6EE02768472307D'") && core.includes('function roundScheduleEnforced(uint8 room) view returns (bool)') && core.includes("origin + '/fstar/'"));
+check('站点探测 UA 为普通浏览器 UA(不再自报 FTS-Bot-Contract-Sync)', !core.includes("'User-Agent': 'Mozilla/5.0 FTS-Bot-Contract-Sync'") && core.includes('SITE_FETCH_UA') && /SITE_FETCH_UA = 'Mozilla\/5\.0/.test(core));
+check('钱包角色: 列表账号(资金账户)只出资不入场 + 游戏钱包(ROLE=game)才入场', ['function isGameWalletRecord', 'function walletRoleOf', "canPlay: role === 'game'", "ROLE: 'game'", "ROLE: 'list'", '资金账户(列表账号, 只出资不入场)', 'if (!inst || inst.busy || !inst.canPlay || inst.quarantined || inst.swept) return;'].every(x => core.includes(x)));
+check('按代理数生成游戏钱包(P × GAME_WALLETS_PER_PROXY, 受余额约束)', ['function desiredGameWalletCount', 'function provisionGameWallets', 'function activeGameWallets', 'GAME_WALLETS_PER_PROXY', 'WALLET_PROVISION', '[钱包生成] 按', 'GAME_WALLET_TOPUP', 'GAME_WALLET_DAILY_REACTIVATE', 'GAME_WALLET_FUND_TIME', 'WALLET_FUND_FTS'].every(x => core.includes(x)));
+check('资金账户按需补足 + 日终归集回出资列表账号 + 次日重新注资', ['function funderTopUp', 'function pickFunderInstance', 'function resolveFunderFor', 'function sweepTargetFor', 'function reactivateSweptGameWallets', 'function refreshInstanceScheduling', '[回收注资]'].every(x => core.includes(x)));
+check('多协议代理 + 本地中继 + 每代理独立受管浏览器 + 代理体检 + 绑定持久化 + 同区亲和', ['function healthCheckProxies', 'function restoreProxyBindings', 'function saveProxyBindings', 'function applyProxyAffinity', 'function migrateWalletProxy', 'function affinityNodeFor', 'PROXY_HEALTHCHECK', 'PROXY_BINDINGS_FILE', '[代理体检]', '[亲和]'].every(x => core.includes(x)));
+check('v9 包: 本地中继 / 隧道体检 / SOCKS4 / 每代理浏览器状态', v9src_early.includes('startLocalRelay') && v9src_early.includes('probeProxyTunnel') && v9src_early.includes('socks4Connect') && v9src_early.includes('ANTI_LEAK_ARGS') && v9src_early.includes('proxy_relay_failed'));
+check('ops 模块新增 proxy-relay.mjs', exists('src/v9/ops/proxy-relay.mjs'));
+check('归因修正: BUSINESS / RATE_LIMITED 分类与不判钱包', v9src_early.includes('RATE_LIMITED') && /BUSINESS:\s*["']business["']/.test(v9src_early) && core.includes('cls.kind === V9OPS.OUTCOME.BUSINESS') && core.includes('cls.kind === V9OPS.OUTCOME.RATE_LIMITED'));
+check('静默失败误报修复: 块高差≥2 才判滞后 + 第二节点越过交易区块才判缺失', core.includes('hB - hA >= 2') && core.includes('第二节点已越过交易区块仍无回执且 nonce 未推进'));
+check('启动摘要含 [v1.13.0] 钱包角色行', core.includes('[v1.13.0] 钱包角色:'));
+check('默认 PROXY_FALLBACK_DIRECT=false / WALLET_AUTO_CREATE=true / SWEEP_ENABLED=true', /PROXY_FALLBACK_DIRECT: cfgBool\([^\n]*?, false, 'PROXY_FALLBACK_DIRECT'\)/.test(core) && /WALLET_AUTO_CREATE: cfgBool\([^\n]*?, true, 'WALLET_AUTO_CREATE'\)/.test(core) && /SWEEP_ENABLED: cfgBool\([^\n]*?, true, 'SWEEP_ENABLED'\)/.test(core));
+check('v1.13.0 归集安全加固: 归集前 gas 预补 / 隔离钱包资金转回且保持 quarantined / 注资重试不重复下发', ['async function topUpSweepGas', '[归集] 预补 gas:', "sweepAllWallets({ trigger: 'wallet-quarantined', only: [v.wallet], keepStatus: true })", '[归因] 受限钱包资金已转回列表账户', '钱包保持 已隔离(quarantined，不可进行游戏)，资金已转回列表账户', 'rec.QUARANTINE_SWEEP_AT = sweptAt', '跳过重复下发 gas'].every(x => core.includes(x)));
+check('v1.13.0 真实观测: CLIENT_FORBIDDEN(FStar 许可 API 需浏览器页面上下文) 归为 BUSINESS 不作封禁证据 + 启动提醒', read('src/v9/ops/attribution.mjs').includes("'CLIENT_FORBIDDEN'") && /BUSINESS_CODES[\s\S]*CLIENT_FORBIDDEN/.test(read('src/v9/ops/attribution.mjs')) && core.includes('BROWSER_AUTO=false 时 Node 最小请求头通道会得到 403 CLIENT_FORBIDDEN'));
+check('默认 WALLET_FUND_BNB=0.005 与 MIN_BNB_GAS 对齐', /WALLET_FUND_BNB: cfgNum\([^\n]*?, 0\.005, 'WALLET_FUND_BNB'\)/.test(core));
+
 console.log('\n--- v1.11.0 源码能力标记（V9 引擎 / 更新器） ---');
 const v9src = read('src/v9.js');
 check('src/v9.js 存在且含 V9+FStar 许可 API', v9src.includes('/api/fstar-permit') && v9src.includes('entry-permit'));
@@ -112,6 +133,8 @@ check('sh 模板：每日场次 0 = 当天 0 场 / 验证码自动识别', tsh.i
 check('ps1 模板：管道向导 / 每日场次 0 = 当天 0 场', tps.includes('FTS_ALLOW_PIPE_INIT') && tps.includes('0 = 当天 0 场'));
 check('sh 模板：缺 Node/npm 自动安装', tsh.includes('ensure_node_npm') && tsh.includes('install_node_binary') && tsh.includes('linux_pkg_update_install'));
 check('ps1 模板：缺 Node 自动安装', tps.includes('function Ensure-Node') && tps.includes('Find-NodeExe'));
+check('sh 模板：向导 [10] 一键转回(立即执行 core.js sweep 把新建游戏钱包资金转回列表账户)', tsh.includes('[10] 一键转回') && tsh.includes('wiz_sweep_back') && tsh.includes('10) wiz_sweep_back ;;') && tsh.includes('core.js" sweep'));
+check('ps1 模板：向导 [10] 一键转回(立即执行 core.js sweep 把新建游戏钱包资金转回列表账户)', tps.includes('[10] 一键转回') && tps.includes('function Invoke-SweepBack') && tps.includes("'10' { Invoke-SweepBack }") && tps.includes("Invoke-Core @('sweep')"));
 for (const f of ['scripts/update.sh', 'scripts/update.ps1']) {
   const s = read(f);
   check(f + ' 自动装 Node 运行时 + Token 解密', s.includes('decryptConfigSecret') && s.includes('UPDATE_TOKEN_ENC') && s.includes('FTS_GITHUB_API_BASE') && s.includes('ftssec1:') && (f.endsWith('.sh') ? s.includes('ensure_node_npm') && s.includes('install_node_binary') : s.includes('Find-NodeExe')));
@@ -134,6 +157,8 @@ check('README 说明自动更新默认关闭', readme.includes('默认关闭'));
 check('README 说明 WEB_AUTO_SYNC 默认 false', readme.includes('`WEB_AUTO_SYNC`') && readme.includes('`false`'));
 check('README 含 v1.11.0 关键设置', ['secret.key', 'CAPTCHA_AUTO_SOLVE', 'APPROVE_MODE', 'SITE_DISCOVERY', 'UPDATE_TOKEN_ENC', 'DAILY_ENTRY_LIMIT_ENABLED', 'FSTAR_DAILY_ENTRY_LIMIT_ENABLED', 'autofts-extension-' + VER, '删除单个账号'].every(s => readme.includes(s)));
 check('README 含 v1.12.0 关键设置/命令', ['PROXY_POOL', 'PROXY_CAPACITY_C', 'RPC_REGION_MAP', 'CAPACITY_POLICY', 'WALLET_AUTO_CREATE', 'WALLET_PARENT_ACCOUNT', 'SWEEP_ENABLED', 'SWEEP_GAS_RESERVE_PCT', 'SILENT_FAIL_DETECT', 'GAS_ACCELERATE', 'GAS_DAILY_ALERT_BNB', 'logs/alerts.jsonl', '--sweep', 'ops-sim-e2e', 'v1.12.0'].every(s => readme.includes(s)));
+check('README 含 v1.13.0 关键设置/命令', ['ROOMS_AUTO', 'GAME_WALLETS_PER_PROXY', 'WALLET_PROVISION', 'GAME_WALLET_TOPUP', 'GAME_WALLET_DAILY_REACTIVATE', 'GAME_WALLET_FUND_TIME', 'WALLET_FUND_FTS', 'PROXY_HEALTHCHECK', 'PROXY_BINDINGS_FILE', 'SOCKS4', 'startLocalRelay', '0xDAaC64BCa20392279530D0f484185ea4E720a744', 'Room 3', 'S46', 'S50', 'v1.13.0'].every(s => readme.includes(s)) );
+check('README 含 v1.13.0 收尾加固说明(一键转回 / 归集前 gas 预补 / 隔离钱包资金转回 / S51 / CLIENT_FORBIDDEN / quarantined)', ['一键转回', '归集前 gas 预补', 'S51', 'CLIENT_FORBIDDEN', 'quarantined', 'M12', 'M13'].every(s => readme.includes(s)));
 
 console.log('\n--- 示例配置默认值 ---');
 const cfg = JSON.parse(read('config.example.json'));
@@ -168,7 +193,8 @@ check('FSTAR_ENABLED 默认 true（同时入场）', cfg.FSTAR_ENABLED === true)
 check('FSTAR_ROOMS 默认 [0,1,2]', Array.isArray(cfg.FSTAR_ROOMS) && cfg.FSTAR_ROOMS.join(',') === '0,1,2');
 check('FSTAR_DAILY_ENTRY_LIMIT_ENABLED=false', cfg.FSTAR_DAILY_ENTRY_LIMIT_ENABLED === false);
 check('FSTAR_DAILY_ENTRY_LIMIT 默认 0', cfg.FSTAR_DAILY_ENTRY_LIMIT === 0);
-check('FSTAR_QUEUE_ADDR 默认官方 FStar 队列', cfg.FSTAR_QUEUE_ADDR === '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1');
+check('FSTAR_QUEUE_ADDR 默认官方 FStar 新队列(0xDAaC…)', cfg.FSTAR_QUEUE_ADDR === '0xDAaC64BCa20392279530D0f484185ea4E720a744');
+check('FSTAR_ENTRY_VERIFIER_ADDR 默认官方 FStar 新验签(0x8f20…)', cfg.FSTAR_ENTRY_VERIFIER_ADDR === '0x8f20Ad9877E696e6637e64C9c6EE02768472307D');
 check('FSTAR_API_BASE 默认官方 FStar 许可 API', cfg.FSTAR_API_BASE === 'https://fatris.fans/api/fstar-permit');
 check('FSTAR_GAME_URL 默认官方 FStar 门户', cfg.FSTAR_GAME_URL === 'https://fatris.fans/fstar/');
 check('FTS_TOKEN_ADDR 默认官方 FTS', cfg.FTS_TOKEN_ADDR === '0xe27023ef180541ce8dce4f507c7914b1f59fd96c');
@@ -176,10 +202,11 @@ check('PERMIT_API_BASE 默认官方 V9 许可 API', cfg.PERMIT_API_BASE === 'htt
 check('已移除 CHILD_* 占位设置', !Object.keys(cfg).some(k => k.startsWith('CHILD_')));
 check('v1.12.0: PROXY_POOL 默认空数组（直连单出口）', Array.isArray(cfg.PROXY_POOL) && cfg.PROXY_POOL.length === 0);
 check('v1.12.0: PROXY_CAPACITY_C=6 / PROXY_WINDOW_MS=600000 / 冷却 300000 / 封禁 3600000', cfg.PROXY_CAPACITY_C === 6 && cfg.PROXY_WINDOW_MS === 600000 && cfg.PROXY_COOLDOWN_MS === 300000 && cfg.PROXY_BAN_COOLDOWN_MS === 3600000);
-check('v1.12.0: PROXY_STRICT=false / PROXY_FALLBACK_DIRECT=true / PROXY_ATTRIBUTION=true', cfg.PROXY_STRICT === false && cfg.PROXY_FALLBACK_DIRECT === true && cfg.PROXY_ATTRIBUTION === true);
+check('v1.12.0/v1.13.0: PROXY_STRICT=false / PROXY_FALLBACK_DIRECT=false(不再静默回退直连) / PROXY_ATTRIBUTION=true / PROXY_HEALTHCHECK=true / PROXY_BINDINGS_FILE', cfg.PROXY_STRICT === false && cfg.PROXY_FALLBACK_DIRECT === false && cfg.PROXY_ATTRIBUTION === true && cfg.PROXY_HEALTHCHECK === true && cfg.PROXY_HEALTH_TIMEOUT_MS === 8000 && cfg.PROXY_BINDINGS_FILE === 'proxy-bindings.json');
 check('v1.12.0: CAPACITY_POLICY=warn / CAPACITY_ACK=false / RPC_REGION_MAP={}', cfg.CAPACITY_POLICY === 'warn' && cfg.CAPACITY_ACK === false && cfg.RPC_REGION_MAP && Object.keys(cfg.RPC_REGION_MAP).length === 0);
-check('v1.12.0: WALLET_AUTO_CREATE=false / WALLET_FUND_BNB=0.003 / WALLET_FUND_USDT=10', cfg.WALLET_AUTO_CREATE === false && cfg.WALLET_AUTO_FUND === true && cfg.WALLET_FUND_BNB === 0.003 && cfg.WALLET_FUND_USDT === 10);
-check('v1.12.0: SWEEP_ENABLED=false / SWEEP_TIME=23:55 / SWEEP_GAS_RESERVE_PCT=130 / SWEEP_DUST 含 BNB', cfg.SWEEP_ENABLED === false && cfg.SWEEP_TIME === '23:55' && cfg.SWEEP_GAS_RESERVE_PCT === 130 && cfg.SWEEP_DUST && cfg.SWEEP_DUST.BNB === '0.0001');
+check('v1.13.0: WALLET_AUTO_CREATE=true / WALLET_PROVISION=true / GAME_WALLETS_PER_PROXY=1 / GAME_WALLET_TOPUP=true / GAME_WALLET_DAILY_REACTIVATE=true / GAME_WALLET_FUND_TIME=08:50 / WALLET_FUND_FTS=0', cfg.WALLET_AUTO_CREATE === true && cfg.WALLET_AUTO_FUND === true && cfg.WALLET_FUND_BNB === 0.005 && cfg.WALLET_FUND_USDT === 10 && cfg.WALLET_FUND_FTS === 0 && cfg.WALLET_PROVISION === true && cfg.GAME_WALLETS_PER_PROXY === 1 && cfg.GAME_WALLET_TOPUP === true && cfg.GAME_WALLET_DAILY_REACTIVATE === true && cfg.GAME_WALLET_FUND_TIME === '08:50');
+check('v1.13.0: SWEEP_ENABLED=true(默认日终归集) / SWEEP_TIME=23:55 / SWEEP_GAS_RESERVE_PCT=130 / SWEEP_DUST 含 BNB', cfg.SWEEP_ENABLED === true && cfg.SWEEP_TIME === '23:55' && cfg.SWEEP_GAS_RESERVE_PCT === 130 && cfg.SWEEP_DUST && cfg.SWEEP_DUST.BNB === '0.0001');
+check('v1.13.0: ROOMS=[0,1,2,3] / ROOMS_AUTO=true', Array.isArray(cfg.ROOMS) && cfg.ROOMS.join(',') === '0,1,2,3' && cfg.ROOMS_AUTO === true);
 check('v1.12.0: SILENT_FAIL_DETECT=true / SILENT_FAIL_THRESHOLD=2 / SILENT_FAIL_COOLDOWN_MS=60000', cfg.SILENT_FAIL_DETECT === true && cfg.SILENT_FAIL_THRESHOLD === 2 && cfg.SILENT_FAIL_COOLDOWN_MS === 60000);
 check('v1.12.0: GAS_ACCELERATE=false / GAS_DAILY_ALERT_BNB=0.01 / GAS_SPIKE_FACTOR=5', cfg.GAS_ACCELERATE === false && cfg.GAS_DAILY_ALERT_BNB === 0.01 && cfg.GAS_SPIKE_FACTOR === 5);
 
@@ -204,7 +231,10 @@ if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
   check('dist/autofts.sh 内嵌 V9/FStar 许可引擎', dsh.includes('api/fstar-permit') && dsh.includes('enterQueueWithPermit'));
   check('dist/autofts.sh 内嵌 v1.11.0 能力', ['function fstarClaimLoop', 'function cmdWalletAdmin', 'function detectReferrerFor', 'function discoverSiteConfig(', 'CAPTCHA_AUTO_SOLVE', 'AUTO_ENC_VERSION = 2', 'ensure_node_npm'].every(s => dsh.includes(s)));
   check('dist/autofts.sh 内嵌 v1.12.0 能力', ['function permitGate', 'function sweepAllWallets', 'function verifyTxOnChain', 'function reassessCapacity', 'function readConsensus', 'function createAndFundWorkingWallet', 'recordTxGas', 'WALLET_AUTO_CREATE', '[v1.12.0] 多代理调度=', 'BanAttributor', 'runWalletSweep', 'ops: ops_exports'].every(s => dsh.includes(s)));
+  check('dist/autofts.sh 内嵌 v1.13.0 能力', ['function alignRoomsWithChain', 'function provisionGameWallets', 'function reactivateSweptGameWallets', 'function funderTopUp', 'function healthCheckProxies', 'function applyProxyAffinity', 'startLocalRelay', 'probeProxyTunnel', 'socks4Connect', '[v1.13.0] 钱包角色:', 'GAME_WALLETS_PER_PROXY', '0xDAaC64BCa20392279530D0f484185ea4E720a744', 'proxy-bindings.json', 'ROOM_NAMES = { 0: \'10U\', 1: \'50U\', 2: \'100U\', 3: \'10U\' }'].every(s => dsh.includes(s)));
   check('dist/autofts.sh 含 --sweep 模式', dsh.includes('--sweep)    MODE="sweep"'));
+  check('dist/autofts.sh 内嵌 v1.13.0 归集加固 + 向导 [10] 一键转回 + CLIENT_FORBIDDEN 分类', ['async function topUpSweepGas', '[10] 一键转回', 'wiz_sweep_back', 'CLIENT_FORBIDDEN', '[归因] 受限钱包资金已转回列表账户', '跳过重复下发 gas'].every(s => dsh.includes(s)));
+  check('dist/autofts.ps1 内嵌向导 [10] 一键转回', read('dist/autofts.ps1').includes('Invoke-SweepBack') && read('dist/autofts.ps1').includes('[10] 一键转回'));
   check('dist/autofts.ps1 含 --sweep 模式', read('dist/autofts.ps1').includes("$a -eq '--sweep'"));
   check('dist/update.js 与 src/update.js 逐字节一致', sha('dist/update.js') === sha('src/update.js'));
   check('dist/update.sh 无残留占位符', !read('dist/update.sh').includes('@@'));
@@ -224,6 +254,8 @@ if (assets.every(a => exists('dist/' + a)) && exists('dist/SHA256SUMS.txt')) {
   check('dist 无旧版 1.10.0 扩展残留', oldExt.length === 0, oldExt.join(','));
   const oldExt11 = fs.readdirSync(path.join(ROOT, 'dist')).filter(n => /^autofts-extension-1\.11\.0\./.test(n));
   check('dist 无旧版 1.11.0 扩展残留', oldExt11.length === 0, oldExt11.join(','));
+  const oldExt12 = fs.readdirSync(path.join(ROOT, 'dist')).filter(n => /^autofts-extension-1\.12\.0\./.test(n));
+  check('dist 无旧版 1.12.0 扩展残留', oldExt12.length === 0, oldExt12.join(','));
 }
 
 console.log('\n--- 发版工作流 ---');

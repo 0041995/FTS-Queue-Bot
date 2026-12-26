@@ -36,7 +36,7 @@ usage() {
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
-  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出
+  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出（--init 向导 [10] 一键转回 同效）
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -51,7 +51,7 @@ usage() {
   --probe  ->  --init  ->  --selftest  ->  --dry-run  ->  --run
 
 常用可调项(都在 --init 向导里，也可直接改 config.json):
-  ROOMS              参与房间 0=10U 1=50U 2=100U
+  ROOMS              参与房间 0=10U 1=50U 2=100U 3=10U主房（默认 ROOMS_AUTO 会按链上 roomCount 自动纳入全部房间）
   SNIPE_MIN_COUNT / SNIPE_MAX_COUNT  抢单人数区间，默认 30/60
   SNIPE_DELAY_MS     抢单延迟(毫秒)，默认 0
   GAS_GWEI           固定 gas 价，默认 0.05；写 null 则改为自动(按链上价 × GAS_MULT)
@@ -478,7 +478,7 @@ fi
 #   · 网站只填 GAME_URL(主域名或域名下任意网页)，子母币合约/市场合约/许可方式自动探测
 #   · GitHub Token 只经 wadmin 加密保存(UPDATE_TOKEN_ENC)，界面与配置都不留明文
 
-WIZ_ROOMS="0,1,2"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
+WIZ_ROOMS="0,1,2,3"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
 WIZ_GAS_MODE="fixed"; WIZ_GAS_FIXED="0.05"; WIZ_GAS_MAX="10"; WIZ_GAS_MULT="1.25"
 WIZ_CLAIM="20"; WIZ_BNB="0.005"
 WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
@@ -672,7 +672,7 @@ wiz_load() {
   case "$WIZ_CLAIM_WIN" in 0|1) ;; *) WIZ_CLAIM_WIN=1 ;; esac
   case "$WIZ_MINER_MODE" in old|new|both) ;; *) WIZ_MINER_MODE=old ;; esac
   case "$WIZ_FLEX" in 0|1) ;; *) WIZ_FLEX=0 ;; esac
-  [[ "$WIZ_ROOMS" =~ ^[0-2](,[0-2])*$ ]] || WIZ_ROOMS="0,1,2"
+  [[ "$WIZ_ROOMS" =~ ^([0-9]|1[0-5])(,([0-9]|1[0-5]))*$ ]] || WIZ_ROOMS="0,1,2,3"
   case "$WIZ_APPROVE_MODE" in infinite|webpage|rounds|usd) ;; *) WIZ_APPROVE_MODE=infinite ;; esac
   if [[ ! "$WIZ_APPROVE_ROUNDS" =~ ^[0-9]{1,3}$ ]] || [ "$WIZ_APPROVE_ROUNDS" -lt 1 ]; then WIZ_APPROVE_ROUNDS=1; fi
   if [ -n "$WIZ_APPROVE_USD" ] && [[ ! "$WIZ_APPROVE_USD" =~ ^[0-9]+([.][0-9]+)?$ ]]; then WIZ_APPROVE_USD=""; fi
@@ -918,12 +918,13 @@ wiz_edit_rooms() {
   wiz_header
   echo "    ---- V9 参与房间 ----"
   echo "    选择参与的房间(可多选，逗号分隔)"
-  echo "      0 = 10U    1 = 50U    2 = 100U"
+  echo "      0 = 10U(旧)  1 = 50U  2 = 100U(旧)  3 = 10U 主房(200席)"
+  echo "      提示: 默认 ROOMS_AUTO=true 会按链上 roomCount() 自动纳入官方全部房间，这里只是附加清单"
   echo "    当前: ${WIZ_ROOMS}"
-  read -r -p "    请输入(如 0 或 0,1): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  read -r -p "    请输入(如 0,1,2,3): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
   v="${v:-$WIZ_ROOMS}"; v="${v// /}"
-  if [[ ! "$v" =~ ^[0-2](,[0-2])*$ ]]; then warn_msg "只能填 0/1/2，用英文逗号分隔"; sleep 1; return; fi
-  for i in 0 1 2; do case ",$v," in *",$i,"*) out="${out:+$out,}$i" ;; esac; done
+  if [[ ! "$v" =~ ^([0-9]|1[0-5])(,([0-9]|1[0-5]))*$ ]]; then warn_msg "只能填 0~15 的房间号，用英文逗号分隔"; sleep 1; return; fi
+  for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do case ",$v," in *",$i,"*) out="${out:+$out,}$i" ;; esac; done
   WIZ_ROOMS="$out"
 }
 
@@ -1448,7 +1449,7 @@ wiz_defaults() {
   read -r -p "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N): " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
   case "$a" in
     [Yy]*)
-      WIZ_ROOMS="0,1,2"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
+      WIZ_ROOMS="0,1,2,3"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
       WIZ_GAS_MODE="fixed"; WIZ_GAS_FIXED="0.05"; WIZ_GAS_MAX="10"; WIZ_GAS_MULT="1.25"
       WIZ_CLAIM="20"; WIZ_BNB="0.005"
       WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
@@ -1513,7 +1514,7 @@ wiz_commit() {
       if (n > hi) return hi;
       return n;
     };
-    c.ROOMS = String(e.WIZ_ROOMS || "0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
+    c.ROOMS = String(e.WIZ_ROOMS || "0,1,2,3").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
     c.SNIPE_MIN_COUNT = Number(e.WIZ_MIN);
     c.SNIPE_MAX_COUNT = Number(e.WIZ_MAX);
     c.SNIPE_DELAY_MS  = Number(e.WIZ_DELAY);
@@ -1653,6 +1654,7 @@ wiz_menu() {
   echo "    [7] 手续费 / Gas"
   echo "    [8] 恢复默认值"
   echo "    [9] 保存并退出"
+  echo "    [10] 一键转回    新建游戏钱包 → 列表账户（立即执行归集: 先代币后 BNB，预留 gas）"
   echo "    [0] 不保存退出"
   echo "  ────────────────────────────────────────────────────"
 }
@@ -1785,6 +1787,34 @@ wiz_menu_site() {
   done
 }
 
+# 一键转回: 把脚本新建/托管的游戏钱包剩余资金(先代币后 BNB, 预留 gas)全部转回各自的列表账户(资金账户)；
+# 列表账号本身受保护永不被转出；被封禁(quarantined)的游戏钱包资金同样会转回。立即执行 core.js sweep。
+wiz_sweep_back() {
+  echo ""
+  echo "    ---- 一键转回（新建游戏钱包 → 列表账户）----"
+  echo "    把脚本新建/托管的所有游戏钱包的剩余资金(先 USDT/FTS/FSTAR 代币，后 BNB，预留 gas)"
+  echo "    全部转回各自的列表账户(资金账户；配置了 SWEEP_ACCOUNT 则转回该账户)。"
+  echo "    列表账号本身是受保护账户，永不被转出；被封禁(quarantined)的游戏钱包资金同样会被转回。"
+  echo "    说明: 使用已保存的 config.json / wallets.json；若刚在本向导改过设置，请先选 [9] 保存再执行。"
+  local yn out rc
+  read -r -p "    确认现在执行一键转回? [y/N]: " yn || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$yn" in
+    y|Y|yes|YES|是) ;;
+    *) echo "    已取消（未做任何转账）"; return ;;
+  esac
+  echo "    正在执行归集(可能需要几十秒)..."
+  out="$(node "$WORK_DIR/core.js" sweep 2>&1)"; rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out"
+  if [ "$rc" -ne 0 ]; then
+    warn_msg "一键转回未完全成功(退出码 $rc)，请查看上方 [归集] 日志；失败的钱包保持原状态，下次归集/重试会继续"
+  elif printf '%s' "$out" | grep -q '工作钱包=0 个'; then
+    warn_msg "没有可转回的游戏钱包(当前只有列表账号，或游戏钱包已全部归集为空)"
+  else
+    ok_msg "一键转回完成: 游戏钱包的资金已转回列表账户"
+  fi
+  if [ -t 0 ]; then read -r -p "    按回车返回菜单..." _ || true; fi
+}
+
 wizard_main() {
   local ch
   wiz_load
@@ -1802,6 +1832,7 @@ wizard_main() {
       7) wiz_edit_gas ;;
       8) wiz_defaults ;;
       9) if wiz_commit; then return 0; fi ;;
+      10) wiz_sweep_back ;;
       0) echo ""; echo "  已退出，未做任何修改"; return 1 ;;
       *) ;;
     esac

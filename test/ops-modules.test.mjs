@@ -15,6 +15,7 @@ import {
   sweepSafety, planNativeStep, planWalletSweep, runWalletSweep,
   computeLegacyGasPrice, computeEip1559Fees, computeGasLimit, evaluateGasAlert, GasLedger, dayKeyCn, clampGasPrice,
   requestViaProxy, socks5Connect, createProxyFetch, toWei, fromWei,
+  socks4Connect, openTunnelThroughProxy, parseProxyEndpoint, startLocalRelay, probeProxyTunnel,
 } from '../src/v9/ops/index.mjs';
 
 const require = createRequire(import.meta.url);
@@ -191,10 +192,38 @@ test('归因分类: nginx 裸 403 vs 应用层 JSON / CAPTCHA / 网络', () => {
   assert.equal(classifyPermitError(nginx).kind, OUTCOME.NGINX_403);
   assert.equal(classifyPermitError({ code: 'CAPTCHA_REQUIRED', status: 403 }).kind, OUTCOME.CAPTCHA_REQUIRED);
   assert.equal(classifyPermitError({ code: 'CAPTCHA_PAUSED', status: 403 }).kind, OUTCOME.CAPTCHA_REQUIRED);
-  assert.equal(classifyPermitError({ code: 'SESSION_EXPIRED', status: 401 }).kind, OUTCOME.APP_ERROR);
+  assert.equal(classifyPermitError({ code: 'SESSION_EXPIRED', status: 401 }).kind, OUTCOME.BUSINESS);
   assert.equal(classifyPermitError({ code: 'PERMIT_NETWORK_ERROR' }).kind, OUTCOME.NETWORK);
   assert.equal(classifyPermitError({ code: 'HTTP_502', status: 502 }).kind, OUTCOME.TRANSIENT);
   assert.equal(classifyPermitError(null).kind, OUTCOME.NETWORK);
+  // v1.13.0: 429/限流 → RATE_LIMITED(IP 级信号)；正常业务/竞态结果 → BUSINESS(永远不是封禁证据)
+  assert.equal(classifyPermitError({ code: 'RATE_LIMITED', status: 429 }).kind, OUTCOME.RATE_LIMITED);
+  assert.equal(classifyPermitOutcome({ status: 429, body: { error: 'TOO_MANY_REQUESTS' } }).kind, OUTCOME.RATE_LIMITED);
+  assert.equal(classifyPermitError({ code: 'BAD_ROOM', status: 400 }).kind, OUTCOME.BUSINESS);
+  assert.equal(classifyPermitError({ code: 'PERMIT_ROUND_MISMATCH', status: 409 }).kind, OUTCOME.BUSINESS);
+  assert.equal(classifyPermitError({ code: 'ALREADY_JOINED', status: 409 }).kind, OUTCOME.BUSINESS);
+  assert.equal(classifyPermitOutcome({ status: 400, body: { error: 'BAD_ROOM', message: '房间无效' } }).kind, OUTCOME.BUSINESS);
+  // 2026-12-26 真实观测: FStar 许可 API 在 Node 最小请求头通道返回 403 CLIENT_FORBIDDEN("请通过官方 DApp 浏览器页面参与")，
+  // 受管浏览器页面上下文通道正常签发 → 客户端通道要求，不是钱包/IP 封禁证据
+  assert.equal(classifyPermitError({ code: 'CLIENT_FORBIDDEN', status: 403 }).kind, OUTCOME.BUSINESS);
+  assert.equal(classifyPermitOutcome({ status: 403, body: { error: 'CLIENT_FORBIDDEN', message: '请通过官方 DApp 浏览器页面参与' } }).kind, OUTCOME.BUSINESS);
+  assert.equal(classifyPermitError({ code: 'WALLET_REJECTED', status: 403 }).kind, OUTCOME.WALLET_REJECTED);
+  // 业务/本地校验错误不累计任何钱包封禁证据
+  {
+    const t0 = 1_700_000_000_000;
+    const a = new BanAttributor({ now: () => t0 + 1000, minProxiesForWalletBan: 2 });
+    for (const p of ['p1', 'p2']) {
+      a.record({ ts: t0 + 1, wallet: '0xw0', proxyId: p, kind: OUTCOME.SUCCESS });
+      a.record({ ts: t0 + 2, wallet: '0xw1', proxyId: p, kind: OUTCOME.SUCCESS });
+      a.record({ ts: t0 + 3, wallet: '0xw0', proxyId: p, kind: OUTCOME.BUSINESS, status: 409, code: 'PERMIT_ROUND_MISMATCH' });
+      a.record({ ts: t0 + 4, wallet: '0xw0', proxyId: p, kind: OUTCOME.RATE_LIMITED, status: 429 });
+    }
+    const r = a.evaluate();
+    assert.equal(r.walletBans.length, 0, 'BUSINESS/RATE_LIMITED 不能定罪钱包');
+    assert.equal(r.ipBans.length, 0, 'BUSINESS/RATE_LIMITED 不构成 IP 封禁');
+    assert.equal(r.rateLimitCooldowns.length, 2);
+    assert.ok(r.rateLimitCooldowns.every((c) => c.action === 'cooldown_proxy' && c.scope === 'rate_limit'));
+  }
 });
 
 test('归因: nginx 裸 403 → IP 封禁(高置信度, 即使单钱包单条证据)', () => {
@@ -822,6 +851,168 @@ test('代理传输: SOCKS5(无认证 + 用户名密码认证) 握手/隧道正�
   }
 });
 
+
+// ============================================================================
+// 9. v1.13.0: 多协议代理参数 / 自动解封 / 绑定持久化 / 本地中继 / 代理体检
+// ============================================================================
+test('ProxyPool v1.13.0: markBanned 到达封禁冷却后自动解封(不再永久拉黑); 多协议 + timeoutMs/tlsInsecure/sni 参数', () => {
+  const clk = fakeClock();
+  const pool = new ProxyPool({ capacity: 6, cooldownMs: 1000, banCooldownMs: 5000, now: clk.now });
+  const p = pool.add('http://10.2.2.2:8080');
+  pool.markBanned(p.id, 'nginx403');
+  assert.equal(pool.isUsable(p.id), false);
+  clk.advance(4999);
+  assert.equal(pool.isUsable(p.id), false, '冷却期内仍停用');
+  clk.advance(2);
+  assert.equal(pool.isUsable(p.id), true, '到达 banCooldownMs 后自动解封(住宅/轮换代理出口 IP 可能已变)');
+  assert.equal(pool.get(p.id).banned, false);
+  assert.equal(pool.get(p.id).banReason, null);
+  // 多协议 + 默认端口 + 参数(URL 查询串)
+  const e = normalizeProxyEntry('socks4a://u:p@1.2.3.4?timeoutMs=5000&tlsInsecure=1&sni=proxy.example.com');
+  assert.equal(e.protocol, 'socks4a');
+  assert.equal(e.port, 1080);
+  assert.equal(e.timeoutMs, 5000);
+  assert.equal(e.tlsInsecure, true);
+  assert.equal(e.sni, 'proxy.example.com');
+  assert.equal(e.hasCredentials, true);
+  const e2 = normalizeProxyEntry({ url: 'socks5://u:p@5.6.7.8:1080', timeout: '3000', insecure: true, sni: 'x.example' });
+  assert.equal(e2.protocol, 'socks5');
+  assert.equal(e2.timeoutMs, 3000);
+  assert.equal(e2.tlsInsecure, true);
+  assert.equal(e2.sni, 'x.example');
+  assert.equal(normalizeProxyEntry('http://9.9.9.9').port, 80);
+  assert.equal(normalizeProxyEntry('https://9.9.9.9').port, 443);
+  const pe = parseProxyEndpoint('socks5://u:p@5.6.7.8:1080');
+  assert.equal(pe.protocol, 'socks5'); assert.equal(pe.username, 'u'); assert.equal(pe.password, 'p');
+});
+
+test('Affinity v1.13.0: exportBindings / restoreBindings(重启后保持同一出口, 忽略未知代理) / forceBind', () => {
+  const pool = new ProxyPool({ capacity: 6 });
+  const p1 = pool.add({ url: 'http://10.3.0.1:1', region: 'sg' });
+  const p2 = pool.add({ url: 'http://10.3.0.2:1', region: 'jp' });
+  const w1 = '0x' + 'aa'.repeat(20), w2 = '0x' + 'bb'.repeat(20);
+  const a1 = new AffinityScheduler({ pool });
+  const b1 = a1.bindWallet(w1);
+  const b2 = a1.bindWallet(w2);
+  assert.notEqual(b1, b2);
+  const exported = a1.exportBindings();
+  assert.equal(exported[w1], b1);
+  assert.ok(!JSON.stringify(exported).includes('10.3.0'), 'exportBindings 只含钱包→代理 id(不含 URL/凭证)');
+  const a2 = new AffinityScheduler({ pool });
+  const n = a2.restoreBindings(Object.assign({ ['0x' + 'cc'.repeat(20)]: 'px_unknown_proxy' }, exported));
+  assert.equal(n, 2, '只恢复池里仍存在的代理');
+  assert.equal(a2.proxyOf(w1), b1, '重启后同一钱包仍走同一出口');
+  assert.equal(a2.proxyOf(w2), b2);
+  assert.equal(a2.proxyOf('0x' + 'cc'.repeat(20)), null);
+  assert.equal(a1.forceBind(w1, p2.id), true);
+  assert.equal(a1.proxyOf(w1), p2.id);
+  assert.equal(a1.forceBind(w1, 'px_nope'), false);
+});
+
+// 本地 HTTPS 目标用不了真证书: 用一个“CONNECT 隧道回显/转发”的假 CONNECT 代理 + 直接 TCP 回显端口验证隧道建立
+function startConnectProxy({ mode = 'forward' } = {}) {
+  return new Promise((resolve) => {
+    const stats = { connects: 0, forwarded: 0, auth: [] };
+    const sockets = new Set();
+    const srv = http.createServer((req, res) => { res.writeHead(405); res.end(); });
+    srv.on('connect', (req, clientSocket, head) => {
+      stats.connects++;
+      sockets.add(clientSocket);
+      clientSocket.on('close', () => sockets.delete(clientSocket));
+      clientSocket.on('error', () => { });
+      if (req.headers['proxy-authorization']) stats.auth.push(req.headers['proxy-authorization']);
+      if (mode === 'deny') { clientSocket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'); return; }
+      const m = /^([^:]+):(\d+)$/.exec(String(req.url || ''));
+      if (!m) { clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); return; }
+      const up = net.connect(Number(m[2]), m[1], () => {
+        stats.forwarded++;
+        sockets.add(up); up.on('close', () => sockets.delete(up));
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head && head.length) up.write(head);
+        up.pipe(clientSocket); clientSocket.pipe(up);
+      });
+      up.on('error', () => { try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch (e) { } });
+    });
+    srv.listen(0, '127.0.0.1', () => resolve({ srv, url: 'http://127.0.0.1:' + srv.address().port, stats, close: () => new Promise((r) => { for (const s of sockets) { try { s.destroy(); } catch (e) { } } srv.close(() => r()); }) }));
+  });
+}
+function startSocks4Proxy() {
+  return new Promise((resolve) => {
+    const stats = { connects: 0, userIds: [] };
+    const srv = net.createServer((sock) => {
+      let buf = Buffer.alloc(0);
+      sock.on('error', () => { });
+      const onData = (d) => {
+        buf = Buffer.concat([buf, d]);
+        if (buf.length < 8) return;
+        if (buf[0] !== 4 || buf[1] !== 1) { sock.end(Buffer.from([0, 0x5b, 0, 0, 0, 0, 0, 0])); return; }
+        const nul = buf.indexOf(0, 8);
+        if (nul < 0) return;
+        const port = buf.readUInt16BE(2);
+        const host = buf.subarray(4, 8).join('.');
+        const userId = buf.subarray(8, nul).toString('utf8');
+        stats.userIds.push(userId);
+        sock.removeListener('data', onData);
+        const up = net.connect(port, host, () => {
+          stats.connects++;
+          sock.write(Buffer.from([0, 0x5a, 0, 0, 0, 0, 0, 0]));
+          sock.pipe(up); up.pipe(sock);
+        });
+        up.on('error', () => sock.destroy());
+      };
+      sock.on('data', onData);
+    });
+    srv.listen(0, '127.0.0.1', () => resolve({ srv, port: srv.address().port, stats }));
+  });
+}
+
+test('代理传输 v1.13.0: SOCKS4(userid)/SOCKS4a + 本地中继 startLocalRelay(明文转发 + CONNECT 隧道) + probeProxyTunnel 体检', async () => {
+  const echo = await startEchoServer();
+  const echoPort = Number(new URL(echo.url).port);
+  const s4 = await startSocks4Proxy();
+  const fwd = await startForwardProxy();
+  const cp = await startConnectProxy();
+  const cpDeny = await startConnectProxy({ mode: 'deny' });
+  const relay = await startLocalRelay({ proxyUrl: cp.url });
+  const relayFwd = await startLocalRelay({ proxyUrl: fwd.url });
+  const relayAuth = await startLocalRelay({ proxyUrl: cp.url.replace('http://', 'http://user:pw@') });
+  try {
+    // SOCKS4 + userid
+    const r4 = await requestViaProxy({ proxyUrl: `socks4://alice@127.0.0.1:${s4.port}`, url: echo.url + '/socks4', method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"v":4}' });
+    assert.equal(r4.status, 200);
+    assert.equal(JSON.parse(r4.text).body, '{"v":4}');
+    assert.deepEqual(s4.stats.userIds, ['alice']);
+    // 本地中继: 明文 HTTP 请求(absolute-form) → 上游转发代理 → echo
+    const rr = await requestViaProxy({ proxyUrl: relayFwd.url, url: echo.url + '/via-relay', method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"relay":1}' });
+    assert.equal(rr.status, 200);
+    assert.equal(JSON.parse(rr.text).url, '/via-relay');
+    assert.equal(relayFwd.stats.plainRequests, 1);
+    // 本地中继: CONNECT 隧道 → 上游 CONNECT 代理 → echo 端口
+    const sock = await openTunnelThroughProxy({ proxyUrl: relay.url, host: '127.0.0.1', port: echoPort, timeoutMs: 3000 });
+    try { sock.destroy(); } catch (e) { }
+    assert.ok(relay.stats.tunnels >= 1);
+    assert.ok(cp.stats.forwarded >= 1);
+    // 上游需要认证: 本地中继把账号密码放 Proxy-Authorization(不进 Chrome 命令行)
+    const probeAuth = await probeProxyTunnel({ proxyUrl: relayAuth.url, host: '127.0.0.1', port: echoPort, timeoutMs: 3000 });
+    assert.equal(probeAuth.ok, true);
+    assert.ok(cp.stats.auth.some((a) => a.startsWith('Basic ') && Buffer.from(a.split(' ')[1], 'base64').toString() === 'user:pw'));
+    // 代理体检: 健康 / 上游拒绝 / 目标不可达
+    const okProbe = await probeProxyTunnel({ proxyUrl: cp.url, host: '127.0.0.1', port: echoPort, timeoutMs: 3000 });
+    assert.equal(okProbe.ok, true); assert.ok(okProbe.latencyMs >= 0);
+    const denyProbe = await probeProxyTunnel({ proxyUrl: cpDeny.url, host: '127.0.0.1', port: echoPort, timeoutMs: 3000 });
+    assert.equal(denyProbe.ok, false);
+    const dead = await new Promise((resolve) => { const t = net.createServer(); t.listen(0, '127.0.0.1', () => { const p = t.address().port; t.close(() => resolve(p)); }); });
+    const badProbe = await probeProxyTunnel({ proxyUrl: cp.url, host: '127.0.0.1', port: dead, timeoutMs: 3000 });
+    assert.equal(badProbe.ok, false);
+  } finally {
+    await relay.close(); await relayFwd.close(); await relayAuth.close();
+    await cp.close(); await cpDeny.close();
+    await new Promise((r) => fwd.srv.close(r));
+    await new Promise((r) => s4.srv.close(r));
+    await new Promise((r) => echo.srv.close(r));
+  }
+});
+
 test('v9 引擎包导出 ops 模块（core.js 经 globalThis.__FTSV9.ops 使用）', () => {
   assert.equal(typeof V9.ops.ProxyPool, 'function');
   assert.equal(typeof V9.ops.evaluateCapacity, 'function');
@@ -830,4 +1021,7 @@ test('v9 引擎包导出 ops 模块（core.js 经 globalThis.__FTSV9.ops 使用�
   assert.equal(typeof V9.ops.GasLedger, 'function');
   assert.equal(typeof V9.ops.classifyRpcOutcome, 'function');
   assert.equal(typeof V9._test.createProxiedTransport, 'function');
+  assert.equal(typeof V9.ops.startLocalRelay, 'function');
+  assert.equal(typeof V9.ops.probeProxyTunnel, 'function');
+  assert.equal(typeof V9.ops.socks4Connect, 'function');
 });

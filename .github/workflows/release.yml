@@ -40,7 +40,7 @@ jobs:
       - name: 安装测试/扩展校验依赖
         run: npm install ethers@6.15.0 ws@8.18.0 fflate@0.8.2 --no-audit --no-fund --ignore-scripts --no-save
 
-      - name: 校验已入库的 1.12.0 扩展产物
+      - name: 校验已入库的 1.13.0 扩展产物
         run: node build/build-extension.mjs --verify
 
       - name: 构建单文件脚本与校验和
@@ -73,7 +73,7 @@ jobs:
           node --check dist/update.js
           echo "引擎语法 OK"
 
-      - name: 回归测试（全部 24 项：含 V9/FStar 本地引擎测试、模拟链许可端到端、v1.12.0 运维调度单元/模拟链端到端与更新器 mock 端到端）
+      - name: 回归测试（全部 24 项：含 V9/FStar 本地引擎测试、模拟链许可端到端、v1.13.0 运维调度单元/模拟链端到端与更新器 mock 端到端）
         run: node test/run-all.js
 
       - name: 校验发行版校验和
@@ -88,7 +88,7 @@ jobs:
           VERSION="$(tr -d ' \r\n' < VERSION)"
           TAG="v${VERSION}"
           ASSETS=(dist/autofts.sh dist/autofts.ps1 dist/update.sh dist/update.ps1 dist/update.js dist/README.md \
-            dist/autofts-extension-1.12.0.crx dist/autofts-extension-1.12.0.zip \
+            dist/autofts-extension-1.13.0.crx dist/autofts-extension-1.13.0.zip \
             dist/extension-id.txt dist/extension-id.json dist/extension-public-key.pem \
             dist/SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then

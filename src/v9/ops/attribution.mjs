@@ -26,21 +26,41 @@ export const OUTCOME = Object.freeze({
   NGINX_403: 'nginx403',
   CAPTCHA_REQUIRED: 'captcha_required',
   CAPTCHA_FAILED: 'captcha_failed',
-  APP_ERROR: 'app_error',
-  WALLET_REJECTED: 'wallet_rejected',
-  REVERT_WALLET: 'revert_wallet',
+  RATE_LIMITED: 'rate_limited',       // v1.13.0: HTTP 429 / 限流 → IP 级信号(冷却代理)，不是钱包证据
+  APP_ERROR: 'app_error',             // 应用层拒绝(未知/拒绝类 code)：候选证据，需隔离验证才定罪
+  WALLET_REJECTED: 'wallet_rejected', // 明确的"钱包被拒"类 code(目前仅合成夹具/未来线上核实后加入)
+  REVERT_WALLET: 'revert_wallet',     // 链上钱包级 revert(调用方归类后传入)
+  BUSINESS: 'business',               // v1.13.0: 正常业务/竞态结果(轮次变化、许可过期、房间无效、已入场…) —— 永远不是封禁证据
   NETWORK: 'network',
   TRANSIENT: 'transient',
 });
 
 const CAPTCHA_KINDS = new Set([OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED]);
 const WALLET_EVIDENCE_KINDS = new Set([OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED, OUTCOME.REVERT_WALLET]);
-const IP_FAIL_KINDS = new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
+const IP_FAIL_KINDS = new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.RATE_LIMITED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
 const CAPTCHA_ERR_CODES = new Set([
   'CAPTCHA_REQUIRED', 'CAPTCHA_FAILED', 'CAPTCHA_PAUSED', 'CAPTCHA_STRATEGY_DISABLED',
   'CAPTCHA_SOLVER_UNAVAILABLE', 'MANUAL_UNAVAILABLE', 'CAPTCHA_MAX_ATTEMPTS',
 ]);
 const TRANSIENT_ERR_CODES = new Set(['PERMIT_NETWORK_ERROR', 'PAGE_FETCH_FAILED', 'PROXY_NETWORK_ERROR', 'PROXY_UNAVAILABLE', 'TIMEOUT']);
+const RATE_LIMIT_ERR_CODES = new Set(['RATE_LIMITED', 'RATE_LIMIT', 'TOO_MANY_REQUESTS', 'RATE_LIMIT_EXCEEDED']);
+// v1.13.0: 正常业务/竞态/本地校验类 code —— 不是封禁证据(此前被归为 APP_ERROR 会误判成"钱包受限"并触发换钱包!)
+const BUSINESS_CODES = new Set([
+  'BAD_ROOM', 'ROOM_INVALID', 'ROOM_NOT_FOUND', 'ROOM_FULL', 'ROOM_CLOSED', 'ROOM_DISABLED',
+  'ROUND_CHANGED', 'ROUND_MISMATCH', 'ROUND_CLOSED', 'ROUND_ENDED', 'ROUND_NOT_OPEN', 'ROUND_AWAITING_VRF',
+  'INVALID_ROUND', 'DAILY_LIMIT', 'DAILY_ROUND_LIMIT', 'DAILY_LIMIT_REACHED', 'LIMIT_REACHED',
+  'ALREADY_JOINED', 'ALREADY_ENTERED', 'ALREADY_PLAYED', 'NOT_OPEN', 'NOT_STARTED', 'NOT_ELIGIBLE_ROUND',
+  // 本地 validatePermit / 登录竞态 / 配置类(FatrisError)
+  'PERMIT_ROUND_MISMATCH', 'PERMIT_EXPIRED', 'PERMIT_INVALID', 'PERMIT_BINDING_MISMATCH',
+  'CHALLENGE_EXPIRED', 'BAD_LOGIN_SIGNATURE', 'INVALID_SIGNATURE', 'CHALLENGE_RESPONSE_INVALID', 'SESSION_EXPIRED', 'session_expired',
+  'SESSION_RESPONSE_INVALID', 'SIGNATURE_INVALID', 'SIGN_FAILED', 'USER_CANCELLED', 'WALLET_REQUIRED',
+  'WALLET_ADDRESS_MISMATCH', 'PROFILE_INVALID', 'ROUND_REQUIRED', 'PERMIT_RESPONSE_INVALID',
+  'PERMIT_PATH_NOT_ALLOWED', 'PERMIT_BASE_URL_REQUIRED', 'PERMIT_TRANSPORT_REQUIRED', 'CHALLENGE_RESPONSE_INVALID',
+  // 2026-12-26 真实观测: FStar 许可 API 在 Node 最小请求头通道返回 403 {"error":"CLIENT_FORBIDDEN","message":"请通过官方 DApp 浏览器页面参与"}；
+  // 受管浏览器页面上下文通道正常签发(fatris.fans/fstar/)。属「客户端通道要求」，不是钱包/IP 封禁证据 → BUSINESS。
+  'CLIENT_FORBIDDEN',
+]);
+const WALLET_REJECT_ERR_CODES = new Set(['WALLET_REJECTED', 'WALLET_BANNED', 'WALLET_BLOCKED', 'WALLET_RESTRICTED', 'WALLET_SUSPENDED', 'ACCOUNT_BANNED', 'ACCOUNT_SUSPENDED']);
 
 /**
  * Classify a raw permit-API response (status + parsed body / raw text).
@@ -57,7 +77,10 @@ export function classifyPermitOutcome({ status = 0, body = null, errorCode = nul
   if (code === 'CAPTCHA_REQUIRED') return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
   if (code === 'CAPTCHA_FAILED') return { kind: OUTCOME.CAPTCHA_FAILED, status, code };
   if (status >= 500) return { kind: OUTCOME.TRANSIENT, status, code };
+  if (status === 429 || (code && RATE_LIMIT_ERR_CODES.has(code))) return { kind: OUTCOME.RATE_LIMITED, status, code };
   if (status === 403 && code && /CAPTCHA/i.test(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
+  if (code && WALLET_REJECT_ERR_CODES.has(code)) return { kind: OUTCOME.WALLET_REJECTED, status, code };
+  if (code && BUSINESS_CODES.has(code)) return { kind: OUTCOME.BUSINESS, status, code };
   return { kind: OUTCOME.APP_ERROR, status, code: code || null };
 }
 
@@ -72,11 +95,16 @@ export function classifyPermitError(err) {
   if (CAPTCHA_ERR_CODES.has(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status: status || 403, code };
   if (TRANSIENT_ERR_CODES.has(code) || err.code === 'NETWORK_ERROR') return { kind: OUTCOME.NETWORK, status, code: code || null };
   if (/^HTTP_5\d\d$/.test(code) || status >= 500) return { kind: OUTCOME.TRANSIENT, status, code: code || null };
+  if (status === 429 || RATE_LIMIT_ERR_CODES.has(code)) return { kind: OUTCOME.RATE_LIMITED, status: status || 429, code: code || null };
   // nginx 裸 403: parseApiError 对非 JSON 响应体给的是 HTTP_403 + "invalid error response body"（没有应用层 error code）
   if (status === 403 && /^HTTP_\d+$/.test(code)) return { kind: OUTCOME.NGINX_403, status, code: 'HTTP_403' };
+  if (WALLET_REJECT_ERR_CODES.has(code)) return { kind: OUTCOME.WALLET_REJECTED, status, code };
+  if (BUSINESS_CODES.has(code)) return { kind: OUTCOME.BUSINESS, status, code };
   if (status === 403) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
-  if (status === 401 || status === 400 || status === 404 || status === 409 || status === 429) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
-  if (/^PERMIT_|^SESSION_|^CHALLENGE_|^SIGN|^WALLET_|^PAGE_|^ROOM_|^PERMIT_/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
+  if (status === 401 || status === 400 || status === 404 || status === 409) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+  // 本地/客户端错误(非服务端拒绝): 不构成任何封禁证据
+  if (/^(PERMIT_|SESSION_|CHALLENGE_|SIGN|WALLET_|PAGE_|ROOM_)/.test(code) && !status) return { kind: OUTCOME.BUSINESS, status, code };
+  if (/^HTTP_4\d\d$/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
   return { kind: OUTCOME.NETWORK, status, code: code || null };
 }
 
@@ -210,21 +238,33 @@ export class BanAttributor {
       walletBans.push(v); verdicts.push(v);
     }
 
-    // ---- Rule 3: CAPTCHA events → IP cooldown signal only (never wallet ban evidence) ----
+    // ---- Rule 3: CAPTCHA / 429 限流事件 → IP 冷却信号(绝不是钱包封禁证据) ----
+    const rateLimitCooldowns = [];
     for (const [proxyId, list] of byProxy) {
       const caps = list.filter((e) => CAPTCHA_KINDS.has(e.kind));
-      if (!caps.length) continue;
-      captchaCooldowns.push({
-        scope: 'captcha', proxyId, action: 'cooldown_proxy',
-        wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
-        count: caps.length,
-        evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
-        decidedAt: now,
-      });
+      if (caps.length) {
+        captchaCooldowns.push({
+          scope: 'captcha', proxyId, action: 'cooldown_proxy',
+          wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
+          count: caps.length,
+          evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
+          decidedAt: now,
+        });
+      }
+      const rl = list.filter((e) => e.kind === OUTCOME.RATE_LIMITED);
+      if (rl.length) {
+        rateLimitCooldowns.push({
+          scope: 'rate_limit', proxyId, action: 'cooldown_proxy',
+          wallets: uniq(rl.map((e) => e.wallet).filter(Boolean)),
+          count: rl.length,
+          evidence: rl.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind, status: e.status })),
+          decidedAt: now,
+        });
+      }
     }
 
     const verdictKeys = verdicts.map(verdictKey);
-    return { now, windowMs, ipBans, walletBans, captchaCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
+    return { now, windowMs, ipBans, walletBans, captchaCooldowns, rateLimitCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
   }
 }
 

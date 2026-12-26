@@ -5,12 +5,72 @@
 > 帮你自动排队、自动领退款和 FTS 空投、自动处理中奖额度的本地小工具。
 > 不托管资金、不抽成、不联网上传私钥。
 >
-> **当前版本：v1.12.0**（多代理池与智能调度：每代理安全容量 C 令牌桶/时间窗计数、钱包-代理-RPC 亲和、住宅/机房类型、冷却与轮换；基于证据的封禁归因：nginx 裸 403 / 多钱包同代理失败+干净代理恢复 → IP 封禁，多干净代理仍被拒 → 钱包受限，CAPTCHA 只判 IP 冷却不废弃钱包；自动创建新钱包并从母/列表账户下发最小运营资金 BNB+USDT；日终归集：先代币后 BNB、预留 gas、精确余额、灰尘跳过、白名单/主账户永不被归集、`--sweep`；节点静默失败检测（空结果/丢交易/隐藏回执/状态滞后）与发出后核验、交叉核验、按 txHash 对账后同 nonce 重发；Gas 节省：默认不加速、动态 gasPrice 上限、estimateGas 预检零广播、跳过重复 approve、每日/每钱包统计与异常告警；资源不足提醒 P×C vs W：告警/自动排队节流/阻止启动。详见 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）
+> **当前版本：v1.13.0**（官网对齐：V9 主房 Room 3 (10U·200席) 自动纳入 + FStar 新队列 0xDAaC…；列表账号=资金账户只出资不入场，游戏钱包由脚本按代理数生成并添加、资金账户按需补足、日终归集回列表账号（归集前 gas 预补 + 已隔离钱包同样转回）、次日重新注资、被ban钱包只标 quarantined 不删除并立即把资金转回列表账户、--init 向导 [10] 一键转回；多协议代理 http/https/socks4/4a/5/5h + 每个代理独立受管浏览器（本地中继）+ 代理体检 + 钱包→代理绑定持久化 + 代理↔RPC 同区亲和；429/业务错误不再误判钱包封禁；静默失败误报修复。详见 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/0041995/FTS-Queue-Bot)](https://github.com/0041995/FTS-Queue-Bot/releases/latest)
 
 ---
+
+## 🆕 v1.13.0 更新（2026-12-26，基于 v1.12.0）
+
+**原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1`；旧 `config.json` / `wallets.json` 自动兼容；扩展附件名为 `autofts-extension-1.13.0.crx` / `autofts-extension-1.13.0.zip`（固定 ID 不变）。**行为变化请务必阅读**：① 用户添加的列表账号从本版起是**资金账户（只出资、不再直接入场）**，真正入场的是脚本按代理数自动生成并添加的**游戏钱包**；② 日终归集（`SWEEP_ENABLED`）与次日重新注资默认开启；③ `PROXY_FALLBACK_DIRECT` 默认改为 `false`（代理失败不再回退直连）。既有架构保留：许可签发链（challenge → personal_sign → session → permit → enterQueueWithPermit）、节点池 / nonce 管理、验证码回落、安全护栏、三平台脚本与可选 MV3 扩展（固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`）。
+
+> 记号：**已验证** = 本地模拟链 / 单元测试 / 本地回环 mock / 2026-12-26 真实只读探测实际通过；**推断 / 待验证** = 未在真实环境核对（见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)）。自动测试不访问真实生产许可接口、不发真实交易、不花真钱。
+
+### 1）官网对齐（2026-12-25/26 实测官网 bundle 与链上只读）
+
+- **V9 主房已切到 Room 3（10U · 200 席 · 4 中奖）**：`/api/scheduler-admin/public-config` 与链上 `roomConfigs(3)` 均为 `enabled=true`（Room 0/2 停用，Room 1 仅 15:00/20:00 开）；旧版默认 `ROOMS=[0,1,2]` 永远看不到正在开场的 Room 3 → "无法识别入场"。现在默认 `ROOMS=[0,1,2,3]`（向导默认与可选范围 0–15 同步），并新增 `ROOMS_AUTO=true`：启动与每 5 分钟按链上 `roomCount()` 自动纳入全部房间并打印各房间状态（`[官网对齐] …`）。
+- **FStar 已换新队列**：`FSTAR_QUEUE_ADDR` 默认改为 `0xDAaC64BCa20392279530D0f484185ea4E720a744`（官网 `VITE_LOTTERY_QUEUE`）、`FSTAR_ENTRY_VERIFIER_ADDR` 默认 `0x8f20Ad9877E696e6637e64C9c6EE02768472307D`；旧队列 `0x2DC7…` 链上已 `enabled=false` / `roundsRemainingToday=0`（成为 `VITE_LEGACY_LOTTERY_QUEUES`）。站点浅探测现在**同时抓 `/fstar/` 门户**（才能发现 FStar 新队列），FStar ABI 补齐 `roundScheduleEnforced / settleOrRefundTimeout / refundStuckVrf`。
+- 站点探测 / 合约同步的 UA 改为普通浏览器 UA（旧版自报 `FTS-Bot-Contract-Sync` 易被风控针对）；官网绑定 API 查询同样带浏览器 UA。
+
+### 2）列表账号只出资不入场；游戏钱包由脚本按代理数生成并添加
+
+- 钱包分两类：**资金账户 = 列表账号**（用户添加进 `wallets.json` 的账号；`wadmin add` 现在写入 `ROLE=list`；没有 `ROLE=game` / `MANAGED` / `ORIGIN=auto-created` 的一律视为资金账户）：**只提供资金，严禁直接入场**（不抢单、不组矿机、不参与 FTS 买卖）；领取循环仍保留（只领回该账号自己的退款/空投，不算游戏）。
+- **游戏钱包**（脚本生成：`ROLE=game`、`ORIGIN=auto-created`、`MANAGED=true`，记录出资账户 `FUNDED_BY/SOURCE`）：真正参与 V9 / FStar 入场。
+- **按代理数生成（不是固定数值）**：启动时目标 = 可用代理 P × `GAME_WALLETS_PER_PROXY`（默认 1），且不超过 P × 每代理安全容量 C；直连（未配 `PROXY_POOL`）按 P=1 算。`WALLET_AUTO_CREATE=true`、`WALLET_PROVISION=true` 默认开；资金账户余额不足时按可负担数量生成并明确提醒；活跃游戏钱包多于目标时提醒"代理数量不足"。生成后由资金账户下发 `WALLET_FUND_BNB` + `WALLET_FUND_USDT`（+ `WALLET_FUND_FTS`），每个游戏钱包粘性绑定一个代理出口。
+- **按需补足**（`GAME_WALLET_TOPUP=true`）：游戏钱包入场前缺 USDT / FTS / BNB gas 时，由它的出资资金账户按差额补足（只动列表账号的钱，不动其它游戏钱包；失败/无资金账户会明确告警）。
+- **日终归集回列表账号**（`SWEEP_ENABLED=true` 默认开）：每日 `SWEEP_TIME`（默认 23:55 UTC+8）把每个游戏钱包的 USDT / FTS / FSTAR + 剩余 BNB 转回 `SWEEP_ACCOUNT`；未配置时自动转回它自己的出资列表账号（`FUNDED_BY/SOURCE`，再退回 `WALLET_PARENT_ACCOUNT`）。列表/资金账户永远受保护、永不被归集。
+- **归集前 gas 预补（不把钱卡在游戏钱包里）**：归集某个游戏钱包前，若它还有代币但 BNB 不够付「代币归集 + 最后 BNB 归集」的 gas，会先由它的列表账户补一小笔 BNB（补到 1.5× 所需 gas，`[归集] 预补 gas: …`），多余部分随 BNB 归集一起回到列表账户。否则代币转账会因没 gas 失败，钱只能留在游戏钱包里等下次。
+- **次日重新注资**（`GAME_WALLET_DAILY_REACTIVATE=true`，`GAME_WALLET_FUND_TIME` 默认 08:50 UTC+8）：昨日已归集（`STATUS=swept/empty`）的游戏钱包到点由资金账户重新下发 BNB gas + USDT 门票（+ FTS），恢复 `STATUS=active` 后重新进入当天调度。判定基于记录里的 `SWEPT_AT` 日期（UTC+8），重启/错过整点也不会漏；注资失败每 10 分钟重试。
+- **`--init` 向导 [10] 一键转回**：配置向导主菜单选 `[10] 一键转回` → 确认后立即执行 `node core.js sweep`（等价 `--sweep`），把脚本新建/托管的游戏钱包全部资金（先 USDT/FTS/FSTAR 后 BNB）转回各自的列表账户（`SWEEP_ACCOUNT` 或出资列表账号），显示每笔结果后回到菜单；bash 与 PowerShell 两套向导一致。
+- **资金安全（不丢钱）**：下发 / 补足 / 归集 / 重新注资都走回执核验；归集重试前按 txHash 查链上状态（已上链不重发、在途不重发，防双花）；次日重新注资重试时先查钱包现有余额，只补缺的那项（不重复下发）；归集后游戏钱包只留 gas 预留（约 0.000001 BNB 级）或 ≤ `SWEEP_DUST.BNB`（默认 0.0001 BNB）的灰尘，这些零头仍在钱包里，下次归集超过灰尘阈值会一并转回。
+- **被封禁钱包 = 标记不可进行游戏（不删除）+ 资金转回列表账户**：钱包受限判决后只把记录标 `STATUS=quarantined`（保留私钥与记录，**绝不删除**；重启后也不入场、次日不会被重新注资），并**立即**把该钱包剩余资金（先代币后 BNB，预留 gas）转回它的列表账户（`[归因] 受限钱包资金已转回列表账户 …`）。若当时归集失败（RPC 抖动等），记录保持 quarantined，之后的日终归集 / `--sweep` / 向导一键转回会继续重试；日终归集遇到 quarantined 钱包照常把资金转回，但**不会**把它的状态改成 `swept/empty`。
+
+### 3）代理 / 网络对抗能力
+
+- **多协议代理**：`http / https / socks4 / socks4a / socks5 / socks5h`（含用户名密码认证、默认端口、`timeoutMs`、`tlsInsecure`、`sni`；对象字段或 URL 查询串均可）。
+- **每个代理出口一个独立受管浏览器**：`entry.mjs` 为每个代理起本地中继 `startLocalRelay`（127.0.0.1 无认证 HTTP 代理 → 上游代理认证/隧道）＋ 独立 user-data-dir 的 Chrome（`--proxy-server` 指向本地中继、禁 QUIC、禁 WebRTC 非代理 UDP）；页面、扩展、许可 API 全部走同一出口 IP；账号密码不进 Chrome 命令行 / 日志。
+- `PROXY_FALLBACK_DIRECT` 默认改为 **false**：代理失败不再悄悄回退本机公网 IP（旧默认会把所有钱包挤到同一出口，连锁封号）。需要回退时显式设 `true`。
+- **启动代理体检**（`PROXY_HEALTHCHECK=true`，`PROXY_HEALTH_TIMEOUT_MS=8000`）：经每个代理 CONNECT 许可 API 同源主机:端口，失败只冷却不封禁（全部失败视为探测目标不可达，不冷却）。
+- **钱包→代理绑定持久化**（`PROXY_BINDINGS_FILE=proxy-bindings.json`，只存代理 id，不含凭证）＋ **代理↔RPC 同区亲和**：按 `RPC_REGION_MAP` / 代理 `region` 匹配的同区 RPC 节点绑定到该钱包（`[亲和]` 日志）。
+- **归因修正**：`429/限流` → `RATE_LIMITED`（只冷却 + 轮换代理，不判钱包）；轮次变化 / 许可过期或失配 / 房间无效 / 已入场 / 会话过期 / 登录签名竞态等正常业务结果 → `BUSINESS`（**永远不是封禁证据**；旧版会归为 APP_ERROR 误判成"钱包受限"并换钱包）；被 `markBanned` 的代理到达 `PROXY_BAN_COOLDOWN_MS` 后自动解封重试。
+- **静默失败误报修复**：`readConsensus` 交叉核验只有块高差 ≥2 才判滞后（1 块差/跨块正常状态变化不再误轮换健康节点）；`verifyTxOnChain` 第二节点回执缺失时先重试、并按"第二节点块高是否已越过交易区块"判定，不再把正常的 1 块延迟当静默失败。
+- **FStar 许可必须走浏览器页面上下文**（2026-12-26 真实观测）：Node 最小请求头通道请求 `/api/fstar-permit` 会得到 403 `CLIENT_FORBIDDEN`「请通过官方 DApp 浏览器页面参与」，受管 Chrome 打开官方 `/fstar/` 页面上下文后正常签发；`CLIENT_FORBIDDEN` 已归类为 `BUSINESS`（不是钱包/IP 封禁证据），`BROWSER_AUTO=false` 且开启 FStar 时启动会明确告警（保持默认 `BROWSER_AUTO=true` 即可）。
+
+### 4）v1.13.0 新增 / 变更的配置项（`config.example.json` 已含默认值）
+
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `ROOMS` / `ROOMS_AUTO` | `[0,1,2,3]` / `true` | 参与房间；`ROOMS_AUTO=true` 时按链上 `roomCount()` 自动纳入全部房间 |
+| `FSTAR_QUEUE_ADDR` / `FSTAR_ENTRY_VERIFIER_ADDR` | `0xDAaC…a744` / `0x8f20…307D` | 官方 FStar 新队列与新验签合约 |
+| `PROXY_FALLBACK_DIRECT` | `false` | 代理失败不回退直连 |
+| `PROXY_HEALTHCHECK` / `PROXY_HEALTH_TIMEOUT_MS` | `true` / `8000` | 启动时代理隧道体检 |
+| `PROXY_BINDINGS_FILE` | `proxy-bindings.json` | 钱包→代理粘性绑定持久化文件 |
+| `WALLET_AUTO_CREATE` / `WALLET_PROVISION` | `true` / `true` | 自动生成游戏钱包（按代理数） |
+| `GAME_WALLETS_PER_PROXY` | `1` | 每个可用代理对应几个游戏钱包（受每代理容量 C 约束） |
+| `GAME_WALLET_TOPUP` | `true` | 游戏钱包缺 USDT/FTS/BNB 时由出资账户按需补足 |
+| `GAME_WALLET_DAILY_REACTIVATE` / `GAME_WALLET_FUND_TIME` | `true` / `08:50` | 次日重新注资时间（UTC+8） |
+| `WALLET_FUND_FTS` | `0` | 创建/重新注资时额外下发的 FTS 门票额度（不足时仍按需补足） |
+| `SWEEP_ENABLED` | `true` | 日终归集默认开启（归集回各游戏钱包的出资列表账号） |
+| `WALLET_FUND_BNB` / `WALLET_FUND_USDT` | `0.005` / `10` | 新钱包创建/重新注资下发：BNB gas（默认与 `MIN_BNB_GAS` 对齐，首场前不必再补 gas）与一场门票 USDT |
+
+### 5）v1.13.0 测试（本地回环 + 只读探测，不联网发交易、不花钱）
+
+- 新增模拟链场景 **S46–S51**（`test/ops-sim-e2e.js` 现跑 S38–S51，14 个场景）：S46 列表账号只出资不入场 + 按代理数生成游戏钱包并下发资金；S47 资金账户按需补足门票；S48 归集默认目标 = 出资列表账号；S49 次日重新注资并重新入场；S50 代理体检 + 代理↔RPC 同区亲和 + 绑定持久化；S51 归集安全加固（钱包有代币缺 BNB gas → 列表账户先预补 gas 再全部转回、资金守恒无损失；quarantined 钱包资金转回但记录保持 quarantined 不删除不改 swept）。
+- 发行脚本模式测试新增 **M12（bash `--init` 向导 [10] 一键转回）** 与 **M13（PowerShell `--init` 向导 [10] 一键转回）**：管道输入 `10 → y → 0`，验证真实执行 `core.js sweep`、代币与 BNB 回到列表账户、wallets.json 标记 swept。
+- 单元测试新增：多协议代理（含 SOCKS4/4a）、本地中继、代理自动解封、绑定恢复、BUSINESS/RATE_LIMITED 归因分类。
+- 2026-12-26 真实只读 / 真实许可核对（一次性随机钱包，**不发送交易、不花真钱**）：官网 bundle（V9 `index-B1Ka7tMp.js`、FStar `index-TpKWa63A.js`）、`/api/scheduler-admin/public-config`、链上 `roomCount/roomConfigs/expectedRound/roundsRemainingToday`（V9 与 FStar 新队列；复测时 V9 room 3 今日 22/22 已满、FStar 0–2 今日额度也已用完）；发行版同一份 `src/v9.js`：Node 通道 V9 许可成功（round 142）/ FStar 403 `CLIENT_FORBIDDEN`，受管 Chrome 157 页面上下文 V9（round 142）与 FStar（round 130）许可均成功；真实链 `eth_call` 模拟 V9 `enterQueueWithPermit` → revert `Queue: daily round limit`（与链上今日满额一致，4 参数 ABI 被合约识别）；`dist/autofts.sh --selftest` 走真实网络通过只读检查（exit 1 仅因随机钱包 BNB=0）。**真实链上入场/授权/归集/重新注资交易仍未发送**（无资金钱包；见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)）。
 
 ## 🆕 v1.12.0 更新（2026-12-26，基于 v1.11.0）
 
@@ -33,7 +93,7 @@
 |---|---|---|
 | 代理返回 **nginx 裸 403**（HTML/空体、无应用层 error code） | **IP 封禁（高置信度）** | 代理 `banned` + 停用；受影响钱包迁移新代理 |
 | 同代理 **≥2 个不同钱包失败** 且其中至少一个 **换干净代理后成功** | **IP 封禁/限频**（`multi-wallet-failure+recovery-on-clean-proxy`） | 同上 |
-| 同一钱包在 **≥2 个干净代理**（有其它钱包成功且未被判 IP 封禁）被拒、之后无成功记录、其它钱包正常 | **钱包封禁/受限（高置信度）** | 旧钱包标 `quarantined`（保留私钥与资产）；`WALLET_AUTO_CREATE=true` 时自动建新钱包 |
+| 同一钱包在 **≥2 个干净代理**（有其它钱包成功且未被判 IP 封禁）被拒、之后无成功记录、其它钱包正常 | **钱包封禁/受限（高置信度）** | 旧钱包标 `quarantined`（不可进行游戏；保留私钥与记录不删除）→ 立即把资金转回列表账户；`WALLET_AUTO_CREATE=true` 时自动建新钱包 |
 | `CAPTCHA_REQUIRED` / `CAPTCHA_FAILED` | **IP 级频控信号**（非钱包封禁证据） | 代理冷却 + 轮换；**绝不因验证码废弃钱包** |
 | 应用层拒绝（非 CAPTCHA、非 nginx 裸 403） | 证据不足 | 换干净代理复核并记证据；规则凑齐前不判钱包 |
 | 网络 / 5xx / 瞬态 | 不归因 | 代理失败计数 +1 |
@@ -42,7 +102,7 @@
 
 ### 3）新钱包自动创建 + 最小运营资金（默认关闭）
 
-- `WALLET_AUTO_CREATE=true` + `WALLET_PARENT_ACCOUNT`（母账户/列表账户，须在已加载钱包中）：钱包受限判决后自动生成新钱包（`ethers.Wallet.createRandom()`，**私钥不落日志**）→ 加密登记 `wallets.json`（`SOURCE/SOURCE 母账户、ORIGIN='auto-created'、MANAGED=true、CREATED_AT、REASON、REPLACED、STATUS='active'`）→ 从母账户下发 **最小运营资金**：`WALLET_FUND_BNB`（默认 0.003 BNB，仅够 gas）+ `WALLET_FUND_USDT`（默认 10 USDT，仅够一场门票）→ 立即进入调度（领取/抢单/nonce 自愈/代理亲和绑定），下一块正常授权 + 许可 + 入场。旧钱包资产保留不动。
+- `WALLET_AUTO_CREATE=true` + `WALLET_PARENT_ACCOUNT`（母账户/列表账户，须在已加载钱包中）：钱包受限判决后自动生成新钱包（`ethers.Wallet.createRandom()`，**私钥不落日志**）→ 加密登记 `wallets.json`（`SOURCE/SOURCE 母账户、ORIGIN='auto-created'、MANAGED=true、CREATED_AT、REASON、REPLACED、STATUS='active'`）→ 从母账户下发 **最小运营资金**：`WALLET_FUND_BNB`（v1.13.0 默认 0.005 BNB，与 `MIN_BNB_GAS` 对齐，仅够 gas）+ `WALLET_FUND_USDT`（默认 10 USDT，仅够一场门票）→ 立即进入调度（领取/抢单/nonce 自愈/代理亲和绑定），下一块正常授权 + 许可 + 入场。（v1.12.0 当时旧钱包资产保留不动；v1.13.0 起列表账号=资金账户只出资不入场，受限钱包标 quarantined 后立即把资金转回列表账户，见上方 v1.13.0 章节）
 - 日志：`[新钱包] 已创建并加密登记 … 私钥不落日志`、`[新钱包] 已下发最小运营 BNB gas: …`、`[新钱包] 已下发必要门票资金: …`、`[新钱包] 已进入调度 → 代理 …`。
 
 ### 4）日终资金归集（`SWEEP_ENABLED` / `core.js sweep` / `--sweep`）

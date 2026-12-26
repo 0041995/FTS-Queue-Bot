@@ -139,7 +139,7 @@ function Show-Usage {
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
-  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出
+  --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出（--init 向导 [10] 一键转回 同效）
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -554,7 +554,7 @@ if ($Mode -eq 'update') {
 #          授权默认无限额度 / 每日场次 0 就是 0 场 / 验证码只有一个开关；
 #          网站只填 GAME_URL 自动探测子母币合约与许可方式；GitHub Token 只加密保存。
 
-$Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
+$Script:WizRooms = '0,1,2,3'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
 $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
 $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
 $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
@@ -682,7 +682,7 @@ console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===
         if ("$l" -match '^([A-Z_]+)=(.*)$') {
             $k = $Matches[1]; $v = $Matches[2]
             switch ($k) {
-                'ROOMS'             { if ($v -match '^[0-2](,[0-2])*$') { $Script:WizRooms = $v } }
+                'ROOMS'             { if ($v -match '^([0-9]|1[0-5])(,([0-9]|1[0-5]))*$') { $Script:WizRooms = $v } }
                 'SNIPE_MIN_COUNT'   { if (Test-IsNum $v) { $Script:WizMin = $v } }
                 'SNIPE_MAX_COUNT'   { if (Test-IsNum $v) { $Script:WizMax = $v } }
                 'SNIPE_DELAY_MS'    { if (Test-IsNum $v) { $Script:WizDelay = $v } }
@@ -1294,14 +1294,15 @@ function Edit-Rooms {
     Show-WizHeader
     Write-Host "    ---- V9 参与房间 ----"
     Write-Host "    选择参与的房间(可多选，逗号分隔)"
-    Write-Host "      0 = 10U    1 = 50U    2 = 100U"
+    Write-Host "      0 = 10U(旧)  1 = 50U  2 = 100U(旧)  3 = 10U 主房(200席)"
+    Write-Host "      提示: 默认 ROOMS_AUTO=true 会按链上 roomCount() 自动纳入官方全部房间，这里只是附加清单"
     Write-Host "    当前: $($Script:WizRooms)"
-    $v = Read-Menu "    请输入(如 0 或 0,1)"
+    $v = Read-Menu "    请输入(如 0,1,2,3)"
     if ([string]::IsNullOrWhiteSpace($v)) { $v = $Script:WizRooms }
     $v = $v -replace '\s', ''
-    if ($v -notmatch '^[0-2](,[0-2])*$') { Write-WarnMsg "只能填 0/1/2，用英文逗号分隔"; Start-Sleep -Seconds 1; return }
+    if ($v -notmatch '^([0-9]|1[0-5])(,([0-9]|1[0-5]))*$') { Write-WarnMsg "只能填 0~15 的房间号，用英文逗号分隔"; Start-Sleep -Seconds 1; return }
     $out = @()
-    foreach ($i in '0', '1', '2') { if (",$v," -like "*,$i,*") { $out += $i } }
+    foreach ($i in 0..15) { if (",$v," -like "*,$i,*") { $out += [string]$i } }
     $Script:WizRooms = ($out -join ',')
 }
 
@@ -1585,7 +1586,7 @@ function Reset-Defaults {
     Show-WizHeader
     $a = Read-Menu "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N)"
     if ($a -match '^[Yy]') {
-        $Script:WizRooms = '0,1,2'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
+        $Script:WizRooms = '0,1,2,3'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
         $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
         $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
         $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
@@ -1671,7 +1672,7 @@ try{c=JSON.parse(fs.readFileSync("config.json","utf8").replace(/^\uFEFF/,""))}ca
 if(!c||typeof c!=="object"||Array.isArray(c))c={};
 const e=process.env;
 const wizInt=(v,d,lo,hi)=>{const n=Math.floor(Number(v));if(!Number.isFinite(n))return d;if(n<lo)return lo;if(n>hi)return hi;return n;};
-c.ROOMS=String(e.WIZ_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
+c.ROOMS=String(e.WIZ_ROOMS||"0,1,2,3").split(",").map(s=>Number(s.trim())).filter(n=>!isNaN(n));
 c.SNIPE_MIN_COUNT=Number(e.WIZ_MIN);
 c.SNIPE_MAX_COUNT=Number(e.WIZ_MAX);
 c.SNIPE_DELAY_MS=Number(e.WIZ_DELAY);
@@ -1801,6 +1802,32 @@ try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { tr
     return $true
 }
 
+# 一键转回: 把脚本新建/托管的游戏钱包剩余资金(先代币后 BNB, 预留 gas)全部转回各自的列表账户(资金账户)；
+# 列表账号本身受保护永不被转出；被封禁(quarantined)的游戏钱包资金同样会转回。立即执行 core.js sweep。
+function Invoke-SweepBack {
+    Write-Host ""
+    Write-Host "    ---- 一键转回（新建游戏钱包 → 列表账户）----"
+    Write-Host "    把脚本新建/托管的所有游戏钱包的剩余资金(先 USDT/FTS/FSTAR 代币，后 BNB，预留 gas)"
+    Write-Host "    全部转回各自的列表账户(资金账户；配置了 SWEEP_ACCOUNT 则转回该账户)。"
+    Write-Host "    列表账号本身是受保护账户，永不被转出；被封禁(quarantined)的游戏钱包资金同样会被转回。"
+    Write-Host "    说明: 使用已保存的 config.json / wallets.json；若刚在本向导改过设置，请先选 [9] 保存再执行。"
+    $yn = Read-Menu "    确认现在执行一键转回? [y/N]"
+    if ($yn -notmatch '^([Yy]|是)') { Write-Host "    已取消（未做任何转账）"; return }
+    Write-Host "    正在执行归集(可能需要几十秒)..."
+    $out = Invoke-Core @('sweep')
+    $rc = $Script:LastNodeExit
+    foreach ($l in $out) { Write-Host "$l" }
+    $txt = ($out | Out-String)
+    if ($rc -ne 0) {
+        Write-WarnMsg "一键转回未完全成功(退出码 $rc)，请查看上方 [归集] 日志；失败的钱包保持原状态，下次归集/重试会继续"
+    } elseif ($txt -match '工作钱包=0 个') {
+        Write-WarnMsg "没有可转回的游戏钱包(当前只有列表账号，或游戏钱包已全部归集为空)"
+    } else {
+        Write-Ok "一键转回完成: 游戏钱包的资金已转回列表账户"
+    }
+    if (-not [Console]::IsInputRedirected) { $null = Read-Host "    按回车返回菜单..." }
+}
+
 function Show-MainMenu {
     Write-Host "  -- 设置分类 ----------------------------------------"
     Write-Host "    [1] 账号管理      查看 / 添加 / 删除账号、单账号场次限制"
@@ -1812,6 +1839,7 @@ function Show-MainMenu {
     Write-Host "    [7] 手续费 / Gas"
     Write-Host "    [8] 恢复默认值"
     Write-Host "    [9] 保存并退出"
+    Write-Host "    [10] 一键转回    新建游戏钱包 → 列表账户（立即执行归集: 先代币后 BNB，预留 gas）"
     Write-Host "    [0] 不保存退出"
     Write-Host "  ----------------------------------------------------"
 }
@@ -1934,6 +1962,7 @@ function Invoke-Wizard {
             '7' { Edit-Gas }
             '8' { Reset-Defaults }
             '9' { if (Save-Wiz) { return $true } }
+            '10' { Invoke-SweepBack }
             '0' { Write-Host ""; Write-Host "  已退出，未做任何修改"; return $false }
         }
     }

@@ -21,7 +21,6 @@ const CAPTCHA_MODES = new Set(['manual', 'local-command', 'external', 'disabled'
 const EXTENSION_MODES = new Set(['auto', 'on', 'off']);
 
 let ctx = null;
-let browserState = null;
 let accounts = new Map();
 let exitHookInstalled = false;
 
@@ -63,7 +62,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : 'manual';
   const out = {
     root,
-    version: String(raw.version || '1.12.0'),
+    version: String(raw.version || '1.13.0'),
     gameUrl: String(raw.gameUrl || 'https://fatris.fans/dapp/game'),
     permitApiBase: String(raw.permitApiBase || 'https://fatris.fans/api/entry-permit').replace(/\/+$/, ''),
     fstarGameUrl: String(raw.fstarGameUrl || 'https://fatris.fans/fstar/'),
@@ -105,9 +104,14 @@ function normalizeConfig(raw = {}) {
   return out;
 }
 
-function reset() {
-  const old = browserState;
-  browserState = {
+// v1.13.0: 每个代理出口对应一个独立受管浏览器进程（独立 user-data-dir + 独立本地中继 + 独立出口 IP）。
+// 之前的实现是全账号共用一个浏览器进程，v1.12.0 的"多代理"只在 Node 侧许可请求上用代理，浏览器页面仍走直连。
+let browsers = new Map();   // proxyKey -> browser state
+
+function newBrowserState(key, proxy) {
+  return {
+    key,
+    proxy: proxy || null,          // { id?, url, label?, timeoutMs? } 上游代理（含凭证，仅内部使用，绝不写日志）
     handle: null,
     launching: null,
     disabledUntil: 0,
@@ -115,11 +119,17 @@ function reset() {
     extensionPending: null,
     lastError: null,
     pageFailures: 0,
+    relay: null,                   // 本地中继（startLocalRelay 返回）
   };
-  accounts = new Map();
-  if (old?.handle) {
-    try { old.handle.child?.kill(); } catch { /* ignore */ }
+}
+
+function reset() {
+  for (const bs of browsers.values()) {
+    try { bs.handle?.child?.kill(); } catch { /* ignore */ }
+    try { if (bs.relay) bs.relay.close().catch(() => { }); } catch { /* ignore */ }
   }
+  browsers = new Map();
+  accounts = new Map();
 }
 
 export function configure(raw = {}) {
@@ -169,14 +179,43 @@ function installExitHook() {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once('exit', () => {
-    const child = browserState?.handle?.child;
-    try { if (child && !child.killed) child.kill(); } catch { /* ignore */ }
+    for (const bs of browsers.values()) {
+      const child = bs?.handle?.child;
+      try { if (child && !child.killed) child.kill(); } catch { /* ignore */ }
+    }
   });
 }
 
-async function launchManagedBrowser() {
+function maskProxyForLog(proxy) {
+  if (!proxy) return 'direct';
+  if (proxy.label) return String(proxy.label);
+  try {
+    const u = new URL(proxy.url);
+    return `${u.protocol}//${u.username || u.password ? '***@' : ''}${u.hostname}${u.port ? ':' + u.port : ''}`;
+  } catch { return 'proxy'; }
+}
+
+function proxyKeyOf(proxy) {
+  if (!proxy) return 'direct';
+  if (proxy.id) return 'px_' + String(proxy.id).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 24);
+  let h = 2166136261;
+  const s = String(proxy.url || proxy.label || '');
+  for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return 'pxh_' + (h >>> 0).toString(16);
+}
+
+// 代理模式下的浏览器附加参数: 防止 WebRTC/QUIC 走 UDP 绕过代理泄露真实本机 IP。
+const ANTI_LEAK_ARGS = [
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--disable-quic',
+];
+
+/** v1.13.0: 每个代理出口一个独立受管浏览器进程（独立 user-data-dir + 独立本地中继 + 独立出口 IP）。 */
+async function launchManagedBrowser(bs) {
   const preferExtension = ctx.browser.extensionMode !== 'off' && !ctx.platform.isTermux;
-  ctx.logger.info('browser_resolve', '正在定位/准备受管浏览器…', { auto: ctx.browser.auto, platform: ctx.platform.name });
+  const usingProxy = Boolean(bs.proxy && bs.proxy.url);
+  ctx.logger.info('browser_resolve', `正在定位/准备受管浏览器…${usingProxy ? '（代理出口 ' + maskProxyForLog(bs.proxy) + '）' : ''}`, { auto: ctx.browser.auto, platform: ctx.platform.name, proxy: maskProxyForLog(bs.proxy) });
   const resolved = await ensureManagedBrowser({
     root: ctx.root,
     explicitPath: ctx.browser.path || null,
@@ -190,14 +229,29 @@ async function launchManagedBrowser() {
   });
   if (!resolved.path) {
     ctx.logger.warn('browser_unavailable', `未找到可用浏览器：${resolved.reason || '未知原因'}；不阻塞 V9 流程，改用 Node 最小请求头（仅 content-type/authorization）。可在 [18] 浏览器自动化 里设置 BROWSER_PATH 或开启自动安装。`);
-    browserState.disabledUntil = Date.now() + 300000;
-    browserState.lastError = resolved.reason || 'browser-unavailable';
+    bs.disabledUntil = Date.now() + 300000;
+    bs.lastError = resolved.reason || 'browser-unavailable';
     return null;
   }
   const extDir = preferExtension ? extensionDirFor() : null;
   const extNote = ctx.browser.extensionMode === 'off' ? '扩展关闭' : ctx.platform.isTermux ? 'Termux 强制禁用扩展' : (extDir ? '扩展可用（加载结果启动后校验）' : '未找到扩展文件（auto 自动降级）');
-  ctx.logger.info('browser_selected', `受管浏览器来源: ${resolved.source}${resolved.version ? ' ' + resolved.version : ''}；${extNote}`);
-  const proxy = ctx.browser.proxy ? { raw: ctx.browser.proxy } : null;
+  ctx.logger.info('browser_selected', `受管浏览器来源: ${resolved.source}${resolved.version ? ' ' + resolved.version : ''}；${extNote}${usingProxy ? '；出口代理 ' + maskProxyForLog(bs.proxy) : ''}`);
+  // v1.13.0: 每个代理一个本地中继（Chrome --proxy-server 不支持 URL 带账号密码 / 有认证的 SOCKS5）。
+  // 中继对 Chrome 暴露无认证的 http://127.0.0.1:<port>，由中继负责向上游做 Basic/RFC1929/SOCKS4 userid 认证。
+  let launchProxy = null;
+  let extraArgs = [];
+  if (usingProxy) {
+    try {
+      if (!bs.relay) bs.relay = await OPS.startLocalRelay({ proxyUrl: bs.proxy.url, timeoutMs: bs.proxy.timeoutMs || null });
+      launchProxy = { raw: bs.relay.url };
+      extraArgs = ANTI_LEAK_ARGS;
+    } catch (err) {
+      ctx.logger.warn('proxy_relay_failed', `代理 ${maskProxyForLog(bs.proxy)} 本地中继启动失败：${String(err?.message || err).slice(0, 160)}；该代理暂不可用（绝不降级直连）`);
+      bs.disabledUntil = Date.now() + 60000;
+      bs.lastError = String(err?.message || err);
+      return null;
+    }
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const noSandbox = attempt > 0;
     try {
@@ -208,10 +262,11 @@ async function launchManagedBrowser() {
         executablePath: resolved.path,
         extensionDir: extDir,
         dataDir: ctx.root,
-        profileId: 'autofts-v9',
-        proxy,
+        profileId: bs.key === 'direct' ? 'autofts-v9' : `autofts-${bs.key.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 24)}`,
+        proxy: launchProxy,
         headless: ctx.platform.isTermux ? true : ctx.browser.headless,
         ephemeral: false,
+        extraArgs,
       });
       if (noSandbox) ctx.logger.warn('browser_nosandbox_retry', '浏览器首次启动遇到沙箱/zygote 限制，已用 --no-sandbox 重试（仅本进程，受控隔离 profile）');
       return handle;
@@ -221,37 +276,49 @@ async function launchManagedBrowser() {
         ctx.logger.warn('browser_launch_sandbox_retry', `浏览器启动受沙箱限制，尝试加 --no-sandbox 重试：${String(err.message).slice(0, 140)}`);
         continue;
       }
-      ctx.logger.warn('browser_launch_failed', `受控浏览器启动失败：${String(err.message || err).slice(0, 220)}；继续用 Node 最小请求头（不绕过官方校验）。`);
-      browserState.disabledUntil = Date.now() + 300000;
-      browserState.lastError = String(err.message || err);
+      ctx.logger.warn('browser_launch_failed', `受控浏览器启动失败：${String(err.message || err).slice(0, 220)}${usingProxy ? '（代理 ' + maskProxyForLog(bs.proxy) + '）' : ''}；继续用 Node 最小请求头（不绕过官方校验）。`);
+      bs.disabledUntil = Date.now() + 300000;
+      bs.lastError = String(err.message || err);
       return null;
     }
   }
   return null;
 }
 
-async function ensureBrowser() {
+async function ensureBrowser(bs) {
   if (!ctx.browser.auto) return null;
-  if (browserState.handle) return browserState.handle;
-  if (browserState.launching) return browserState.launching;
-  if (browserState.disabledUntil && Date.now() < browserState.disabledUntil) return null;
-  browserState.launching = (async () => {
+  if (bs.handle) return bs.handle;
+  if (bs.launching) return bs.launching;
+  if (bs.disabledUntil && Date.now() < bs.disabledUntil) return null;
+  bs.launching = (async () => {
     try {
-      const handle = await launchManagedBrowser();
+      const handle = await launchManagedBrowser(bs);
       if (!handle) return null;
-      browserState.handle = handle;
+      bs.handle = handle;
       installExitHook();
       return handle;
     } catch (err) {
       ctx.logger.warn('browser_init_failed', `浏览器初始化异常：${String(err.message || err).slice(0, 200)}；改用 Node 最小请求头。`);
-      browserState.disabledUntil = Date.now() + 300000;
-      browserState.lastError = String(err.message || err);
+      bs.disabledUntil = Date.now() + 300000;
+      bs.lastError = String(err.message || err);
       return null;
     } finally {
-      browserState.launching = null;
+      bs.launching = null;
     }
   })();
-  return browserState.launching;
+  return bs.launching;
+}
+
+/** Get (or lazily create) the browser state for a proxy. `proxy` = null → direct (or BROWSER_PROXY if configured). */
+function browserStateFor(proxy) {
+  const key = proxyKeyOf(proxy);
+  let bs = browsers.get(key);
+  if (!bs) {
+    const p = proxy || (key === 'direct' && ctx.browser.proxy ? { url: ctx.browser.proxy } : null);
+    bs = newBrowserState(key, p);
+    browsers.set(key, bs);
+  }
+  return bs;
 }
 
 function newAccount(address, profile) {
@@ -261,20 +328,33 @@ function newAccount(address, profile) {
     page: null,
     contextId: null,
     env: null,
+    browserKey: null,          // 当前 page 属于哪个代理浏览器（proxyKeyOf）
+    proxyKey: 'direct',        // 本次许可申请应使用的代理
+    proxy: null,               // { id?, url, label?, timeoutMs? }
     client: null,
     clientTransportKind: null,
+    clientTransportKey: null,
     captchaManager: null,
     pausedUntil: 0,
     pauseReason: null,
     pageFailureAt: 0,
+    pageFailureKey: null,
   };
 }
 
 async function ensureAccountPage(acct) {
   if (!ctx.browser.auto) return;
-  if (acct.page) return;
-  if (acct.pageFailureAt && Date.now() - acct.pageFailureAt < 300000) return;
-  const handle = await ensureBrowser();
+  const wantKey = acct.proxyKey || 'direct';
+  if (acct.page) {
+    if (acct.browserKey === wantKey) return;
+    // v1.13.0: 钱包迁移到新代理 —— 必须丢掉旧代理浏览器里的页面，在新代理的独立浏览器进程中重建，
+    // 否则页面请求仍从旧出口 IP 发出(钱包<>代理不和谐)。
+    try { await acct.page.close(); } catch { /* ignore */ }
+    acct.page = null; acct.contextId = null; acct.browserKey = null;
+  }
+  if (acct.pageFailureAt && acct.pageFailureKey === wantKey && Date.now() - acct.pageFailureAt < 300000) return;
+  const bs = browserStateFor(acct.proxy || null);
+  const handle = await ensureBrowser(bs);
   if (!handle) return;
   let page = null;
   let contextId = null;
@@ -298,48 +378,51 @@ async function ensureAccountPage(acct) {
     page.baseUrl = profile.apiBase;
     await page.navigate(profile.pageUrl);
     await page.waitForOrigin(new URL(profile.pageUrl).origin, { timeoutMs: ctx.browserTimeouts.pageMs });
-    if (!browserState.extensionChecked) {
-      if (!browserState.extensionPending) {
-        browserState.extensionPending = Promise.resolve()
+    if (!bs.extensionChecked) {
+      if (!bs.extensionPending) {
+        bs.extensionPending = Promise.resolve()
           .then(() => handle.detectExtension(page))
           .then((extension) => {
-            browserState.extensionChecked = true;
+            bs.extensionChecked = true;
             const mode = extension?.mode || ctx.browser.extensionMode;
-            if (extension?.requested) ctx.logger.info('browser_extension', `扩展加载结果: ${extension.loaded ? '已加载 ' + (extension.id || '') : '未加载明确降级 CDP-only'}`);
+            if (extension?.requested) ctx.logger.info('browser_extension', `扩展加载结果(${maskProxyForLog(bs.proxy)}): ${extension.loaded ? '已加载 ' + (extension.id || '') : '未加载明确降级 CDP-only'}`);
             else if (mode === 'on') ctx.logger.warn('browser_extension', '显式要求扩展但未请求加载，将按扩展加载失败处理');
           })
           .catch((err) => {
-            browserState.extensionChecked = true;
+            bs.extensionChecked = true;
             ctx.logger.warn('browser_extension_failed', `扩展加载失败：${String(err.message || err).slice(0, 200)}；继续时按 CDP-only/Node 最小请求头处理`);
             if (ctx.browser.extensionMode === 'on') {
-              browserState.lastError = String(err.message || err);
-              browserState.disabledUntil = Date.now() + 300000;
+              bs.lastError = String(err.message || err);
+              bs.disabledUntil = Date.now() + 300000;
             }
           })
-          .finally(() => { browserState.extensionPending = null; });
+          .finally(() => { bs.extensionPending = null; });
       }
-      await browserState.extensionPending;
+      await bs.extensionPending;
     }
     if (ctx.browser.extensionMode === 'on' && !handle.extension?.loaded) {
       throw new FatrisError('EXTENSION_LOAD_FAILED', '显式要求加载扩展，但扩展没有加载成功；请检查 EXTENSION_DIR/浏览器是否支持 --load-extension');
     }
     acct.page = page;
     acct.contextId = contextId;
-    ctx.logger.info('browser_page_ready', `${profile.label} 账号浏览器上下文已就绪${acct.env ? `（环境画像 ${acct.env.locale}/${acct.env.timezone}，${acct.env.viewport.width}×${acct.env.viewport.height}）` : ''}`);
+    acct.browserKey = wantKey;
+    ctx.logger.info('browser_page_ready', `${profile.label} 账号浏览器上下文已就绪${bs.proxy ? `（出口代理 ${maskProxyForLog(bs.proxy)}）` : ''}${acct.env ? `（环境画像 ${acct.env.locale}/${acct.env.timezone}，${acct.env.viewport.width}×${acct.env.viewport.height}）` : ''}`);
   } catch (err) {
     try { await page?.close(); } catch { /* ignore */ }
     acct.page = null;
     acct.contextId = null;
+    acct.browserKey = null;
     acct.pageFailureAt = Date.now();
-    browserState.pageFailures++;
+    acct.pageFailureKey = wantKey;
+    bs.pageFailures++;
     ctx.logger.warn('browser_page_failed', `${ctx.profiles[acct.profile].label} 账号浏览器上下文初始化失败：${String(err.message || err).slice(0, 220)}；该账号本次改用 Node 最小请求头（不绕过官方校验）。`);
-    if (browserState.pageFailures >= 2 || ctx.browser.extensionMode === 'on') {
-      // Repeated page failures (or an explicit extension requirement) mean the managed browser
+    if (bs.pageFailures >= 2 || ctx.browser.extensionMode === 'on') {
+      // Repeated page failures (or an explicit extension requirement) mean this managed browser
       // cannot be trusted for this process; close it rather than silently continue half-broken.
-      const h = browserState.handle;
-      browserState.handle = null;
+      const h = bs.handle;
+      bs.handle = null;
       try { await h?.close(); } catch { /* ignore */ }
-      browserState.disabledUntil = Date.now() + 300000;
+      bs.disabledUntil = Date.now() + 300000;
     }
   }
 }
@@ -397,10 +480,11 @@ function pageTransportFor(acct) {
 }
 
 /**
- * v1.12.0: 经指定代理出口（HTTP/HTTPS/SOCKS5）的许可 API 传输层。
- * 代理网络失败时：默认降级直连并告警（fallbackDirect），严格模式直接抛错停止（不泄露直连）。
+ * v1.12.0: 经指定代理出口的许可 API 传输层（Node 侧，仅用于 BROWSER_AUTO=false 或页面上下文不可用时的兜底）。
+ * v1.13.0: 默认「绝不降级直连」—— 代理网络失败直接抛 PROXY_NETWORK_ERROR（直连会泄露本机真实 IP 并把多个钱包
+ * 集中到同一出口，正是之前"其他账号被连带风控/封禁"的根源）。只有显式 fallbackDirect=true 才允许直连。
  */
-function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 30000, strict = false, fallbackDirect = true, headersBuilder = null, logger = null }) {
+function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 30000, strict = false, fallbackDirect = false, headersBuilder = null, logger = null }) {
   const base = String(baseUrl).replace(/\/+$/, '');
   return {
     kind: 'proxy',
@@ -436,7 +520,7 @@ function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 30000, strict =
  * (or CDP-only/Node minimal-header fallback when browser automation is unavailable).
  * Returns normalized { permit:{player,room,round,expiry,nonce}, signature }.
  */
-export async function acquirePermit({ profile = 'v9', address, privateKey, room, expectedRound, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = true } = {}) {
+export async function acquirePermit({ profile = 'v9', address, privateKey, room, expectedRound, proxy = null, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = false } = {}) {
   if (!ctx) throw new FatrisError('V9_NOT_CONFIGURED', 'V9/FStar 许可引擎尚未配置');
   const profileId = String(profile || 'v9').toLowerCase();
   const star = ctx.profiles[profileId];
@@ -457,24 +541,40 @@ export async function acquirePermit({ profile = 'v9', address, privateKey, room,
   }
   const delay = deterministicDelay(`${profileId}|${walletKey}`, roomNumber, exp);
   if (delay > 0) await sleep(delay);
-  if (ctx.browser.auto && !proxyUrl) await ensureAccountPage(acct);
+  // v1.13.0: proxy = { id?, url, label?, timeoutMs? }（core 的代理池绑定）。兼容旧的 proxyUrl 字符串参数。
+  let proxySpec = null;
+  if (proxy && typeof proxy === 'object') proxySpec = { id: proxy.id || null, url: proxy.url || proxy.proxy || proxy.server || null, label: proxy.label || null, timeoutMs: proxy.timeoutMs || null };
+  else if (proxy) proxySpec = { url: String(proxy) };
+  else if (proxyUrl) proxySpec = { url: String(proxyUrl) };
+  if (proxySpec && !proxySpec.url) proxySpec = null;
+  acct.proxy = proxySpec;
+  acct.proxyKey = proxyKeyOf(proxySpec);
+  if (ctx.browser.auto) await ensureAccountPage(acct);
   let transport;
-  if (proxyUrl) transport = createProxiedTransport({
-    baseUrl: star.apiBase,
-    proxyUrl,
-    timeoutMs: 30000,
-    strict: Boolean(proxyStrict),
-    fallbackDirect: proxyFallbackDirect !== false,
-    headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
-    logger: ctx.logger,
-  });
-  else if (acct.page) transport = pageTransportFor(acct);
-  else transport = createNodeTransport({
-    baseUrl: star.apiBase,
-    fetchImpl: fetch,
-    timeoutMs: 30000,
-    headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
-  });
+  const pageUsable = Boolean(acct.page) && acct.browserKey === acct.proxyKey;
+  if (pageUsable) {
+    // 代理模式的首选路径：真实 Chrome 页面上下文（浏览器进程已带 --proxy-server=<本地中继>），
+    // 页面加载 / 许可 API / 扩展请求全部走该钱包绑定的出口 IP，请求头与 TLS 指纹都是真实浏览器。
+    transport = pageTransportFor(acct);
+  } else if (proxySpec) {
+    // 浏览器自动化被关闭 / 页面初始化失败：改用 Node 侧经同一代理出口（仍不直连）。
+    transport = createProxiedTransport({
+      baseUrl: star.apiBase,
+      proxyUrl: proxySpec.url,
+      timeoutMs: proxySpec.timeoutMs || 30000,
+      strict: Boolean(proxyStrict),
+      fallbackDirect: proxyFallbackDirect === true,
+      headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
+      logger: ctx.logger,
+    });
+  } else {
+    transport = createNodeTransport({
+      baseUrl: star.apiBase,
+      fetchImpl: fetch,
+      timeoutMs: 30000,
+      headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
+    });
+  }
   if (!acct.client || acct.clientTransportKind !== transport.kind) {
     const wallet = new LocalWalletAdapter({ privateKey });
     if (wallet.address.toLowerCase() !== walletKey) throw new FatrisError('WALLET_ADDRESS_MISMATCH', '私钥与账号地址不一致，拒绝签名');
@@ -518,36 +618,50 @@ export async function acquirePermit({ profile = 'v9', address, privateKey, room,
 
 export function getStatus() {
   if (!ctx) return { configured: false };
+  const bsList = [...browsers.values()];
+  const main = browsers.get('direct') || bsList[0] || null;
+  const extHandle = (main && main.handle && main.handle.extension) ? main.handle.extension : (bsList.find((b) => b.handle && b.handle.extension)?.handle.extension || null);
   return {
     configured: true,
     version: ctx.version,
     browserAuto: ctx.browser.auto,
-    browserReady: Boolean(browserState?.handle),
-    browserDisabledUntil: browserState?.disabledUntil || 0,
-    extension: browserState?.handle?.extension ? {
-      mode: browserState.handle.extension.mode || ctx.browser.extensionMode,
-      requested: Boolean(browserState.handle.extension.requested),
-      loaded: Boolean(browserState.handle.extension.loaded),
-      id: browserState.handle.extension.id || null,
-      degraded: Boolean(browserState.handle.extension.degraded),
-      degradedReason: browserState.handle.extension.degradedReason || null,
+    browserReady: bsList.some((bs) => Boolean(bs.handle)),
+    browserDisabledUntil: main?.disabledUntil || 0,
+    browsers: bsList.map((bs) => ({
+      key: bs.key, proxy: maskProxyForLog(bs.proxy), ready: Boolean(bs.handle),
+      disabledUntil: bs.disabledUntil || 0, lastError: bs.lastError || null,
+      tunnels: bs.relay ? bs.relay.stats.tunnels : 0, relayFailed: bs.relay ? bs.relay.stats.failed : 0,
+    })),
+    extension: extHandle ? {
+      mode: extHandle.mode || ctx.browser.extensionMode,
+      requested: Boolean(extHandle.requested),
+      loaded: Boolean(extHandle.loaded),
+      id: extHandle.id || null,
+      degraded: Boolean(extHandle.degraded),
+      degradedReason: extHandle.degradedReason || null,
     } : null,
     accounts: [...accounts.values()].map((a) => ({
       profile: a.profile,
       address: a.address,
       page: Boolean(a.page),
       transport: a.page ? 'page' : 'node',
+      proxy: a.proxyKey || 'direct',
       pausedUntil: a.pausedUntil || 0,
       envId: a.env?.id || null,
     })),
-    lastError: browserState?.lastError || null,
+    lastError: main?.lastError || null,
   };
 }
 
 export async function close() {
-  const h = browserState?.handle;
-  browserState.handle = null;
-  if (h) { try { await h.close(); } catch { /* ignore */ } }
+  const list = [...browsers.values()];
+  browsers = new Map();
+  for (const bs of list) {
+    const h = bs.handle;
+    bs.handle = null;
+    if (h) { try { await h.close(); } catch { /* ignore */ } }
+    if (bs.relay) { try { await bs.relay.close(); } catch { /* ignore */ } bs.relay = null; }
+  }
   accounts = new Map();
 }
 

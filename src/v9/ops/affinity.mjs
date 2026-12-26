@@ -109,6 +109,31 @@ export class AffinityScheduler {
     if (this.bindings.delete(lc(wallet))) this.stats.releases++;
   }
 
+  /** v1.13.0: restore persisted wallet→proxy bindings (restart 后保持同一钱包同一出口，不重新洗牌). */
+  restoreBindings(map) {
+    let n = 0;
+    for (const [w, pid] of Object.entries(map || {})) {
+      if (w && pid && this.pool.has(pid)) { this.bindings.set(lc(w), { proxyId: String(pid), boundAt: this.now(), boundCount: 1, restored: true }); n++; }
+    }
+    return n;
+  }
+
+  /** v1.13.0: explicit bind (provisioning / migration). Returns true when the proxy exists. */
+  forceBind(wallet, proxyId) {
+    if (!wallet || !proxyId || !this.pool.has(proxyId)) return false;
+    const prev = this.bindings.get(lc(wallet));
+    this.bindings.set(lc(wallet), { proxyId, boundAt: this.now(), boundCount: prev && prev.proxyId === proxyId ? (prev.boundCount || 1) : 1 });
+    if (prev && prev.proxyId !== proxyId) this.stats.rebinds++;
+    return true;
+  }
+
+  /** Serializable wallet→proxy map for persistence (no credentials). */
+  exportBindings() {
+    const out = {};
+    for (const [w, b] of this.bindings) out[w] = b.proxyId;
+    return out;
+  }
+
   walletsOnProxy(proxyId) {
     const out = [];
     for (const [w, b] of this.bindings) if (b.proxyId === proxyId) out.push(w);

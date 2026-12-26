@@ -1,17 +1,17 @@
 {
-  "version": "1.12.0",
+  "version": "1.13.0",
   "extensionId": "ngpbbjlfpnheagpianioeohabfhgheld",
   "publicKeySha256": "d6f119b5fd7406f80d8e4e70157674b3aa0b15543eeafcb3f0e73a178d3a9324",
   "manifestKeySha256": "d6f119b5fd7406f80d8e4e70157674b3aa0b15543eeafcb3f0e73a178d3a9324",
   "zip": {
-    "file": "autofts-extension-1.12.0.zip",
-    "sha256": "7eb3124affa461ac9ed4202e44fb78a137eca498f87cc7d01c643f29287f482d",
-    "bytes": 38088
+    "file": "autofts-extension-1.13.0.zip",
+    "sha256": "e15651f7fe342acede7bdb1f7ffaa883a9cb88296875f38d737726281b1455b6",
+    "bytes": 38089
   },
   "crx": {
-    "file": "autofts-extension-1.12.0.crx",
-    "sha256": "1b0d79ae6d26b88b176c604e81659f7311e5315f41d2bfc89459ede6f3e9b2f1",
-    "bytes": 38681,
+    "file": "autofts-extension-1.13.0.crx",
+    "sha256": "34d66618bb4033495cd7f6387ddbf95b4629cf07a549769813948b75cb47ecd4",
+    "bytes": 38682,
     "crxId": "d6f119b5fd7406f80d8e4e70157674b3"
   }
 }

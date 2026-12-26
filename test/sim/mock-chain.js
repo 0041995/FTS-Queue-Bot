@@ -15,6 +15,7 @@
  * v1.10.0: 主队列 ADDR.QUEUE 改为官网 V9 地址 0xABD0…；旧 V8 队列保留为 ADDR.QUEUE_V8。
  */
 const http = require('http');
+const net = require('net');
 const crypto = require('crypto');
 const { WebSocketServer } = require('ws');
 const {
@@ -28,11 +29,13 @@ const ADDR = {
   QUEUE_V8: '0xe2E751cF79A5Ce03fED12Abf15acFA7383E296bF',    // 旧 V8 队列(仅历史只读)
   RISK_V9: '0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb',
   VERIFIER_V9: '0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942',
-  FSTAR_QUEUE: '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1',
+  // v1.13.0: 官方 FStar 新队列(VITE_LOTTERY_QUEUE)；旧队列 0x2DC7… 已停用(VITE_LEGACY_LOTTERY_QUEUES)
+  FSTAR_QUEUE: '0xDAaC64BCa20392279530D0f484185ea4E720a744',
+  FSTAR_QUEUE_LEGACY: '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1',
   FSTAR_TOKEN: '0x18Be8c701892391CBEefaf5eC42f9a0a2126Fc71', // FSTAR 奖励代币(只用地址占位)
   FSTAR_FTS: '0xe27023ef180541ce8dce4f507c7914b1f59fd96c',   // FStar 门票 = 母币 FTS
   FSTAR_RISK: '0x464Fd584B5adfCf8D6B65bAA23A4e54DFd98c090',
-  FSTAR_VERIFIER: '0x3a73A2e9c9aBa9579F49e3B1D600Ed4a2bffbE40',
+  FSTAR_VERIFIER: '0x8f20Ad9877E696e6637e64C9c6EE02768472307D',
   USDT: '0x55d398326f99059fF775485246999027B3197955',
   LEGACY_QUEUE: '0x94DbcCFC460FA428755F0392ff282B83696B277d', // 老队列/矿机组装
   MINING_V8: '0xeC388916991332C71548E9911A73802f0F459EC5',
@@ -1433,11 +1436,43 @@ class MockProxy {
         up.end(body);
       });
     });
+    // v1.13.0: CONNECT 隧道 —— 受管浏览器的本地中继与代理体检(probeProxyTunnel)走 CONNECT；各 mode 行为与普通请求一致
+    this.sockets = new Set();
+    this.server.on('connect', (req, clientSocket, head) => {
+      this.stats.requests++;
+      this.sockets.add(clientSocket);
+      clientSocket.on('close', () => this.sockets.delete(clientSocket));
+      clientSocket.on('error', () => { try { clientSocket.destroy(); } catch (e) { } });
+      if (this.mode === 'nginx403') {
+        this.stats.blocked++;
+        try { clientSocket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'); } catch (e) { }
+        return;
+      }
+      if (this.mode === 'app403') {
+        this.stats.blocked++;
+        try { clientSocket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n'); } catch (e) { }
+        return;
+      }
+      if (this.mode === 'blackhole') return;   // 永不响应
+      const m = /^([^:]+):(\d+)$/.exec(String(req.url || ''));
+      if (!m) { try { clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch (e) { } return; }
+      const up = net.connect(Number(m[2]), m[1], () => {
+        this.stats.forwarded++;
+        this.sockets.add(up);
+        up.on('close', () => this.sockets.delete(up));
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head && head.length) up.write(head);
+        up.pipe(clientSocket);
+        clientSocket.pipe(up);
+      });
+      up.on('error', () => { try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch (e) { } });
+    });
     await new Promise((r) => this.server.listen(0, '127.0.0.1', r));
     this.url = 'http://127.0.0.1:' + this.server.address().port;
     return this;
   }
   async close() {
+    for (const s of this.sockets || []) { try { s.destroy(); } catch (e) { } }
     try { this.server && this.server.closeAllConnections && this.server.closeAllConnections(); } catch (e) { }
     if (this.server) await new Promise((r) => { const t = setTimeout(r, 1500); try { this.server.close(() => { clearTimeout(t); r(); }); } catch (e) { clearTimeout(t); r(); } });
     this.server = null;

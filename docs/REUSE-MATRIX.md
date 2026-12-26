@@ -1,4 +1,4 @@
-# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.12.0（含 v1.11.0 基线）
+# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.13.0（含 v1.11.0 基线）
 
 本文件回答一个问题：**v1.11.0 里哪些是原仓库 v1.8.6 已有的模式/代码，哪些是新增或改动的？** v1.11.0 是原仓库的原地升级（基于 v1.10.0），不是新项目：仍然是 `src/core.js` + 新增的 `src/v9.js`（V9 / FStar 入场、浏览器、验证码引擎，构建时内嵌）、`templates/`、`build/build.py`、`dist/` 的旧五个发行产物 + `SHA256SUMS.txt`，运行时仍是一个系统脚本。新增的 V9/FStar 模块是**原仓库的新增源码**，放在 `src/v9/` 并由 `build/build-v9.mjs` 打包成 `src/v9.js` 入库；不是另起一个 CLI、管理面板或仓库。
 
@@ -108,3 +108,27 @@ v1.11.0 仍然只改原仓库源码/模板/构建链/测试，没有新增仓库
 | 资源不足提醒 | `src/v9/ops/capacity.mjs`（`evaluateCapacity` / `formatCapacityAlert`）、`src/core.js`（`capacitySnapshot` / `reassessCapacity` / `OPS.admitted`） | **新增** | P×C<W 告警（P/W/C/缺口/建议/风险）+ `logs/alerts.jsonl`；warn / throttle / block（exit 31，`CAPACITY_ACK`） | 单测、S43、S44 |
 | 配置 / CI / 发行 | `config.example.json` 新增 30+ 字段、根 `package.json`、`.github/workflows/release.yml`（版本一致步骤 + 24 项测试）、`test/release-consistency.js` | **扩展** | `VERSION = package.json = extension/manifest.json`；附件名 `autofts-extension-1.12.0.*` | `release-consistency.js` |
 | 模拟链 / 测试 | `test/sim/mock-chain.js`（`MockProxy`、`silentDrop` 返回真实 hash、`silentHiddenReceipt`、`staleState`、`rejectWallet`）、`test/sim/scenarios.js`（S38–S45、`--ops`、`pumpBlocks`）、`test/ops-modules.test.mjs`、`test/ops-sim-e2e.js`、`test/run-all.js` | **扩展** | 全部本地回环；旧 22 套回归保留（4 套仅补桩/适配断言） | 24/24 套 PASS |
+
+---
+
+## 7. v1.13.0 增量（基于 v1.12.0；2026-12-26）
+
+> v1.13.0 是在 v1.12.0 之上的原地增量：许可签发链、节点池/nonce、验证码回落、安全护栏、三平台脚本、可选 MV3 扩展全部复用；`src/v9/ops/*` 继续作为纯逻辑模块打进 `src/v9.js`。
+
+| v1.13.0 能力 | 去处（文件 / 函数） | 复用 / 改动 / 新增 | 语义与边界 | 对应测试 |
+|---|---|---|---|---|
+| 官网对齐：Room 3 主房 + `ROOMS_AUTO` | `src/core.js`（`ROOMS` 默认 `[0,1,2,3]`、`ROOM_NAMES` 含 3、`alignRoomsWithChain`、`ROOM_COUNT_MAX`）、模板向导 ROOMS 默认/校验 | **改动默认值 + 新增自动对齐** | 启动与每 5 分钟按链上 `roomCount()` 自动纳入全部房间；`ROOMS_AUTO=false` 可关闭 | `alignment-fatris.js`、S1 回归 |
+| FStar 新队列/新验签 + 浅探测 `/fstar/` | `src/core.js`（`FSTAR_QUEUE_ADDR` / `FSTAR_ENTRY_VERIFIER_ADDR` 默认、`FSTAR_QUEUE_ABI` 新增函数、`probeWebContracts` 浅探测 `startPages`/`MAX_JS`） | **改动默认值 + 扩展探测** | 旧队列 `0x2DC7…` 仅作历史说明；浅探测 2 页 12 JS 即可发现 V9+FStar 地址 | `alignment-fatris.js`、`web-sync.js` 回归、真实只读探测 |
+| 钱包角色：列表账号=资金账户只出资不入场 | `src/core.js`（`isGameWalletRecord / walletRoleOf / buildInstance.canPlay / snipeWithState / BlockStream.runQueue / 循环启动 / startTrading`）、`cmdWalletAdmin`（`ROLE:'list'`、list 输出 role/status） | **改动调度入口** | 资金账户不入场/不组矿机/不交易；领取循环保留 | S46、S47、S49、S40 回归 |
+| 按代理数生成游戏钱包 | `src/core.js`（`desiredGameWalletCount / activeGameWallets / provisionGameWallets / createAndFundWorkingWallet / pickFunderInstance / resolveFunderFor`）、配置 `GAME_WALLETS_PER_PROXY / WALLET_PROVISION` | **扩展自动建钱包** | 目标 = 可用代理 P × 每代理钱包数（≤ P×C）；受资金账户余额约束；直连 P=1 | S46、S40 回归 |
+| 资金账户按需补足 | `src/core.js`（`funderTopUp`、`ensureFunds` / `ensureFStarFunds` 接入）、`GAME_WALLET_TOPUP` | **新增** | 只从游戏钱包自己的出资列表账号补差额；带节流 | S47 |
+| 日终归集默认目标 = 出资列表账号 | `src/core.js`（`sweepTargetFor`、`sweepAllWallets` 逐钱包目标、受保护集合含全部非游戏钱包、`SWEEP_ENABLED` 默认 true） | **改动** | `SWEEP_ACCOUNT` 优先，否则各钱包 `FUNDED_BY/SOURCE` → `WALLET_PARENT_ACCOUNT` | S48、S45 回归 |
+| 次日重新注资 | `src/core.js`（`reactivateSweptGameWallets`、`refreshInstanceScheduling`、`startSweepScheduler` 第二定时器）、配置 `GAME_WALLET_DAILY_REACTIVATE / GAME_WALLET_FUND_TIME` | **新增** | 按 `SWEPT_AT` 日期判定；失败 10 分钟重试；当天归集不当日再注资 | S49 |
+| 多协议代理 + 本地中继 + 每代理独立浏览器 | `src/v9/ops/proxy-transport.mjs`（socks4/4a、参数解析、`openTunnelThroughProxy`）、`src/v9/ops/proxy-relay.mjs`（`startLocalRelay / probeProxyTunnel`）、`src/v9/network/proxy.mjs`（`parseProxyUrl`）、`src/v9/entry.mjs`（每代理浏览器/中继/抗泄漏参数、`browserStateFor`、`acquirePermit(proxy)`） | **改动传输与浏览器架构** | 页面/扩展/许可全走代理出口；不回退直连；只打脱敏 label | `ops-modules.test.mjs`、`v9-engine.test.mjs`、S50 |
+| 代理体检 / 绑定持久化 / 同区亲和 | `src/core.js`（`healthCheckProxies`、`restoreProxyBindings/saveProxyBindings`、`affinityNodeFor/applyProxyAffinity/migrateWalletProxy`、`permitGate`、`processAttribution`）、`src/v9/ops/proxy-pool.mjs`（`_maybeUnban`）、`src/v9/ops/affinity.mjs`（`restoreBindings/forceBind/exportBindings`） | **新增 + 改动** | `PROXY_HEALTHCHECK` 默认开；`PROXY_FALLBACK_DIRECT` 默认 false；同步 RPC 节点 | S50、S38–S40 回归 |
+| 归因分类修正 | `src/v9/ops/attribution.mjs`（`RATE_LIMITED` / `BUSINESS` / 码表）、`src/core.js`（`recordPermitEvidence` 新分支） | **改动** | 业务/限流不累计钱包证据 | `ops-modules.test.mjs`、S39/S40 回归 |
+| 静默失败误报修复 | `src/core.js`（`readConsensus` 块高差≥2 + 重读；`verifyTxOnChain` 第二节点重试/块高判定） | **改动** | 不把 1 块延迟当静默失败 | S41 回归 |
+| 模拟链 / 测试 / 发行 | `test/sim/mock-chain.js`（MockProxy CONNECT）、`test/sim/scenarios.js`（S46–S51、`ROLE:game` 挂钩、BASE_CONFIG 关闭新默认）、`test/ops-sim-e2e.js`（S38–S51）、`test/ops-modules.test.mjs`、`test/alignment-fatris.js`、`test/release-consistency.js`、`config.example.json`、README/RELEASE_NOTES/docs | **扩展** | 全部本地回环（另加 2026-12-26 真实只读探测）；附件名 `autofts-extension-1.13.0.*` | 24/24 套 PASS |
+| 被封禁钱包标记不可进行游戏 + 资金转回列表账户 | `src/core.js`（`handleWalletBanVerdict` 调用 `sweepAllWallets({ trigger:'wallet-quarantined', only:[wallet], keepStatus:true })`；`sweepAllWallets` 新增 `only/keepStatus`，隔离记录保持 `STATUS=quarantined` + `QUARANTINE_SWEEP_AT`） | **新增** | 只标记不删除；资金先代币后 BNB 转回列表账户；失败后续归集继续重试；次日不重新注资 | S40、S51、脱敏回归 |
+| 归集前 gas 预补 / 注资不重复下发 / 向导 [10] 一键转回 | `src/core.js`（`topUpSweepGas`、`reactivateSweptGameWallets` 余额判断跳过重复下发、`WALLET_FUND_BNB` 默认 0.005）、`templates/autofts.sh.tpl`（`wiz_sweep_back`）、`templates/autofts.ps1.tpl`（`Invoke-SweepBack`） | **新增** | 钱包有代币但缺归集 gas → 列表账户补 1.5× 所需；一键转回 = `core.js sweep` | S51、M12、M13、`release-consistency.js` |
+| 归因: `CLIENT_FORBIDDEN` → `BUSINESS` + 启动告警 | `src/v9/ops/attribution.mjs`（`BUSINESS_CODES`）、`src/core.js`（`BROWSER_AUTO=false` 且 `FSTAR_ENABLED` 时启动告警） | **改动** | 2026-12-26 真实观测：FStar 许可 API 需浏览器页面上下文（Node 通道 403 CLIENT_FORBIDDEN）；不作封禁证据 | `ops-modules.test.mjs`、`release-consistency.js` |

@@ -68,6 +68,16 @@ export function normalizeProxyEntry(entry) {
   const regionRaw = isObj ? (entry.region || entry.geo || '') : '';
   const region = String(regionRaw || '').trim().toLowerCase() || null;
   const rpcNodes = isObj && Array.isArray(entry.rpcNodes) ? entry.rpcNodes.map(String).filter(Boolean) : null;
+  // v1.13.0: 常见代理连接参数（URL 查询串或对象字段）: timeoutMs/timeout、tlsInsecure/insecure、sni
+  let q = null;
+  try { q = new URL(String(raw).trim()).searchParams; } catch { q = null; }
+  const pick = (a, b) => (a !== undefined && a !== null && a !== '' ? a : b);
+  const timeoutRaw = isObj ? pick(pick(entry.timeoutMs, entry.timeout), q && pick(q.get('timeoutMs'), q.get('timeout'))) : (q && pick(q.get('timeoutMs'), q.get('timeout')));
+  const timeoutNum = Number(timeoutRaw);
+  const timeoutMs = Number.isFinite(timeoutNum) && timeoutNum > 0 ? Math.floor(timeoutNum) : null;
+  const boolRaw = isObj ? pick(pick(entry.tlsInsecure, entry.insecure), q && pick(q.get('tlsInsecure'), q.get('insecure'))) : (q && pick(q.get('tlsInsecure'), q.get('insecure')));
+  const tlsInsecure = ['1', 'true', 'yes', 'on'].includes(String(boolRaw || '').trim().toLowerCase());
+  const sni = (isObj && entry.sni) ? String(entry.sni) : (q && q.get('sni')) || null;
   return {
     id: proxyIdFor(raw),
     url: String(raw).trim(),
@@ -82,6 +92,7 @@ export function normalizeProxyEntry(entry) {
     region,
     rpcNodes,
     name: isObj && entry.name ? String(entry.name).slice(0, 40) : null,
+    timeoutMs, tlsInsecure, sni,
   };
 }
 
@@ -167,10 +178,23 @@ export class ProxyPool {
     return Math.max(0, this.capacity - this.permitsInWindow(id, now));
   }
 
+  /**
+   * v1.13.0: 封禁不是永久 —— 达到 banCooldownMs 后自动解封(住宅/轮换代理的出口 IP 可能已变)。
+   * 解封后首个请求若仍被封会立即再次 markBanned(新的冷却窗口)。
+   */
+  _maybeUnban(p, now) {
+    if (p.banned && p.bannedAt && this.banCooldownMs > 0 && now - p.bannedAt >= this.banCooldownMs) {
+      p.banned = false; p.bannedAt = 0; p.banReason = null; p.cooldownUntil = 0; p.failures = 0;
+      return true;
+    }
+    return false;
+  }
+
   /** usable = not banned, cooldown over, and window still has permit capacity. */
   isUsable(id, now = this.now()) {
     const p = this.get(id);
     if (!p) return false;
+    this._maybeUnban(p, now);
     if (p.banned) return false;
     if (p.cooldownUntil > now) return false;
     return this.permitsInWindow(id, now) < this.capacity;
@@ -187,6 +211,7 @@ export class ProxyPool {
   tryAcquirePermit(id, now = this.now()) {
     const p = this.get(id);
     if (!p) return false;
+    this._maybeUnban(p, now);
     if (p.banned) return false;
     if (p.cooldownUntil > now) return false;
     this._prune(p, now);
@@ -258,6 +283,7 @@ export class ProxyPool {
   snapshot(now = this.now()) {
     const proxies = this.list().map((p) => {
       this._prune(p, now);
+      this._maybeUnban(p, now);
       return {
         id: p.id, label: p.label, type: p.type, region: p.region,
         usable: this.isUsable(p.id, now), banned: p.banned, banReason: p.banReason, bannedAt: p.bannedAt || null,

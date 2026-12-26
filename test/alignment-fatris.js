@@ -38,12 +38,17 @@ const SITE = {
   VITE_P2_TOKEN: '0xe27023ef180541ce8dce4f507c7914b1f59fd96c',
   VITE_P2_PAIR: '0x8f5bEC297be70136fCfff412150e0f8ADe8e4Bf3'
 };
+// v1.13.0 (2026-12-26 实测官网 /fstar/ bundle index-TpKWa63A.js / index-BH9G9hzL.js + 链上读):
+//   VITE_LOTTERY_QUEUE 已切到新队列 0xDAaC64…a744；旧队列 0x2DC7… 变成 VITE_LEGACY_LOTTERY_QUEUES
+//   (链上 room0-2 enabled=false / expectedRound 停在旧数字 / roundsRemainingToday=0 → 旧队列完全打不了)
+//   VITE_ENTRY_VERIFIER 同步更新为 0x8f20Ad…307D；新 ABI 增加 roundScheduleEnforced/effectiveDailyRoundLimit/roundsRemainingToday 等
 const FSTAR = {
-  QUEUE: '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1',
+  QUEUE: '0xDAaC64BCa20392279530D0f484185ea4E720a744',
+  LEGACY_QUEUE: '0x2DC7D8b407Da7d54433B0B81E628c5f769D700D1',
   TOKEN: '0x18Be8c701892391CBEefaf5eC42f9a0a2126Fc71',
   FTS: '0xe27023ef180541ce8dce4f507c7914b1f59fd96c',
   RISK: '0x464Fd584B5adfCf8D6B65bAA23A4e54DFd98c090',
-  VERIFIER: '0x3a73A2e9c9aBa9579F49e3B1D600Ed4a2bffbE40'
+  VERIFIER: '0x8f20Ad9877E696e6637e64C9c6EE02768472307D'
 };
 const defaultOf = (key) => {
   // CFG 里形如: KEY_ADDR: process.env.X || cfgStr(userCfg.KEY_ADDR, '0x...', 'KEY_ADDR')
@@ -54,7 +59,10 @@ check('QUEUE_ADDR 默认 = 官网 V9 VITE_P2_QUEUE', defaultOf('QUEUE_ADDR') ===
 check('RISK_CONTROL_ADDR 默认 = 官方 V9_RISK_CONTROL', defaultOf('RISK_CONTROL_ADDR') === '0x360a717f016c6e4D0D2C13B2B0E7F012e9Eb4deb', defaultOf('RISK_CONTROL_ADDR'));
 check('ENTRY_VERIFIER_ADDR 默认 = 官方 V9_ENTRY_VERIFIER', defaultOf('ENTRY_VERIFIER_ADDR') === '0x1f8D57Ed0887db9f34a82666A97F1Cf950e38942', defaultOf('ENTRY_VERIFIER_ADDR'));
 check('旧 V8 队列仍在只读兼容/历史说明中(非默认入场)', core.includes(SITE.VITE_P2_LEGACY_QUEUE_V8) || probe.includes(SITE.VITE_P2_LEGACY_QUEUE_V8) || (core.includes("0xe2E751") === false));
-check('FSTAR_QUEUE_ADDR 默认 = 官方 FStar lotteryQueue', defaultOf('FSTAR_QUEUE_ADDR') === FSTAR.QUEUE, defaultOf('FSTAR_QUEUE_ADDR'));
+check('FSTAR_QUEUE_ADDR 默认 = 官方 FStar 新 lotteryQueue (VITE_LOTTERY_QUEUE 0xDAaC…)', defaultOf('FSTAR_QUEUE_ADDR') === FSTAR.QUEUE, defaultOf('FSTAR_QUEUE_ADDR'));
+check('旧 FStar 队列 0x2DC7… 不再是默认值(VITE_LEGACY_LOTTERY_QUEUES，链上已停用)', defaultOf('FSTAR_QUEUE_ADDR') !== FSTAR.LEGACY_QUEUE);
+check('config.example.json FSTAR_QUEUE_ADDR 与代码默认一致', example.FSTAR_QUEUE_ADDR === FSTAR.QUEUE, example.FSTAR_QUEUE_ADDR);
+check('config.example.json FSTAR_ENTRY_VERIFIER_ADDR 与代码默认一致', example.FSTAR_ENTRY_VERIFIER_ADDR === FSTAR.VERIFIER, example.FSTAR_ENTRY_VERIFIER_ADDR);
 check('FSTAR_FTS_ADDR 默认 = 官方 FTS 母币', defaultOf('FSTAR_FTS_ADDR') === FSTAR.FTS, defaultOf('FSTAR_FTS_ADDR'));
 check('FSTAR_RISK_CONTROL_ADDR 默认 = 官方 FStar 风控', defaultOf('FSTAR_RISK_CONTROL_ADDR') === FSTAR.RISK, defaultOf('FSTAR_RISK_CONTROL_ADDR'));
 check('FSTAR_ENTRY_VERIFIER_ADDR 默认 = 官方 FStar entryVerifier', defaultOf('FSTAR_ENTRY_VERIFIER_ADDR') === FSTAR.VERIFIER, defaultOf('FSTAR_ENTRY_VERIFIER_ADDR'));
@@ -163,9 +171,9 @@ const fstarAbiBlock = core.slice(core.indexOf('const FSTAR_QUEUE_ABI = ['), core
 check('FSTAR_QUEUE_ABI 含官方 enterQueueWithPermit 三参数(无 referrer)', fstarAbiBlock.includes('function enterQueueWithPermit(uint8 room, (address player, uint8 room, uint256 round, uint256 expiry, uint256 nonce) permit, bytes signature)'));
 check('FSTAR_QUEUE_ABI 含 getRoundInfo/getUserRoundStatus/roundsRemainingToday', fstarAbiBlock.includes('function getRoundInfo(') && fstarAbiBlock.includes('function getUserRoundStatus(') && fstarAbiBlock.includes('function roundsRemainingToday('));
 check('FStar 门票使用母币 FTS：走统一授权策略给 FStar queue(默认无限，被拒回落官网档位)',
-  /async function ensureFStarFunds\(inst, ticketFts, room\)[\s\S]{0,2600}approveEntryAllowance\(inst, \{[\s\S]{0,300}label: 'FTS'[\s\S]{0,200}spender: CFG\.FSTAR_QUEUE_ADDR/.test(core));
+  /async function ensureFStarFunds\(inst, ticketFts, room\)[\s\S]{0,5200}approveEntryAllowance\(inst, \{[\s\S]{0,300}label: 'FTS'[\s\S]{0,200}spender: CFG\.FSTAR_QUEUE_ADDR/.test(core));
 check('打子币缺 FTS 时灵活资金决策同样生效(tryFlexTopUp 传 ticketFts)',
-  /async function ensureFStarFunds[\s\S]{0,700}tryFlexTopUp\(inst, 0n, 0n, ticketFts\)/.test(core));
+  /async function ensureFStarFunds[\s\S]{0,1600}tryFlexTopUp\(inst, 0n, 0n, ticketFts\)/.test(core));
 check('浏览器/验证码开关接入 V9 引擎设置(验证码只有自动识别开关 CAPTCHA_AUTO_SOLVE)',
   core.includes('browserAuto: CFG.BROWSER_AUTO') && core.includes('captchaAutoSolve: CFG.CAPTCHA_AUTO_SOLVE !== false') && !core.includes('captchaMode: CFG.CAPTCHA_MODE'));
 
@@ -210,10 +218,20 @@ check('老版金库 pendingReward/machineOf(5字段)/claim 与官网一致',
 
 // ---------- 5. 房间常量与官网对齐 ----------
 console.log('\n--- 5. 房间常量对齐 ---');
-check('ROOM_NAMES = {0:10U, 1:50U, 2:100U}(官网 10U新手/50U普通/100U)',
-  /ROOM_NAMES = \{ 0: '10U', 1: '50U', 2: '100U' \}/.test(core));
-check('默认 ROOMS=[0,1,2]，排除官网隐藏房 3(VITE_P2_HIDDEN_ROOMS="3")',
-  /cfgArr\(userCfg\.ROOMS, \[0, 1, 2\]/.test(core));
+// v1.13.0 官网对齐: 2026-12-23 起官方把 V9 主房切到 Room 3 (10U·200席·4中奖；/api/scheduler-admin/public-config 与链上
+// roomConfigs(3) 均为 enabled=true)，Room 0/2 停用、Room 1 只在 15:00/20:00 开；VITE_P2_HIDDEN_ROOMS 已为空串。
+// 旧版默认 ROOMS=[0,1,2] 永远看不到正在开场的 Room 3 → "无法识别入场信息"。
+check('ROOM_NAMES 含主房 3=10U: {0:10U, 1:50U, 2:100U, 3:10U}',
+  /ROOM_NAMES = \{ 0: '10U', 1: '50U', 2: '100U', 3: '10U' \}/.test(core));
+check('默认 ROOMS=[0,1,2,3]（含官方当前主房 Room 3）',
+  /cfgArr\(userCfg\.ROOMS, \[0, 1, 2, 3\]/.test(core));
+check('ROOMS_AUTO 默认开: 启动/定时按链上 roomCount() 自动纳入全部房间(alignRoomsWithChain)',
+  /ROOMS_AUTO: cfgBool\([^\n]*?, true, 'ROOMS_AUTO'\)/.test(core) && core.includes('async function alignRoomsWithChain(') && core.includes("alignRoomsWithChain('startup')"));
+check('站点浅探测同时抓取 /fstar/ 门户(才能发现 FStar 新队列), 不再只扫主 bundle',
+  /origin \+ '\/fstar\/'/.test(core));
+const fstarAbiV13 = core.slice(core.indexOf('const FSTAR_QUEUE_ABI = ['), core.indexOf('];', core.indexOf('const FSTAR_QUEUE_ABI = [')));
+check('FSTAR_QUEUE_ABI 含官网新 ABI: roundScheduleEnforced / settleOrRefundTimeout / refundStuckVrf',
+  fstarAbiV13.includes('function roundScheduleEnforced(uint8 room) view returns (bool)') && fstarAbiV13.includes('function settleOrRefundTimeout(uint8 room)') && fstarAbiV13.includes('function refundStuckVrf(uint8 room)'));
 check('链 ID 默认 56(BSC 主网)', /CHAIN_ID:[^\n]*?, 56,/.test(core));
 check('领取窗口从轮次 1 起扫(链上轮次从 1 开始，轮次 0 必 revert)',
   core.includes('Math.max(1, rId - CFG.CLAIM_LOOKBACK)'));

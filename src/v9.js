@@ -1985,6 +1985,7 @@ function isExtensionId(value) {
 
 // src/v9/network/proxy.mjs
 init_errors();
+var PROXY_DEFAULT_PORTS = { http: 80, https: 443, socks4: 1080, socks4a: 1080, socks5: 1080, socks5h: 1080 };
 function parseProxyUrl(raw) {
   let u;
   try {
@@ -1992,22 +1993,23 @@ function parseProxyUrl(raw) {
   } catch {
     throw new FatrisError("PROXY_URL_INVALID", "代理 URL 无效");
   }
-  if (!["http:", "https:", "socks4:", "socks5:", "socks5h:"].includes(u.protocol)) throw new FatrisError("PROXY_URL_INVALID", "代理协议不受支持");
-  if (!u.hostname || !u.port) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机或端口");
-  const protocol = u.protocol.replace(":", "");
+  const protocol = u.protocol.replace(":", "").toLowerCase();
+  if (!Object.prototype.hasOwnProperty.call(PROXY_DEFAULT_PORTS, protocol)) throw new FatrisError("PROXY_URL_INVALID", `代理协议不受支持: ${protocol}（支持 http/https/socks4/socks4a/socks5/socks5h）`);
+  if (!u.hostname) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机");
+  const port = u.port ? Number(u.port) : PROXY_DEFAULT_PORTS[protocol];
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new FatrisError("PROXY_URL_INVALID", "代理端口无效");
   const username = u.username ? decodeURIComponent(u.username) : null;
   const password = u.password ? decodeURIComponent(u.password) : null;
-  if (protocol.startsWith("socks") && (username || password)) throw new FatrisError("PROXY_AUTH_UNSUPPORTED", "当前仅支持无认证 SOCKS 代理；带认证请使用 HTTP 代理");
   return {
     raw: String(raw),
     protocol,
     host: u.hostname,
-    port: Number(u.port),
+    port,
     username,
     password,
-    hasCredentials: Boolean(username || password),
-    server: `${protocol.startsWith("socks") ? "socks5" : "http"}://${u.hostname}:${u.port}`,
-    label: `${protocol}://${u.hostname}:${u.port}`
+    hasCredentials: Boolean(username !== null || password !== null),
+    server: `${protocol.startsWith("socks") ? "socks5" : "http"}://${u.hostname}:${port}`,
+    label: `${protocol}://${u.hostname}:${port}`
   };
 }
 
@@ -3146,11 +3148,14 @@ __export(ops_exports, {
   GWEI: () => GWEI,
   GasLedger: () => GasLedger,
   OUTCOME: () => OUTCOME,
+  PROXY_DEFAULT_PORTS: () => PROXY_DEFAULT_PORTS2,
+  PROXY_PROTOCOLS: () => PROXY_PROTOCOLS,
   PROXY_TYPES: () => PROXY_TYPES,
   PendingTxRegistry: () => PendingTxRegistry,
   ProxyPool: () => ProxyPool,
   SILENT_KINDS: () => SILENT_KINDS,
   SilentFailureTracker: () => SilentFailureTracker,
+  _splitHostPort: () => splitHostPort,
   clampGasPrice: () => clampGasPrice,
   classifyPermitError: () => classifyPermitError,
   classifyPermitOutcome: () => classifyPermitOutcome,
@@ -3173,14 +3178,18 @@ __export(ops_exports, {
   normalizeProxyEntry: () => normalizeProxyEntry,
   normalizeReceipt: () => normalizeReceipt,
   normalizeRpcNode: () => normalizeRpcNode,
+  openTunnelThroughProxy: () => openTunnelThroughProxy,
   parseProxyEndpoint: () => parseProxyEndpoint,
   planNativeStep: () => planNativeStep,
   planWalletSweep: () => planWalletSweep,
+  probeProxyTunnel: () => probeProxyTunnel,
   proxyIdFor: () => proxyIdFor,
   reconcilePendingTx: () => reconcilePendingTx,
   requestViaProxy: () => requestViaProxy,
   runWalletSweep: () => runWalletSweep,
+  socks4Connect: () => socks4Connect,
   socks5Connect: () => socks5Connect,
+  startLocalRelay: () => startLocalRelay,
   sweepSafety: () => sweepSafety,
   toWei: () => toWei,
   txGasWei: () => txGasWei,
@@ -3237,6 +3246,19 @@ function normalizeProxyEntry(entry) {
   const regionRaw = isObj ? entry.region || entry.geo || "" : "";
   const region = String(regionRaw || "").trim().toLowerCase() || null;
   const rpcNodes = isObj && Array.isArray(entry.rpcNodes) ? entry.rpcNodes.map(String).filter(Boolean) : null;
+  let q = null;
+  try {
+    q = new URL(String(raw).trim()).searchParams;
+  } catch {
+    q = null;
+  }
+  const pick2 = (a, b) => a !== void 0 && a !== null && a !== "" ? a : b;
+  const timeoutRaw = isObj ? pick2(pick2(entry.timeoutMs, entry.timeout), q && pick2(q.get("timeoutMs"), q.get("timeout"))) : q && pick2(q.get("timeoutMs"), q.get("timeout"));
+  const timeoutNum = Number(timeoutRaw);
+  const timeoutMs = Number.isFinite(timeoutNum) && timeoutNum > 0 ? Math.floor(timeoutNum) : null;
+  const boolRaw = isObj ? pick2(pick2(entry.tlsInsecure, entry.insecure), q && pick2(q.get("tlsInsecure"), q.get("insecure"))) : q && pick2(q.get("tlsInsecure"), q.get("insecure"));
+  const tlsInsecure = ["1", "true", "yes", "on"].includes(String(boolRaw || "").trim().toLowerCase());
+  const sni = isObj && entry.sni ? String(entry.sni) : q && q.get("sni") || null;
   return {
     id: proxyIdFor(raw),
     url: String(raw).trim(),
@@ -3250,7 +3272,10 @@ function normalizeProxyEntry(entry) {
     type,
     region,
     rpcNodes,
-    name: isObj && entry.name ? String(entry.name).slice(0, 40) : null
+    name: isObj && entry.name ? String(entry.name).slice(0, 40) : null,
+    timeoutMs,
+    tlsInsecure,
+    sni
   };
 }
 var ProxyPool = class {
@@ -3348,10 +3373,26 @@ var ProxyPool = class {
   remaining(id, now = this.now()) {
     return Math.max(0, this.capacity - this.permitsInWindow(id, now));
   }
+  /**
+   * v1.13.0: 封禁不是永久 —— 达到 banCooldownMs 后自动解封(住宅/轮换代理的出口 IP 可能已变)。
+   * 解封后首个请求若仍被封会立即再次 markBanned(新的冷却窗口)。
+   */
+  _maybeUnban(p, now) {
+    if (p.banned && p.bannedAt && this.banCooldownMs > 0 && now - p.bannedAt >= this.banCooldownMs) {
+      p.banned = false;
+      p.bannedAt = 0;
+      p.banReason = null;
+      p.cooldownUntil = 0;
+      p.failures = 0;
+      return true;
+    }
+    return false;
+  }
   /** usable = not banned, cooldown over, and window still has permit capacity. */
   isUsable(id, now = this.now()) {
     const p = this.get(id);
     if (!p) return false;
+    this._maybeUnban(p, now);
     if (p.banned) return false;
     if (p.cooldownUntil > now) return false;
     return this.permitsInWindow(id, now) < this.capacity;
@@ -3367,6 +3408,7 @@ var ProxyPool = class {
   tryAcquirePermit(id, now = this.now()) {
     const p = this.get(id);
     if (!p) return false;
+    this._maybeUnban(p, now);
     if (p.banned) return false;
     if (p.cooldownUntil > now) return false;
     this._prune(p, now);
@@ -3435,6 +3477,7 @@ var ProxyPool = class {
   snapshot(now = this.now()) {
     const proxies = this.list().map((p) => {
       this._prune(p, now);
+      this._maybeUnban(p, now);
       return {
         id: p.id,
         label: p.label,
@@ -3542,15 +3585,22 @@ var OUTCOME = Object.freeze({
   NGINX_403: "nginx403",
   CAPTCHA_REQUIRED: "captcha_required",
   CAPTCHA_FAILED: "captcha_failed",
+  RATE_LIMITED: "rate_limited",
+  // v1.13.0: HTTP 429 / 限流 → IP 级信号(冷却代理)，不是钱包证据
   APP_ERROR: "app_error",
+  // 应用层拒绝(未知/拒绝类 code)：候选证据，需隔离验证才定罪
   WALLET_REJECTED: "wallet_rejected",
+  // 明确的"钱包被拒"类 code(目前仅合成夹具/未来线上核实后加入)
   REVERT_WALLET: "revert_wallet",
+  // 链上钱包级 revert(调用方归类后传入)
+  BUSINESS: "business",
+  // v1.13.0: 正常业务/竞态结果(轮次变化、许可过期、房间无效、已入场…) —— 永远不是封禁证据
   NETWORK: "network",
   TRANSIENT: "transient"
 });
 var CAPTCHA_KINDS = /* @__PURE__ */ new Set([OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED]);
 var WALLET_EVIDENCE_KINDS = /* @__PURE__ */ new Set([OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED, OUTCOME.REVERT_WALLET]);
-var IP_FAIL_KINDS = /* @__PURE__ */ new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
+var IP_FAIL_KINDS = /* @__PURE__ */ new Set([OUTCOME.NGINX_403, OUTCOME.CAPTCHA_REQUIRED, OUTCOME.CAPTCHA_FAILED, OUTCOME.RATE_LIMITED, OUTCOME.APP_ERROR, OUTCOME.WALLET_REJECTED]);
 var CAPTCHA_ERR_CODES = /* @__PURE__ */ new Set([
   "CAPTCHA_REQUIRED",
   "CAPTCHA_FAILED",
@@ -3561,6 +3611,60 @@ var CAPTCHA_ERR_CODES = /* @__PURE__ */ new Set([
   "CAPTCHA_MAX_ATTEMPTS"
 ]);
 var TRANSIENT_ERR_CODES = /* @__PURE__ */ new Set(["PERMIT_NETWORK_ERROR", "PAGE_FETCH_FAILED", "PROXY_NETWORK_ERROR", "PROXY_UNAVAILABLE", "TIMEOUT"]);
+var RATE_LIMIT_ERR_CODES = /* @__PURE__ */ new Set(["RATE_LIMITED", "RATE_LIMIT", "TOO_MANY_REQUESTS", "RATE_LIMIT_EXCEEDED"]);
+var BUSINESS_CODES = /* @__PURE__ */ new Set([
+  "BAD_ROOM",
+  "ROOM_INVALID",
+  "ROOM_NOT_FOUND",
+  "ROOM_FULL",
+  "ROOM_CLOSED",
+  "ROOM_DISABLED",
+  "ROUND_CHANGED",
+  "ROUND_MISMATCH",
+  "ROUND_CLOSED",
+  "ROUND_ENDED",
+  "ROUND_NOT_OPEN",
+  "ROUND_AWAITING_VRF",
+  "INVALID_ROUND",
+  "DAILY_LIMIT",
+  "DAILY_ROUND_LIMIT",
+  "DAILY_LIMIT_REACHED",
+  "LIMIT_REACHED",
+  "ALREADY_JOINED",
+  "ALREADY_ENTERED",
+  "ALREADY_PLAYED",
+  "NOT_OPEN",
+  "NOT_STARTED",
+  "NOT_ELIGIBLE_ROUND",
+  // 本地 validatePermit / 登录竞态 / 配置类(FatrisError)
+  "PERMIT_ROUND_MISMATCH",
+  "PERMIT_EXPIRED",
+  "PERMIT_INVALID",
+  "PERMIT_BINDING_MISMATCH",
+  "CHALLENGE_EXPIRED",
+  "BAD_LOGIN_SIGNATURE",
+  "INVALID_SIGNATURE",
+  "CHALLENGE_RESPONSE_INVALID",
+  "SESSION_EXPIRED",
+  "session_expired",
+  "SESSION_RESPONSE_INVALID",
+  "SIGNATURE_INVALID",
+  "SIGN_FAILED",
+  "USER_CANCELLED",
+  "WALLET_REQUIRED",
+  "WALLET_ADDRESS_MISMATCH",
+  "PROFILE_INVALID",
+  "ROUND_REQUIRED",
+  "PERMIT_RESPONSE_INVALID",
+  "PERMIT_PATH_NOT_ALLOWED",
+  "PERMIT_BASE_URL_REQUIRED",
+  "PERMIT_TRANSPORT_REQUIRED",
+  "CHALLENGE_RESPONSE_INVALID",
+  // 2026-12-26 真实观测: FStar 许可 API 在 Node 最小请求头通道返回 403 {"error":"CLIENT_FORBIDDEN","message":"请通过官方 DApp 浏览器页面参与"}；
+  // 受管浏览器页面上下文通道正常签发(fatris.fans/fstar/)。属「客户端通道要求」，不是钱包/IP 封禁证据 → BUSINESS。
+  "CLIENT_FORBIDDEN"
+]);
+var WALLET_REJECT_ERR_CODES = /* @__PURE__ */ new Set(["WALLET_REJECTED", "WALLET_BANNED", "WALLET_BLOCKED", "WALLET_RESTRICTED", "WALLET_SUSPENDED", "ACCOUNT_BANNED", "ACCOUNT_SUSPENDED"]);
 function classifyPermitOutcome({ status = 0, body = null, errorCode = null, networkError = false } = {}) {
   if (networkError) return { kind: OUTCOME.NETWORK, status: 0, code: null };
   const bodyIsObject = body !== null && typeof body === "object" && !Array.isArray(body);
@@ -3571,7 +3675,10 @@ function classifyPermitOutcome({ status = 0, body = null, errorCode = null, netw
   if (code === "CAPTCHA_REQUIRED") return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
   if (code === "CAPTCHA_FAILED") return { kind: OUTCOME.CAPTCHA_FAILED, status, code };
   if (status >= 500) return { kind: OUTCOME.TRANSIENT, status, code };
+  if (status === 429 || code && RATE_LIMIT_ERR_CODES.has(code)) return { kind: OUTCOME.RATE_LIMITED, status, code };
   if (status === 403 && code && /CAPTCHA/i.test(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status, code };
+  if (code && WALLET_REJECT_ERR_CODES.has(code)) return { kind: OUTCOME.WALLET_REJECTED, status, code };
+  if (code && BUSINESS_CODES.has(code)) return { kind: OUTCOME.BUSINESS, status, code };
   return { kind: OUTCOME.APP_ERROR, status, code: code || null };
 }
 function classifyPermitError(err2) {
@@ -3581,10 +3688,14 @@ function classifyPermitError(err2) {
   if (CAPTCHA_ERR_CODES.has(code)) return { kind: OUTCOME.CAPTCHA_REQUIRED, status: status || 403, code };
   if (TRANSIENT_ERR_CODES.has(code) || err2.code === "NETWORK_ERROR") return { kind: OUTCOME.NETWORK, status, code: code || null };
   if (/^HTTP_5\d\d$/.test(code) || status >= 500) return { kind: OUTCOME.TRANSIENT, status, code: code || null };
+  if (status === 429 || RATE_LIMIT_ERR_CODES.has(code)) return { kind: OUTCOME.RATE_LIMITED, status: status || 429, code: code || null };
   if (status === 403 && /^HTTP_\d+$/.test(code)) return { kind: OUTCOME.NGINX_403, status, code: "HTTP_403" };
+  if (WALLET_REJECT_ERR_CODES.has(code)) return { kind: OUTCOME.WALLET_REJECTED, status, code };
+  if (BUSINESS_CODES.has(code)) return { kind: OUTCOME.BUSINESS, status, code };
   if (status === 403) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
-  if (status === 401 || status === 400 || status === 404 || status === 409 || status === 429) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
-  if (/^PERMIT_|^SESSION_|^CHALLENGE_|^SIGN|^WALLET_|^PAGE_|^ROOM_|^PERMIT_/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
+  if (status === 401 || status === 400 || status === 404 || status === 409) return { kind: OUTCOME.APP_ERROR, status, code: code || null };
+  if (/^(PERMIT_|SESSION_|CHALLENGE_|SIGN|WALLET_|PAGE_|ROOM_)/.test(code) && !status) return { kind: OUTCOME.BUSINESS, status, code };
+  if (/^HTTP_4\d\d$/.test(code)) return { kind: OUTCOME.APP_ERROR, status, code };
   return { kind: OUTCOME.NETWORK, status, code: code || null };
 }
 function uniq(arr) {
@@ -3720,21 +3831,35 @@ var BanAttributor = class {
       walletBans.push(v);
       verdicts.push(v);
     }
+    const rateLimitCooldowns = [];
     for (const [proxyId, list] of byProxy) {
       const caps = list.filter((e) => CAPTCHA_KINDS.has(e.kind));
-      if (!caps.length) continue;
-      captchaCooldowns.push({
-        scope: "captcha",
-        proxyId,
-        action: "cooldown_proxy",
-        wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
-        count: caps.length,
-        evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
-        decidedAt: now
-      });
+      if (caps.length) {
+        captchaCooldowns.push({
+          scope: "captcha",
+          proxyId,
+          action: "cooldown_proxy",
+          wallets: uniq(caps.map((e) => e.wallet).filter(Boolean)),
+          count: caps.length,
+          evidence: caps.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind })),
+          decidedAt: now
+        });
+      }
+      const rl = list.filter((e) => e.kind === OUTCOME.RATE_LIMITED);
+      if (rl.length) {
+        rateLimitCooldowns.push({
+          scope: "rate_limit",
+          proxyId,
+          action: "cooldown_proxy",
+          wallets: uniq(rl.map((e) => e.wallet).filter(Boolean)),
+          count: rl.length,
+          evidence: rl.slice(0, 6).map((e) => ({ ts: e.ts, wallet: e.wallet, kind: e.kind, status: e.status })),
+          decidedAt: now
+        });
+      }
     }
     const verdictKeys = verdicts.map(verdictKey);
-    return { now, windowMs, ipBans, walletBans, captchaCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
+    return { now, windowMs, ipBans, walletBans, captchaCooldowns, rateLimitCooldowns, verdicts, verdictKeys, evaluatedEvents: evs.length };
   }
 };
 function verdictKey(v) {
@@ -3837,6 +3962,31 @@ var AffinityScheduler = class {
   }
   releaseWallet(wallet) {
     if (this.bindings.delete(lc2(wallet))) this.stats.releases++;
+  }
+  /** v1.13.0: restore persisted wallet→proxy bindings (restart 后保持同一钱包同一出口，不重新洗牌). */
+  restoreBindings(map) {
+    let n = 0;
+    for (const [w, pid] of Object.entries(map || {})) {
+      if (w && pid && this.pool.has(pid)) {
+        this.bindings.set(lc2(w), { proxyId: String(pid), boundAt: this.now(), boundCount: 1, restored: true });
+        n++;
+      }
+    }
+    return n;
+  }
+  /** v1.13.0: explicit bind (provisioning / migration). Returns true when the proxy exists. */
+  forceBind(wallet, proxyId) {
+    if (!wallet || !proxyId || !this.pool.has(proxyId)) return false;
+    const prev = this.bindings.get(lc2(wallet));
+    this.bindings.set(lc2(wallet), { proxyId, boundAt: this.now(), boundCount: prev && prev.proxyId === proxyId ? prev.boundCount || 1 : 1 });
+    if (prev && prev.proxyId !== proxyId) this.stats.rebinds++;
+    return true;
+  }
+  /** Serializable wallet→proxy map for persistence (no credentials). */
+  exportBindings() {
+    const out = {};
+    for (const [w, b] of this.bindings) out[w] = b.proxyId;
+    return out;
   }
   walletsOnProxy(proxyId) {
     const out = [];
@@ -4711,19 +4861,48 @@ var import_node_tls = __toESM(require("node:tls"), 1);
 var import_node_http2 = __toESM(require("node:http"), 1);
 var import_node_https2 = __toESM(require("node:https"), 1);
 init_errors();
+var PROXY_DEFAULT_PORTS2 = Object.freeze({ http: 80, https: 443, socks4: 1080, socks4a: 1080, socks5: 1080, socks5h: 1080 });
+var PROXY_PROTOCOLS = Object.freeze(Object.keys(PROXY_DEFAULT_PORTS2));
+function urlBool(v) {
+  return ["1", "true", "yes", "on"].includes(String(v === void 0 || v === null ? "" : v).trim().toLowerCase());
+}
 function parseProxyEndpoint(raw) {
+  let input = raw;
+  let extra = {};
+  if (raw && typeof raw === "object") {
+    extra = raw;
+    input = raw.url || raw.proxy || raw.server || "";
+    if (input && typeof input === "object") input = input.url || input.server || "";
+  }
   let u;
   try {
-    u = new URL(String(raw));
+    u = new URL(String(input));
   } catch {
     throw new FatrisError("PROXY_URL_INVALID", "代理 URL 无效");
   }
-  if (!["http:", "https:", "socks4:", "socks5:", "socks5h:"].includes(u.protocol)) throw new FatrisError("PROXY_URL_INVALID", "代理协议不受支持");
-  if (!u.hostname || !u.port) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机或端口");
-  const protocol = u.protocol.replace(":", "");
-  const username = u.username ? decodeURIComponent(u.username) : null;
-  const password = u.password ? decodeURIComponent(u.password) : null;
-  return { protocol, host: u.hostname, port: Number(u.port), username, password, hasCredentials: Boolean(username || password) };
+  const protocol = u.protocol.replace(":", "").toLowerCase();
+  if (!PROXY_PROTOCOLS.includes(protocol)) throw new FatrisError("PROXY_URL_INVALID", `代理协议不受支持: ${protocol}（支持 ${PROXY_PROTOCOLS.join("/")}）`);
+  if (!u.hostname) throw new FatrisError("PROXY_URL_INVALID", "代理 URL 缺少主机");
+  const port = u.port ? Number(u.port) : PROXY_DEFAULT_PORTS2[protocol];
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) throw new FatrisError("PROXY_URL_INVALID", "代理端口无效");
+  const username = u.username ? decodeURIComponent(u.username) : extra.username !== void 0 && extra.username !== null ? String(extra.username) : extra.user !== void 0 && extra.user !== null ? String(extra.user) : null;
+  const password = u.password ? decodeURIComponent(u.password) : extra.password !== void 0 && extra.password !== null ? String(extra.password) : extra.pass !== void 0 && extra.pass !== null ? String(extra.pass) : null;
+  const q = u.searchParams;
+  const timeoutRaw = extra.timeoutMs ?? extra.timeout ?? q.get("timeoutMs") ?? q.get("timeout");
+  const timeoutMs = Number(timeoutRaw);
+  const tlsInsecure = urlBool(extra.tlsInsecure ?? extra.insecure ?? q.get("tlsInsecure") ?? q.get("insecure"));
+  const sni = extra.sni ? String(extra.sni) : q.get("sni") || null;
+  return {
+    protocol,
+    host: u.hostname,
+    port,
+    username,
+    password,
+    hasCredentials: Boolean(username !== null || password !== null),
+    timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : null,
+    tlsInsecure,
+    sni
+  };
 }
 function proxyErr(message, code) {
   const e = new Error(message);
@@ -4854,12 +5033,47 @@ async function socks5Connect({ proxyHost, proxyPort, username = null, password =
     throw e;
   }
 }
+async function socks4Connect({ proxyHost, proxyPort, userId = null, host, port, timeoutMs = 15e3, useDomain = false }) {
+  const sock = await connectTcp(proxyHost, proxyPort, timeoutMs);
+  const reader = new SocketReader(sock);
+  try {
+    const portBuf = Buffer.from([Number(port) >> 8 & 255, Number(port) & 255]);
+    const uid = Buffer.from(String(userId || ""), "utf8");
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(String(host));
+    let ipBuf = m ? Buffer.from(m.slice(1).map(Number)) : null;
+    let domainPart = Buffer.alloc(0);
+    if (!ipBuf || useDomain) {
+      ipBuf = Buffer.from([0, 0, 0, 1]);
+      domainPart = Buffer.concat([Buffer.from(String(host), "utf8"), Buffer.from([0])]);
+    }
+    sock.write(Buffer.concat([Buffer.from([4, 1]), portBuf, ipBuf, uid, Buffer.from([0]), domainPart]));
+    const head = await reader.read(8);
+    if (head[0] !== 0 && head[0] !== 4) throw proxyErr("SOCKS4 响应版本错误", "PROXY_CONNECT_FAILED");
+    if (head[1] !== 90) {
+      const code = head[1] === 92 || head[1] === 93 ? "PROXY_AUTH_FAILED" : "PROXY_CONNECT_FAILED";
+      throw proxyErr(`SOCKS4 CONNECT 被拒绝 cd=0x${Number(head[1]).toString(16)}`, code);
+    }
+    reader.detach();
+    return sock;
+  } catch (e) {
+    try {
+      sock.destroy();
+    } catch {
+    }
+    throw e;
+  }
+}
 async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15e3 }) {
   return new Promise((resolve, reject) => {
     const headers = { Host: `${host}:${port}`, Connection: "keep-alive" };
     if (proxy.hasCredentials) headers["Proxy-Authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
     const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
-    const req = lib.request({ host: proxy.host, port: proxy.port, method: "CONNECT", path: `${host}:${port}`, headers, timeout: timeoutMs });
+    const opts = { host: proxy.host, port: proxy.port, method: "CONNECT", path: `${host}:${port}`, headers, timeout: timeoutMs };
+    if (proxy.protocol === "https") {
+      if (proxy.tlsInsecure) opts.rejectUnauthorized = false;
+      if (proxy.sni) opts.servername = proxy.sni;
+    }
+    const req = lib.request(opts);
     let settled = false;
     const done = (fn, v) => {
       if (settled) return;
@@ -4890,6 +5104,17 @@ async function httpConnectTunnel({ proxy, host, port, timeoutMs = 15e3 }) {
     req.once("error", (e) => done(reject, e));
     req.end();
   });
+}
+async function openTunnelThroughProxy({ proxyUrl, host, port, timeoutMs = 15e3 } = {}) {
+  const proxy = parseProxyEndpoint(proxyUrl);
+  const t = Number(timeoutMs) > 0 ? Number(timeoutMs) : proxy.timeoutMs || 15e3;
+  if (proxy.protocol === "socks5" || proxy.protocol === "socks5h") {
+    return socks5Connect({ proxyHost: proxy.host, proxyPort: proxy.port, username: proxy.username, password: proxy.password, host, port, timeoutMs: t });
+  }
+  if (proxy.protocol === "socks4" || proxy.protocol === "socks4a") {
+    return socks4Connect({ proxyHost: proxy.host, proxyPort: proxy.port, userId: proxy.username, host, port, timeoutMs: t, useDomain: proxy.protocol === "socks4a" });
+  }
+  return httpConnectTunnel({ proxy, host, port, timeoutMs: t });
 }
 function normalizeHeaders(headers) {
   const out = {};
@@ -4953,8 +5178,10 @@ function requestOverSocket({ socket, isHttps, host, port, path: path7, method, h
     req.end(body);
   });
 }
-async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, body = "", timeoutMs = 2e4 } = {}) {
+async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, body = "", timeoutMs = null } = {}) {
   const proxy = parseProxyEndpoint(proxyUrl);
+  const effectiveTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : proxy.timeoutMs || 2e4;
+  timeoutMs = effectiveTimeout;
   const target = new URL(url);
   const isHttps = target.protocol === "https:";
   const host = target.hostname;
@@ -4966,15 +5193,7 @@ async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, b
   if (!reqHeaders.connection) reqHeaders.connection = "close";
   const path7 = (target.pathname || "/") + (target.search || "");
   if (proxy.protocol.startsWith("socks")) {
-    const socket2 = await socks5Connect({
-      proxyHost: proxy.host,
-      proxyPort: proxy.port,
-      username: proxy.username,
-      password: proxy.password,
-      host,
-      port,
-      timeoutMs
-    });
+    const socket2 = await openTunnelThroughProxy({ proxyUrl, host, port, timeoutMs });
     return requestOverSocket({ socket: socket2, isHttps, host, port, path: path7, method, headers: reqHeaders, body: bodyBuf, timeoutMs, servername: host });
   }
   if (!isHttps) {
@@ -4982,6 +5201,11 @@ async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, b
       const h = { ...reqHeaders };
       if (proxy.hasCredentials) h["proxy-authorization"] = "Basic " + Buffer.from(`${proxy.username || ""}:${proxy.password || ""}`).toString("base64");
       const lib = proxy.protocol === "https" ? import_node_https2.default : import_node_http2.default;
+      const opts = { host: proxy.host, port: proxy.port, method, path: target.href, headers: h };
+      if (proxy.protocol === "https") {
+        if (proxy.tlsInsecure) opts.rejectUnauthorized = false;
+        if (proxy.sni) opts.servername = proxy.sni;
+      }
       let settled = false;
       const done = (fn, v) => {
         if (settled) return;
@@ -4996,7 +5220,7 @@ async function requestViaProxy({ proxyUrl, url, method = "POST", headers = {}, b
         }
         done(reject, proxyErr("代理请求超时", "ETIMEDOUT"));
       }, timeoutMs);
-      const req = lib.request({ host: proxy.host, port: proxy.port, method, path: target.href, headers: h }, (res) => {
+      const req = lib.request(opts, (res) => {
         const chunks = [];
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => done(resolve, { status: res.statusCode || 0, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") }));
@@ -5023,11 +5247,181 @@ function createProxyFetch({ proxyUrl, timeoutMs = 2e4 } = {}) {
   };
 }
 
+// src/v9/ops/proxy-relay.mjs
+var import_node_http3 = __toESM(require("node:http"), 1);
+function splitHostPort(authority) {
+  const s = String(authority || "").trim();
+  if (!s) return null;
+  if (s.startsWith("[")) {
+    const i2 = s.indexOf("]");
+    if (i2 < 0) return null;
+    const host2 = s.slice(1, i2);
+    const rest = s.slice(i2 + 1);
+    const port2 = rest.startsWith(":") ? Number(rest.slice(1)) : 443;
+    return host2 && Number.isInteger(port2) && port2 > 0 && port2 <= 65535 ? { host: host2, port: port2 } : null;
+  }
+  const i = s.lastIndexOf(":");
+  if (i < 0) return { host: s, port: 443 };
+  const host = s.slice(0, i), port = Number(s.slice(i + 1));
+  return host && Number.isInteger(port) && port > 0 && port <= 65535 ? { host, port } : null;
+}
+async function startLocalRelay({ proxyUrl, host = "127.0.0.1", port = 0, timeoutMs = null } = {}) {
+  if (!proxyUrl) throw new Error("startLocalRelay 需要 proxyUrl");
+  const parsed = parseProxyEndpoint(proxyUrl);
+  const effTimeout = Number(timeoutMs) > 0 ? Number(timeoutMs) : parsed.timeoutMs || 2e4;
+  const stats = { tunnels: 0, active: 0, failed: 0, plainRequests: 0, lastError: null, lastErrorAt: 0, startedAt: Date.now(), label: `${parsed.protocol}://${parsed.host}:${parsed.port}` };
+  const sockets = /* @__PURE__ */ new Set();
+  const noteErr = (e) => {
+    stats.failed++;
+    stats.lastError = String(e && (e.code || e.message) || e).slice(0, 160);
+    stats.lastErrorAt = Date.now();
+  };
+  const server = import_node_http3.default.createServer((req, res) => {
+    if (!/^https?:\/\//i.test(String(req.url || ""))) {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("ok");
+      return;
+    }
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", async () => {
+      stats.plainRequests++;
+      try {
+        const headers = Object.assign({}, req.headers);
+        delete headers["proxy-connection"];
+        delete headers["proxy-authorization"];
+        const r = await requestViaProxy({ proxyUrl, url: req.url, method: req.method, headers, body: Buffer.concat(chunks), timeoutMs: effTimeout });
+        const outHeaders = Object.assign({}, r.headers);
+        delete outHeaders["transfer-encoding"];
+        delete outHeaders["content-encoding"];
+        outHeaders["content-length"] = String(Buffer.byteLength(r.text || ""));
+        res.writeHead(r.status || 502, outHeaders);
+        res.end(r.text || "");
+      } catch (e) {
+        noteErr(e);
+        if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
+        try {
+          res.end("relay error");
+        } catch {
+        }
+      }
+    });
+  });
+  server.on("connect", (req, clientSocket, head) => {
+    const target = splitHostPort(req.url);
+    if (!target) {
+      try {
+        clientSocket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+      } catch {
+      }
+      return;
+    }
+    sockets.add(clientSocket);
+    clientSocket.on("close", () => sockets.delete(clientSocket));
+    clientSocket.on("error", () => {
+      try {
+        clientSocket.destroy();
+      } catch {
+      }
+    });
+    stats.tunnels++;
+    stats.active++;
+    (async () => {
+      let upstream = null;
+      try {
+        upstream = await openTunnelThroughProxy({ proxyUrl, host: target.host, port: target.port, timeoutMs: effTimeout });
+        sockets.add(upstream);
+        const cleanup = () => {
+          sockets.delete(upstream);
+          stats.active = Math.max(0, stats.active - 1);
+        };
+        upstream.once("close", cleanup);
+        upstream.once("error", () => {
+          try {
+            clientSocket.destroy();
+          } catch {
+          }
+        });
+        clientSocket.once("close", () => {
+          try {
+            upstream.destroy();
+          } catch {
+          }
+        });
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\nProxy-Agent: fts-relay/1.0\r\n\r\n");
+        if (head && head.length) upstream.write(head);
+        upstream.pipe(clientSocket);
+        clientSocket.pipe(upstream);
+      } catch (e) {
+        noteErr(e);
+        try {
+          upstream && upstream.destroy();
+        } catch {
+        }
+        try {
+          clientSocket.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        } catch {
+        }
+        stats.active = Math.max(0, stats.active - 1);
+      }
+    })();
+  });
+  server.on("clientError", (err2, socket) => {
+    try {
+      socket.destroy();
+    } catch {
+    }
+  });
+  server.keepAliveTimeout = 5e3;
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolve());
+  });
+  const addr = server.address();
+  const relayPort = typeof addr === "object" && addr ? addr.port : port;
+  return {
+    host,
+    port: relayPort,
+    url: `http://${host}:${relayPort}`,
+    stats,
+    proxyLabel: stats.label,
+    async close() {
+      for (const s of sockets) {
+        try {
+          s.destroy();
+        } catch {
+        }
+      }
+      sockets.clear();
+      await new Promise((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch {
+          resolve();
+        }
+        setTimeout(resolve, 1500);
+      });
+    }
+  };
+}
+async function probeProxyTunnel({ proxyUrl, host = "fatris.fans", port = 443, timeoutMs = 8e3 } = {}) {
+  const t0 = Date.now();
+  try {
+    const sock = await openTunnelThroughProxy({ proxyUrl, host, port, timeoutMs });
+    try {
+      sock.destroy();
+    } catch {
+    }
+    return { ok: true, latencyMs: Date.now() - t0 };
+  } catch (e) {
+    return { ok: false, latencyMs: Date.now() - t0, error: String(e && (e.code || e.message) || e).slice(0, 160) };
+  }
+}
+
 // src/v9/entry.mjs
 var CAPTCHA_MODES = /* @__PURE__ */ new Set(["manual", "local-command", "external", "disabled"]);
 var EXTENSION_MODES = /* @__PURE__ */ new Set(["auto", "on", "off"]);
 var ctx = null;
-var browserState = null;
 var accounts = /* @__PURE__ */ new Map();
 var exitHookInstalled = false;
 function clampInt(value, fallback, min, max2) {
@@ -5068,7 +5462,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.12.0"),
+    version: String(raw.version || "1.13.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -5109,24 +5503,37 @@ function normalizeConfig(raw = {}) {
   };
   return out;
 }
-function reset() {
-  const old = browserState;
-  browserState = {
+var browsers = /* @__PURE__ */ new Map();
+function newBrowserState(key, proxy) {
+  return {
+    key,
+    proxy: proxy || null,
+    // { id?, url, label?, timeoutMs? } 上游代理（含凭证，仅内部使用，绝不写日志）
     handle: null,
     launching: null,
     disabledUntil: 0,
     extensionChecked: false,
     extensionPending: null,
     lastError: null,
-    pageFailures: 0
+    pageFailures: 0,
+    relay: null
+    // 本地中继（startLocalRelay 返回）
   };
-  accounts = /* @__PURE__ */ new Map();
-  if (old?.handle) {
+}
+function reset() {
+  for (const bs of browsers.values()) {
     try {
-      old.handle.child?.kill();
+      bs.handle?.child?.kill();
+    } catch {
+    }
+    try {
+      if (bs.relay) bs.relay.close().catch(() => {
+      });
     } catch {
     }
   }
+  browsers = /* @__PURE__ */ new Map();
+  accounts = /* @__PURE__ */ new Map();
 }
 function configure(raw = {}) {
   reset();
@@ -5173,16 +5580,45 @@ function installExitHook() {
   if (exitHookInstalled) return;
   exitHookInstalled = true;
   process.once("exit", () => {
-    const child = browserState?.handle?.child;
-    try {
-      if (child && !child.killed) child.kill();
-    } catch {
+    for (const bs of browsers.values()) {
+      const child = bs?.handle?.child;
+      try {
+        if (child && !child.killed) child.kill();
+      } catch {
+      }
     }
   });
 }
-async function launchManagedBrowser() {
+function maskProxyForLog(proxy) {
+  if (!proxy) return "direct";
+  if (proxy.label) return String(proxy.label);
+  try {
+    const u = new URL(proxy.url);
+    return `${u.protocol}//${u.username || u.password ? "***@" : ""}${u.hostname}${u.port ? ":" + u.port : ""}`;
+  } catch {
+    return "proxy";
+  }
+}
+function proxyKeyOf(proxy) {
+  if (!proxy) return "direct";
+  if (proxy.id) return "px_" + String(proxy.id).replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 24);
+  let h = 2166136261;
+  const s = String(proxy.url || proxy.label || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return "pxh_" + (h >>> 0).toString(16);
+}
+var ANTI_LEAK_ARGS = [
+  "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+  "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+  "--disable-quic"
+];
+async function launchManagedBrowser(bs) {
   const preferExtension = ctx.browser.extensionMode !== "off" && !ctx.platform.isTermux;
-  ctx.logger.info("browser_resolve", "正在定位/准备受管浏览器…", { auto: ctx.browser.auto, platform: ctx.platform.name });
+  const usingProxy = Boolean(bs.proxy && bs.proxy.url);
+  ctx.logger.info("browser_resolve", `正在定位/准备受管浏览器…${usingProxy ? "（代理出口 " + maskProxyForLog(bs.proxy) + "）" : ""}`, { auto: ctx.browser.auto, platform: ctx.platform.name, proxy: maskProxyForLog(bs.proxy) });
   const resolved = await ensureManagedBrowser({
     root: ctx.root,
     explicitPath: ctx.browser.path || null,
@@ -5196,14 +5632,27 @@ async function launchManagedBrowser() {
   });
   if (!resolved.path) {
     ctx.logger.warn("browser_unavailable", `未找到可用浏览器：${resolved.reason || "未知原因"}；不阻塞 V9 流程，改用 Node 最小请求头（仅 content-type/authorization）。可在 [18] 浏览器自动化 里设置 BROWSER_PATH 或开启自动安装。`);
-    browserState.disabledUntil = Date.now() + 3e5;
-    browserState.lastError = resolved.reason || "browser-unavailable";
+    bs.disabledUntil = Date.now() + 3e5;
+    bs.lastError = resolved.reason || "browser-unavailable";
     return null;
   }
   const extDir = preferExtension ? extensionDirFor() : null;
   const extNote = ctx.browser.extensionMode === "off" ? "扩展关闭" : ctx.platform.isTermux ? "Termux 强制禁用扩展" : extDir ? "扩展可用（加载结果启动后校验）" : "未找到扩展文件（auto 自动降级）";
-  ctx.logger.info("browser_selected", `受管浏览器来源: ${resolved.source}${resolved.version ? " " + resolved.version : ""}；${extNote}`);
-  const proxy = ctx.browser.proxy ? { raw: ctx.browser.proxy } : null;
+  ctx.logger.info("browser_selected", `受管浏览器来源: ${resolved.source}${resolved.version ? " " + resolved.version : ""}；${extNote}${usingProxy ? "；出口代理 " + maskProxyForLog(bs.proxy) : ""}`);
+  let launchProxy = null;
+  let extraArgs = [];
+  if (usingProxy) {
+    try {
+      if (!bs.relay) bs.relay = await startLocalRelay({ proxyUrl: bs.proxy.url, timeoutMs: bs.proxy.timeoutMs || null });
+      launchProxy = { raw: bs.relay.url };
+      extraArgs = ANTI_LEAK_ARGS;
+    } catch (err2) {
+      ctx.logger.warn("proxy_relay_failed", `代理 ${maskProxyForLog(bs.proxy)} 本地中继启动失败：${String(err2?.message || err2).slice(0, 160)}；该代理暂不可用（绝不降级直连）`);
+      bs.disabledUntil = Date.now() + 6e4;
+      bs.lastError = String(err2?.message || err2);
+      return null;
+    }
+  }
   for (let attempt = 0; attempt < 2; attempt++) {
     const noSandbox = attempt > 0;
     try {
@@ -5214,10 +5663,11 @@ async function launchManagedBrowser() {
         executablePath: resolved.path,
         extensionDir: extDir,
         dataDir: ctx.root,
-        profileId: "autofts-v9",
-        proxy,
+        profileId: bs.key === "direct" ? "autofts-v9" : `autofts-${bs.key.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24)}`,
+        proxy: launchProxy,
         headless: ctx.platform.isTermux ? true : ctx.browser.headless,
-        ephemeral: false
+        ephemeral: false,
+        extraArgs
       });
       if (noSandbox) ctx.logger.warn("browser_nosandbox_retry", "浏览器首次启动遇到沙箱/zygote 限制，已用 --no-sandbox 重试（仅本进程，受控隔离 profile）");
       return handle;
@@ -5227,36 +5677,46 @@ async function launchManagedBrowser() {
         ctx.logger.warn("browser_launch_sandbox_retry", `浏览器启动受沙箱限制，尝试加 --no-sandbox 重试：${String(err2.message).slice(0, 140)}`);
         continue;
       }
-      ctx.logger.warn("browser_launch_failed", `受控浏览器启动失败：${String(err2.message || err2).slice(0, 220)}；继续用 Node 最小请求头（不绕过官方校验）。`);
-      browserState.disabledUntil = Date.now() + 3e5;
-      browserState.lastError = String(err2.message || err2);
+      ctx.logger.warn("browser_launch_failed", `受控浏览器启动失败：${String(err2.message || err2).slice(0, 220)}${usingProxy ? "（代理 " + maskProxyForLog(bs.proxy) + "）" : ""}；继续用 Node 最小请求头（不绕过官方校验）。`);
+      bs.disabledUntil = Date.now() + 3e5;
+      bs.lastError = String(err2.message || err2);
       return null;
     }
   }
   return null;
 }
-async function ensureBrowser() {
+async function ensureBrowser(bs) {
   if (!ctx.browser.auto) return null;
-  if (browserState.handle) return browserState.handle;
-  if (browserState.launching) return browserState.launching;
-  if (browserState.disabledUntil && Date.now() < browserState.disabledUntil) return null;
-  browserState.launching = (async () => {
+  if (bs.handle) return bs.handle;
+  if (bs.launching) return bs.launching;
+  if (bs.disabledUntil && Date.now() < bs.disabledUntil) return null;
+  bs.launching = (async () => {
     try {
-      const handle = await launchManagedBrowser();
+      const handle = await launchManagedBrowser(bs);
       if (!handle) return null;
-      browserState.handle = handle;
+      bs.handle = handle;
       installExitHook();
       return handle;
     } catch (err2) {
       ctx.logger.warn("browser_init_failed", `浏览器初始化异常：${String(err2.message || err2).slice(0, 200)}；改用 Node 最小请求头。`);
-      browserState.disabledUntil = Date.now() + 3e5;
-      browserState.lastError = String(err2.message || err2);
+      bs.disabledUntil = Date.now() + 3e5;
+      bs.lastError = String(err2.message || err2);
       return null;
     } finally {
-      browserState.launching = null;
+      bs.launching = null;
     }
   })();
-  return browserState.launching;
+  return bs.launching;
+}
+function browserStateFor(proxy) {
+  const key = proxyKeyOf(proxy);
+  let bs = browsers.get(key);
+  if (!bs) {
+    const p = proxy || (key === "direct" && ctx.browser.proxy ? { url: ctx.browser.proxy } : null);
+    bs = newBrowserState(key, p);
+    browsers.set(key, bs);
+  }
+  return bs;
 }
 function newAccount(address, profile) {
   return {
@@ -5265,19 +5725,38 @@ function newAccount(address, profile) {
     page: null,
     contextId: null,
     env: null,
+    browserKey: null,
+    // 当前 page 属于哪个代理浏览器（proxyKeyOf）
+    proxyKey: "direct",
+    // 本次许可申请应使用的代理
+    proxy: null,
+    // { id?, url, label?, timeoutMs? }
     client: null,
     clientTransportKind: null,
+    clientTransportKey: null,
     captchaManager: null,
     pausedUntil: 0,
     pauseReason: null,
-    pageFailureAt: 0
+    pageFailureAt: 0,
+    pageFailureKey: null
   };
 }
 async function ensureAccountPage(acct) {
   if (!ctx.browser.auto) return;
-  if (acct.page) return;
-  if (acct.pageFailureAt && Date.now() - acct.pageFailureAt < 3e5) return;
-  const handle = await ensureBrowser();
+  const wantKey = acct.proxyKey || "direct";
+  if (acct.page) {
+    if (acct.browserKey === wantKey) return;
+    try {
+      await acct.page.close();
+    } catch {
+    }
+    acct.page = null;
+    acct.contextId = null;
+    acct.browserKey = null;
+  }
+  if (acct.pageFailureAt && acct.pageFailureKey === wantKey && Date.now() - acct.pageFailureAt < 3e5) return;
+  const bs = browserStateFor(acct.proxy || null);
+  const handle = await ensureBrowser(bs);
   if (!handle) return;
   let page = null;
   let contextId = null;
@@ -5299,32 +5778,33 @@ async function ensureAccountPage(acct) {
     page.baseUrl = profile.apiBase;
     await page.navigate(profile.pageUrl);
     await page.waitForOrigin(new URL(profile.pageUrl).origin, { timeoutMs: ctx.browserTimeouts.pageMs });
-    if (!browserState.extensionChecked) {
-      if (!browserState.extensionPending) {
-        browserState.extensionPending = Promise.resolve().then(() => handle.detectExtension(page)).then((extension) => {
-          browserState.extensionChecked = true;
+    if (!bs.extensionChecked) {
+      if (!bs.extensionPending) {
+        bs.extensionPending = Promise.resolve().then(() => handle.detectExtension(page)).then((extension) => {
+          bs.extensionChecked = true;
           const mode = extension?.mode || ctx.browser.extensionMode;
-          if (extension?.requested) ctx.logger.info("browser_extension", `扩展加载结果: ${extension.loaded ? "已加载 " + (extension.id || "") : "未加载明确降级 CDP-only"}`);
+          if (extension?.requested) ctx.logger.info("browser_extension", `扩展加载结果(${maskProxyForLog(bs.proxy)}): ${extension.loaded ? "已加载 " + (extension.id || "") : "未加载明确降级 CDP-only"}`);
           else if (mode === "on") ctx.logger.warn("browser_extension", "显式要求扩展但未请求加载，将按扩展加载失败处理");
         }).catch((err2) => {
-          browserState.extensionChecked = true;
+          bs.extensionChecked = true;
           ctx.logger.warn("browser_extension_failed", `扩展加载失败：${String(err2.message || err2).slice(0, 200)}；继续时按 CDP-only/Node 最小请求头处理`);
           if (ctx.browser.extensionMode === "on") {
-            browserState.lastError = String(err2.message || err2);
-            browserState.disabledUntil = Date.now() + 3e5;
+            bs.lastError = String(err2.message || err2);
+            bs.disabledUntil = Date.now() + 3e5;
           }
         }).finally(() => {
-          browserState.extensionPending = null;
+          bs.extensionPending = null;
         });
       }
-      await browserState.extensionPending;
+      await bs.extensionPending;
     }
     if (ctx.browser.extensionMode === "on" && !handle.extension?.loaded) {
       throw new FatrisError("EXTENSION_LOAD_FAILED", "显式要求加载扩展，但扩展没有加载成功；请检查 EXTENSION_DIR/浏览器是否支持 --load-extension");
     }
     acct.page = page;
     acct.contextId = contextId;
-    ctx.logger.info("browser_page_ready", `${profile.label} 账号浏览器上下文已就绪${acct.env ? `（环境画像 ${acct.env.locale}/${acct.env.timezone}，${acct.env.viewport.width}×${acct.env.viewport.height}）` : ""}`);
+    acct.browserKey = wantKey;
+    ctx.logger.info("browser_page_ready", `${profile.label} 账号浏览器上下文已就绪${bs.proxy ? `（出口代理 ${maskProxyForLog(bs.proxy)}）` : ""}${acct.env ? `（环境画像 ${acct.env.locale}/${acct.env.timezone}，${acct.env.viewport.width}×${acct.env.viewport.height}）` : ""}`);
   } catch (err2) {
     try {
       await page?.close();
@@ -5332,17 +5812,19 @@ async function ensureAccountPage(acct) {
     }
     acct.page = null;
     acct.contextId = null;
+    acct.browserKey = null;
     acct.pageFailureAt = Date.now();
-    browserState.pageFailures++;
+    acct.pageFailureKey = wantKey;
+    bs.pageFailures++;
     ctx.logger.warn("browser_page_failed", `${ctx.profiles[acct.profile].label} 账号浏览器上下文初始化失败：${String(err2.message || err2).slice(0, 220)}；该账号本次改用 Node 最小请求头（不绕过官方校验）。`);
-    if (browserState.pageFailures >= 2 || ctx.browser.extensionMode === "on") {
-      const h = browserState.handle;
-      browserState.handle = null;
+    if (bs.pageFailures >= 2 || ctx.browser.extensionMode === "on") {
+      const h = bs.handle;
+      bs.handle = null;
       try {
         await h?.close();
       } catch {
       }
-      browserState.disabledUntil = Date.now() + 3e5;
+      bs.disabledUntil = Date.now() + 3e5;
     }
   }
 }
@@ -5391,7 +5873,7 @@ function pageTransportFor(acct) {
     }
   };
 }
-function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = false, fallbackDirect = true, headersBuilder = null, logger = null }) {
+function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = false, fallbackDirect = false, headersBuilder = null, logger = null }) {
   const base = String(baseUrl).replace(/\/+$/, "");
   return {
     kind: "proxy",
@@ -5427,7 +5909,7 @@ function createProxiedTransport({ baseUrl, proxyUrl, timeoutMs = 3e4, strict = f
     }
   };
 }
-async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = true } = {}) {
+async function acquirePermit({ profile = "v9", address, privateKey, room, expectedRound, proxy = null, proxyUrl = null, proxyStrict = false, proxyFallbackDirect = false } = {}) {
   if (!ctx) throw new FatrisError("V9_NOT_CONFIGURED", "V9/FStar 许可引擎尚未配置");
   const profileId = String(profile || "v9").toLowerCase();
   const star = ctx.profiles[profileId];
@@ -5451,24 +5933,36 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
   }
   const delay = deterministicDelay(`${profileId}|${walletKey}`, roomNumber, exp);
   if (delay > 0) await sleep(delay);
-  if (ctx.browser.auto && !proxyUrl) await ensureAccountPage(acct);
+  let proxySpec = null;
+  if (proxy && typeof proxy === "object") proxySpec = { id: proxy.id || null, url: proxy.url || proxy.proxy || proxy.server || null, label: proxy.label || null, timeoutMs: proxy.timeoutMs || null };
+  else if (proxy) proxySpec = { url: String(proxy) };
+  else if (proxyUrl) proxySpec = { url: String(proxyUrl) };
+  if (proxySpec && !proxySpec.url) proxySpec = null;
+  acct.proxy = proxySpec;
+  acct.proxyKey = proxyKeyOf(proxySpec);
+  if (ctx.browser.auto) await ensureAccountPage(acct);
   let transport;
-  if (proxyUrl) transport = createProxiedTransport({
-    baseUrl: star.apiBase,
-    proxyUrl,
-    timeoutMs: 3e4,
-    strict: Boolean(proxyStrict),
-    fallbackDirect: proxyFallbackDirect !== false,
-    headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
-    logger: ctx.logger
-  });
-  else if (acct.page) transport = pageTransportFor(acct);
-  else transport = createNodeTransport({
-    baseUrl: star.apiBase,
-    fetchImpl: fetch,
-    timeoutMs: 3e4,
-    headersBuilder: ({ token }) => buildMinimalHeaders({ token })
-  });
+  const pageUsable = Boolean(acct.page) && acct.browserKey === acct.proxyKey;
+  if (pageUsable) {
+    transport = pageTransportFor(acct);
+  } else if (proxySpec) {
+    transport = createProxiedTransport({
+      baseUrl: star.apiBase,
+      proxyUrl: proxySpec.url,
+      timeoutMs: proxySpec.timeoutMs || 3e4,
+      strict: Boolean(proxyStrict),
+      fallbackDirect: proxyFallbackDirect === true,
+      headersBuilder: ({ token }) => buildMinimalHeaders({ token }),
+      logger: ctx.logger
+    });
+  } else {
+    transport = createNodeTransport({
+      baseUrl: star.apiBase,
+      fetchImpl: fetch,
+      timeoutMs: 3e4,
+      headersBuilder: ({ token }) => buildMinimalHeaders({ token })
+    });
+  }
   if (!acct.client || acct.clientTransportKind !== transport.kind) {
     const wallet = new LocalWalletAdapter({ privateKey });
     if (wallet.address.toLowerCase() !== walletKey) throw new FatrisError("WALLET_ADDRESS_MISMATCH", "私钥与账号地址不一致，拒绝签名");
@@ -5511,38 +6005,62 @@ async function acquirePermit({ profile = "v9", address, privateKey, room, expect
 }
 function getStatus() {
   if (!ctx) return { configured: false };
+  const bsList = [...browsers.values()];
+  const main = browsers.get("direct") || bsList[0] || null;
+  const extHandle = main && main.handle && main.handle.extension ? main.handle.extension : bsList.find((b) => b.handle && b.handle.extension)?.handle.extension || null;
   return {
     configured: true,
     version: ctx.version,
     browserAuto: ctx.browser.auto,
-    browserReady: Boolean(browserState?.handle),
-    browserDisabledUntil: browserState?.disabledUntil || 0,
-    extension: browserState?.handle?.extension ? {
-      mode: browserState.handle.extension.mode || ctx.browser.extensionMode,
-      requested: Boolean(browserState.handle.extension.requested),
-      loaded: Boolean(browserState.handle.extension.loaded),
-      id: browserState.handle.extension.id || null,
-      degraded: Boolean(browserState.handle.extension.degraded),
-      degradedReason: browserState.handle.extension.degradedReason || null
+    browserReady: bsList.some((bs) => Boolean(bs.handle)),
+    browserDisabledUntil: main?.disabledUntil || 0,
+    browsers: bsList.map((bs) => ({
+      key: bs.key,
+      proxy: maskProxyForLog(bs.proxy),
+      ready: Boolean(bs.handle),
+      disabledUntil: bs.disabledUntil || 0,
+      lastError: bs.lastError || null,
+      tunnels: bs.relay ? bs.relay.stats.tunnels : 0,
+      relayFailed: bs.relay ? bs.relay.stats.failed : 0
+    })),
+    extension: extHandle ? {
+      mode: extHandle.mode || ctx.browser.extensionMode,
+      requested: Boolean(extHandle.requested),
+      loaded: Boolean(extHandle.loaded),
+      id: extHandle.id || null,
+      degraded: Boolean(extHandle.degraded),
+      degradedReason: extHandle.degradedReason || null
     } : null,
     accounts: [...accounts.values()].map((a) => ({
       profile: a.profile,
       address: a.address,
       page: Boolean(a.page),
       transport: a.page ? "page" : "node",
+      proxy: a.proxyKey || "direct",
       pausedUntil: a.pausedUntil || 0,
       envId: a.env?.id || null
     })),
-    lastError: browserState?.lastError || null
+    lastError: main?.lastError || null
   };
 }
 async function close() {
-  const h = browserState?.handle;
-  browserState.handle = null;
-  if (h) {
-    try {
-      await h.close();
-    } catch {
+  const list = [...browsers.values()];
+  browsers = /* @__PURE__ */ new Map();
+  for (const bs of list) {
+    const h = bs.handle;
+    bs.handle = null;
+    if (h) {
+      try {
+        await h.close();
+      } catch {
+      }
+    }
+    if (bs.relay) {
+      try {
+        await bs.relay.close();
+      } catch {
+      }
+      bs.relay = null;
     }
   }
   accounts = /* @__PURE__ */ new Map();

@@ -37,7 +37,7 @@ const FORBIDDEN_HEADER_NAMES = [
 ];
 
 test('protocol constants are stable and complete', () => {
-  assert.equal(EXTENSION_VERSION, '1.12.0');
+  assert.equal(EXTENSION_VERSION, '1.13.0');
   assert.equal(EXT_REQUEST_SOURCE, 'fatris-ext:request');
   assert.equal(EXT_RESPONSE_SOURCE, 'fatris-ext:response');
   assert.equal(EXT_STATE_SOURCE, 'fatris-ext:state');

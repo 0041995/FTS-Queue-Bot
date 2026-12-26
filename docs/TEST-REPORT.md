@@ -1,4 +1,114 @@
-# 测试报告 v1.12.0
+# 测试报告 v1.13.0
+
+日期：2026-12-26（Asia/Shanghai）。目标版本：v1.13.0（基于 v1.12.0，原仓库原地升级）。环境：Windows 11 开发机，Node v25.2.1，Git Bash（bash 5.x），Python 3.14，ethers 6.15.0 / ws 8.18.0 / fflate 0.8.2（node_modules）。
+
+> 原则：**所有自动测试都不发送真实链上交易、不访问真实生产许可接口的写路径、不花真钱**。v1.13.0 本轮额外做了**真实只读探测**（官网 HTML/JS bundle、官方公开配置接口、链上 `eth_call`、以及用一次性随机钱包经 Node 最小请求头走通 V9 `/api/entry-permit` 的 challenge → session → permit；全程不上链、不涉及任何真实资金钱包私钥、不打印私钥/凭证）。新功能全部在本地模拟链（mock 链节点 + mock 许可 API + mock HTTP 代理（含 CONNECT））、单元测试与构建/发行一致性检查中验证。标 **推断/待验证** 的内容见 [UNVERIFIED.md](UNVERIFIED.md)。
+
+## 1. 最终命令与结果
+
+| 命令 | 最终结果 | 说明 |
+|---|---|---|
+| `node build/build-v9.mjs` | **成功**：`src/v9.js` 251,772 B（245.9 KiB；esbuild，CJS，external ethers/ws，fflate 已打包） | 新增 `src/v9/ops/proxy-relay.mjs`；`entry.mjs` 每代理独立浏览器/本地中继/抗泄漏参数；收尾追加：`attribution.mjs` 把真实观测的 `CLIENT_FORBIDDEN` 归为 `BUSINESS` |
+| `node build/build-extension.mjs` | **成功**：v1.13.0，固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；zip 38,089 B、sha256 `e15651f7fe342acede7bdb1f7ffaa883a9cb88296875f38d737726281b1455b6`；crx 38,682 B、sha256 `34d66618bb4033495cd7f6387ddbf95b4629cf07a549769813948b75cb47ecd4`；CRX3 自校验通过 | 公钥/固定 ID 不变（签名私钥 `build/extension-key.pem` 仅本地，不入库）；旧 `autofts-extension-1.12.0.*` 已从 dist 移除 |
+| `python build/build.py` | **成功**：`autofts.sh` 773,151 B（sha256 `4e87cde17a83460898fbab2fb3f0fb50e1e88549fbe877b2429da3552187da65`）、`autofts.ps1` 802,655 B（`03ead281771ad8996130c9aec12ca09fc8ceda5713f0982208cd90dfef7ac258`）、`update.sh`（`8bc4f4c2…a0ba170`，未变）、`update.ps1`（`97ff325f…4ef7a`，未变）、`update.js`（`b3fde3d8…092151`，未变）；`README.md` 120,535 B（sha256 `2c12621831ab46440257801d3499a702571c0bce54f57af919b3389e49e057d7`） | 扩展附件 `autofts-extension-1.13.0.crx`（38,682 B，`34d66618…b47ecd4`）/`.zip`（38,089 B，`e15651f7…1455b6`）、`extension-id.txt/.json`、`extension-public-key.pem`、`SHA256SUMS.txt`（11 项） |
+| `cd dist && sha256sum -c SHA256SUMS.txt` | **11/11 OK** | 与上表哈希逐项一致 |
+| `node build/build-extension.mjs --verify` | **OK**：v1.13.0、固定 ID、zip/crx 哈希同上、无私钥材料 | 不需要签名私钥 |
+| `bash -n dist/autofts.sh`、`node --check src/core.js src/v9.js src/update.js dist/update.js` | **全部 OK** | 模板 ROOMS 默认/范围与向导已更新 |
+| `node test/run-all.js` | **24/24 项全部 PASS**（exit 0） | 统一回归入口（CI 同款） |
+| `node --test test/ops-modules.test.mjs` | **29/29 通过**（约 2.5 秒） | 新增 SOCKS4/本地中继/代理体检/自动解封/绑定恢复/归因新分类等 3 组（+3 项）与断言 |
+| `node --test extension/test/*.test.mjs` | **37/37 通过** | background / manifest / protocol（版本号 1.13.0） |
+| `node --test test/v9-engine.test.mjs` | **13/13 通过** | 许可链/验证码/受管浏览器/安装器（含 v9 包 ops 导出：`startLocalRelay` / `probeProxyTunnel` / `socks4Connect`） |
+| `node test/sim/scenarios.js` | **51 个场景（S1–S51）全部通过：426 项断言**（342s） | 旧 50 个场景回归（S40 改为断言受限钱包资金立即转回列表账户）+ 新增 S51 |
+| `node test/ops-sim-e2e.js` | **14/14 场景通过（98s），141 项断言** | S38–S51 |
+| `node test/v9-sim-e2e.js` | **8/8 场景通过（49s）** | S23–S30（FStar 场景改用官方新队列地址夹具） |
+| `node test/alignment-fatris.js` | **111 项通过** | 更新为 2026-12-26 官网事实：Room 3、FStar 新队列/新验签、新 ABI、`/fstar/` 浅探测、`ROOMS_AUTO` |
+| `node test/update-mock.js` / `node test/node-and-install.js` | 27 项 / 78 项通过 | 更新器 / 节点与安装（错峰循环断言随重构更新） |
+| `node test/sim/modes.js --only M10/M11/M12/M13` | **24 / 22 / 6 / 6 项全通过** | 向导管道测试（bash + PowerShell）；M12/M13 为新增「[10] 一键转回」向导内真实执行 `core.js sweep` |
+| 其余单项回归（sendtx-nonce / approve-guard / claims-flex / semaphore-concurrency×2 / rate-limits / node-pool / wallet-crypto / auto-encrypt / web-sync / trade / daily-limit / safety-guards / update-vercmp / dep-install / perf-guards） | **全部通过** | 见 `test/run-all.js` |
+
+## 2. 真实只读探测（2026-12-26，不发送任何链上交易）
+
+| 项目 | 结果 | 证据 |
+|---|---|---|
+| V9 官网 bundle | `/dapp/v9` HTML 引用主包 `/assets/index-B1Ka7tMp.js`（479,578 B，sha256 `a6075b71…`，Last-Modified 2026-12-25 13:28:47 GMT）；旧包 `index-HV2jUYsh.js` 仍可取 | 新包相对旧包新增 `VITE_P2_V9_VOUCHER_VAULT=0x1AFfB987763F3aF40D7353D765375ef5f4aBFbd9`；`VITE_P2_HIDDEN_ROOMS` 为空串；V9 `VITE_P2_QUEUE`/`VITE_P2_V9_QUEUE` 仍为 `0xABD0…Ec4E` |
+| FStar 官网 bundle | `/fstar/` 主包 `index-TpKWa63A.js`（183,354 B；另见 `index-BH9G9hzL.js`，VITE 配置相同） | `VITE_LOTTERY_QUEUE=0xDAaC64BCa20392279530D0f484185ea4E720a744`；`VITE_LEGACY_LOTTERY_QUEUES=0x2DC7…,0x5203…`；`VITE_ENTRY_VERIFIER=0x8f20Ad9877E696e6637e64C9c6EE02768472307D`；`VITE_FSTAR_PERMIT_API=/api/fstar-permit`；新 ABI `roundScheduleEnforced` / `effectiveDailyRoundLimit` / `roundsRemainingToday` / `settleOrRefundTimeout` / `refundStuckVrf` |
+| `/api/scheduler-admin/public-config` | 返回日程：V9 09:00/15:00/20:00（Room 3 主房 22 场限额、Room 1 仅 15:00/20:00），FStar 09:30/15:30/20:30 | 与官网前端声明一致 |
+| 链上只读（BSC 公共节点 `eth_call`，block 约 141,520,128–141,522,564） | V9 `roomCount=4`；room3：ticket 10U、cap 200、winners 4、**enabled=true**、dailyLimit 22、todayRounds 22、todayRoundsDay=20813(当日)、expectedRound 142、roundInfo(142) state 0 count 0；room0/2 enabled=false；room1 enabled=false（15:00/20:00 才开）；`circuitTripped=false`。FStar 新队列 `0xDAaC…`：room0–2 enabled=true、dailyLimit 20/15/10、todayRounds 20/15/10、roundsRemainingToday 0/0/0、roundScheduleEnforced=true；旧队列 `0x2DC7…` room0–2 enabled=false、todayRounds 停在 100/60/30（day 20810）、roundsRemainingToday=0 → 旧队列完全不可用 | 时点数据，会变化；运行时由脚本重新读取 |
+| V9 许可 API（Node 最小请求头，一次性随机钱包，**不上链**） | `POST /api/entry-permit/challenge` → 200 `{wallet,message,expiresAt}`；`/session`（personal_sign）→ 200 `{token,expiresAt}`；`/permit {room:3}` → 200 `{permit:{player,room:3,round:"142",expiry,nonce:"0"},signature,signer}`；room 0 → round "1315"，room 1 → round "1"；room 999 → 400 `BAD_ROOM` | 与 2026-12-20 记录一致；确认当前网络下 Node 最小请求头路径可用 |
+| 站点浅探测（用最终 core.js 的 `probeWebContracts` 实跑） | `pagesScanned=2 js=12`（4.0s）：发现 `FSTAR_QUEUE_ADDR=0xDAaC…a744`、`FSTAR_ENTRY_VERIFIER_ADDR=0x8f20…307D` 及 V9 全部地址；`derived`: `PERMIT_API_BASE` / `FSTAR_API_BASE` / `FSTAR_GAME_URL`；`permitMethods`: v9 4 参数 / fstar 3 参数 / legacy | 探针脚本在 `research-20261226/`（仓库外） |
+
+## 3. 模拟链端到端（v1.13.0 新增 S46–S51）
+
+全部本地回环：mock 链节点 + mock 许可 API + mock HTTP 代理（`MockProxy` 新增 CONNECT 支持，用于本地中继/代理体检路径）。v1.13.0 起仿真账号 `addWallets` 标记 `ROLE:'game'`（脚本生成的游戏钱包），列表账号/资金账户由场景用 `rawWallets` 显式构造；`BASE_CONFIG` 显式关闭 `SWEEP_ENABLED` / `PROXY_HEALTHCHECK` 以隔离旧场景。
+
+| 场景 | 断言 | 覆盖要点（全部通过） |
+|---|---|---|
+| S46 钱包角色 + 按代理数生成 | 12 | 仅 1 个列表账号（`ROLE:list`，100 USDT/1 BNB）+ 2 个代理：启动摘要 `[v1.13.0] 钱包角色: … 可用代理 P=2 × 每代理 1 个 = 目标 2 个`；列表账号加载为 `资金账户(列表账号, 只出资不入场)`；`[钱包生成] 按代理数生成游戏钱包: 可用代理 P=2 × 每代理 1 个 = 目标 2 个；现有游戏钱包 0 个 → 新生成并添加 2 个` + 完成 2/2；2 个游戏钱包各经一个代理入场（2 笔、2 个不同发送者、分别走 2 个代理）；列表账号从未入场、只发起 4 笔下发转账（BNB/USDT 各 2）；列表账号 USDT 100−2×10=80；`wadmin list`：2 个 `role=game`（`fundedBy`=列表账号）+ 1 个 `funding`；入场地址正是生成的 2 个 |
+| S47 资金账户按需补足 | 5 | 游戏钱包 0 USDT + 0.02 BNB，列表账号 100 USDT：`[资金账户] 已从 <列表账号> 补 10.0 USDT` → 链上列表账号→USDT→游戏钱包 `transfer(10 U)` → 游戏钱包入场成功；列表账号从未入场/从未授权 |
+| S48 归集默认目标 = 出资列表账号 | 7 | 未配 `SWEEP_ACCOUNT`/`WALLET_PARENT_ACCOUNT`，游戏钱包 `FUNDED_BY/SOURCE=列表账号`：`[归集] 触发=manual 目标=<列表账号> 工作钱包=1 个`；12 USDT / 5 FTS / 3 FSTAR 全额转回列表账号、游戏钱包代币清零；BNB 剩余也归集（列表账号 +0.049~0.05，钱包只剩 <1e-5 BNB 零头）；4 笔发送都来自游戏钱包；`wadmin list` 显示 `status=swept` |
+| S49 次日重新注资 | 8 | 昨日 `STATUS=swept`（`SWEPT_AT`=昨天）的游戏钱包 + `GAME_WALLET_FUND_TIME=00:00`：启动加载标记 `[昨日已归集, 待重新注资]` → `[回收注资] 触发=startup: 昨日已归集的游戏钱包 1 个` → 重新下发 0.01 BNB + 10 USDT → `已由资金账户 … 重新注资(10 USDT + 0.01 BNB)，重新进入今日调度`；资金账户 50→40 USDT / BNB≈0.99；游戏钱包重新入场成功；记录恢复 `status=active` 且未重复生成新钱包 |
+| S50 代理体检 + 同区亲和 + 绑定持久化 | 7 | 1 死代理（blackhole，不响应 CONNECT）+ 1 健康代理（jp）+ 2 节点（us/jp）：`[代理体检] 经代理 CONNECT 127.0.0.1:端口 隧道探测: 可用 1/2 个代理` → `1 个代理隧道失败 → 冷却 …s 并暂停使用(不封禁；冷却到期自动恢复)`；`[亲和] 钱包→代理 http://…; 同区 RPC 节点已绑定: <jp 节点>`；2 个钱包全部经健康代理入场（健康代理转发 ≥4）；死代理只收到 1 次体检 CONNECT、零业务流量；`proxy-bindings.json` 持久化了 2 个钱包→同一健康代理 |
+| S51 归集安全加固（收尾追加） | 9 | 列表账号(5 BNB) + wA(游戏钱包: 25 USDT/10 FTS/仅 1e9 wei BNB，不够付归集 gas) + wB(已隔离 `STATUS=quarantined`: 7 USDT/0.02 BNB)，`core.js sweep`：`[归集] 预补 gas: 列表账户 <list> → 游戏钱包 <wA> 0.0000… BNB` → 代币全部转回(列表 32 USDT / 10 FTS)、wA 预补后剩余低于灰尘阈值留在钱包、wB BNB 只剩 gas 预留零头；**资金守恒**：列表账户 BNB + wA + wB 零头 === 初始 5 + 0.02 + 1e9 wei；日志「钱包保持 已隔离(quarantined，不可进行游戏)，资金已转回列表账户」；`wadmin list`：wA `swept`、wB 仍 `quarantined`（未删除、未改 swept）；列表账户只发过 1 笔预补 gas 交易 |
+
+## 4. 单元测试新增（`test/ops-modules.test.mjs`，共 29 项）
+
+- **ProxyPool v1.13.0**：`markBanned` 后到达 `banCooldownMs` 自动解封（不再永久拉黑）；`socks4a://` + 默认端口 1080 + `timeoutMs/tlsInsecure/sni`（URL 查询串或对象字段）；http/https 默认端口 80/443；`parseProxyEndpoint` 带认证 SOCKS5。
+- **Affinity v1.13.0**：`exportBindings`/`restoreBindings`（只恢复池内存在的代理；重启后同一钱包仍走同一出口；导出内容不含代理 URL/凭证）/`forceBind`。
+- **代理传输 v1.13.0**：SOCKS4（userid）；本地中继 `startLocalRelay`（明文 absolute-form 转发 → 上游代理 → echo；CONNECT 隧道 → 上游 CONNECT 代理；上游认证以 `Proxy-Authorization: Basic` 发出、不进 Chrome 命令行）；`probeProxyTunnel` 健康 / 上游拒绝（403）/ 目标端口不可达。
+- 归因分类新增：`RATE_LIMITED`（429/限流）、`BUSINESS`（`BAD_ROOM` / `PERMIT_ROUND_MISMATCH` / `ALREADY_JOINED` / `SESSION_EXPIRED` 等，**不累计任何钱包证据、不构成 IP 封禁**；`rateLimitCooldowns` 输出 `cooldown_proxy` 动作）、`WALLET_REJECTED`。 收尾追加：`CLIENT_FORBIDDEN`（2026-12-26 真实观测：FStar 许可 API 在 Node 最小请求头通道 403「请通过官方 DApp 浏览器页面参与」）同样归 `BUSINESS`。
+
+## 5. 回归与兼容性说明
+
+- **旧场景适配（不改变断言语义）**：`sim/scenarios.js` 的 `addWallets` 写 `ROLE:'game'`（v1.12.0 时代所有账号都直接入场；v1.13.0 起等价于"脚本生成的游戏钱包"）；S8d/S33/S40 的原始 `rawWallets` 记录加 `ROLE:'game'`；`BASE_CONFIG` 显式 `SWEEP_ENABLED:false, PROXY_HEALTHCHECK:false`；S45 的受保护账户计数 2→3（非游戏钱包 w2 现按资金账户受保护）；`sim/mock-chain.js` 的 FStar 队列地址改为官方新队列并把旧队列保留为 `FSTAR_QUEUE_LEGACY`；`MockProxy` 增加 CONNECT 支持；`modes.js` 写 `ROLE:'game'`。
+- **`rate-limits.js`**：未改测试文件；`validateCfg` 对 `ROOM_COUNT_MAX` 缺失（单测桩/旧配置）与 `GAME_WALLET_FUND_TIME` 缺失做了缺省兜底（不再产生伪 "problems"）。
+- **`node-and-install.js`**：错峰启动断言随 loop 重构（`setTimeout(startLoops, loopDelay)` + `startLoops` 内 `claimLoop(inst)`）更新。
+- **默认行为变化**（详见 RELEASE_NOTES/MIGRATION）：默认 `ROOMS=[0,1,2,3]`、`ROOMS_AUTO=true`、`PROXY_FALLBACK_DIRECT=false`、`WALLET_AUTO_CREATE=true`、`WALLET_PROVISION=true`、`SWEEP_ENABLED=true`、`GAME_WALLET_DAILY_REACTIVATE=true`；`PROXY_HEALTHCHECK=true`。
+
+## 6. 未验证项摘要（详见 [UNVERIFIED.md](UNVERIFIED.md)）
+
+- 真实代理（http/https/socks4/4a/5/5h，含认证）经本地中继 + 每代理独立 Chrome 打开真实 fatris.fans 的完整链路（协议/中继只用本地回环 mock 验证）；
+- 真实链上的游戏钱包生成 / 资金下发 / 按需补足 / 日终归集 / 次日重新注资（本轮未发真实交易）；
+- fatris 线上真实"钱包受限"的状态码/响应体与阈值、真实 CAPTCHA 触发阈值；
+- 真实 BSC 节点的静默失败形态（修复后只会减少误报，判定更保守）；
+- 真实 Termux / Windows PowerShell 5.1 / Linux 下 `--sweep`、`ROOMS_AUTO`、代理体检的运行；
+- 官网房间/日程/队列地址为 2026-12-26 时点只读快照，会随官方更新变化（`ROOMS_AUTO` 与链上读取为运行时兜底）。
+
+## 7. 发布后验证
+
+- 本轮**未提交、未推送、未发 Release**（工作区为未提交改动）；发布后请按 v1.12.0 相同步骤在工作流 `Build & Release` 中确认 24/24、`dist` 校验和与 Release 附件（`autofts-extension-1.13.0.crx/.zip` 等 12 个附件）。
+
+---
+
+
+## 8. 收尾加固与真实复测（2026-12-26 同日追加，仍为 v1.13.0 同一次发布）
+
+### 8.1 代码 / 模板 / 文档改动
+- **被封禁钱包 = 标记不可进行游戏（不删除）+ 资金转回列表账户**：`handleWalletBanVerdict` 只写 `STATUS=quarantined`（保留私钥/记录；重启不入场；次日不重新注资），随后 `sweepAllWallets({ trigger:'wallet-quarantined', only:[wallet], keepStatus:true })` 立即把该钱包资金转回列表账户；`sweepAllWallets` 新增 `only` / `keepStatus`，日终归集遇到 quarantined 钱包照常转资金但保持 `quarantined`（`QUARANTINE_SWEEP_AT`）。
+- **归集前 gas 预补**（`topUpSweepGas`）：钱包有代币但 BNB 不够付归集 gas → 列表账户补到 1.5× 所需（运行模式走资金账户实例 `sendTxResult`，CLI 模式走归集链适配器），多余部分随 BNB 归集回列表账户。
+- **次日重新注资不重复下发**：`reactivateSweptGameWallets` 重试前先读钱包 BNB/USDT/FTS 余额，已有足够则跳过该资产（`跳过重复下发 …`）。
+- **`WALLET_FUND_BNB` 默认 0.003 → 0.005**（与 `MIN_BNB_GAS` 对齐），`config.example.json` / `release-consistency.js` 同步。
+- **`--init` 向导 [10] 一键转回**：`templates/autofts.sh.tpl`（`wiz_sweep_back`）/ `templates/autofts.ps1.tpl`（`Invoke-SweepBack`）主菜单新增 `[10] 一键转回`，确认后立即执行 `node core.js sweep` 并显示结果（bash / PowerShell 一致；使用已保存的 config.json / wallets.json）。
+- **`CLIENT_FORBIDDEN` → `BUSINESS`**（`src/v9/ops/attribution.mjs`）：2026-12-26 真实复测发现 FStar 许可 API 要求官方 DApp 浏览器页面上下文；`BROWSER_AUTO=false` 且 `FSTAR_ENABLED=true` 时启动告警。
+
+### 8.2 新增 / 更新测试
+- `test/sim/scenarios.js`：S40 断言更新（受限钱包 1000 USDT + BNB 立即转回列表账户、记录保留 quarantined、不删除）；新增 **S51** 归集安全加固（9 项断言）。全量 **S1–S51：426 项断言全通过（342s）**。
+- `test/ops-sim-e2e.js`：SCENARIOS 扩为 S38–S51 → **14/14 场景、141 项断言（98s）**。
+- `test/sim/modes.js`：新增 **M12**（bash 管道 `--init` → `10` → `y` → `0`）与 **M13**（PowerShell 同流程），各 6 项断言：向导内真实执行 `core.js sweep`，12 USDT / 2 FTS / 剩余 BNB 回到列表账户、`wallets.json` 标记 swept；M10（24 项）/ M11（22 项）回归通过。
+- `test/ops-modules.test.mjs`：新增 `CLIENT_FORBIDDEN`（错误 + 响应体两种入口）→ `BUSINESS` 断言（29/29 通过）。
+- `test/release-consistency.js`：新增收尾加固 / 一键转回模板 / `CLIENT_FORBIDDEN` / `WALLET_FUND_BNB=0.005` / README 关键词检查（全部通过）。
+- `node test/run-all.js`：**24/24 全部 PASS**；`alignment-fatris.js` 111 项、`node-and-install.js` 78 项、`update-mock.js` 27 项、`v9-engine.test.mjs` 13 项、扩展 37/37 通过。
+
+### 8.3 真实复测（2026-12-26 14:01–14:10 CST，一次性随机钱包，**不发送交易、不花真钱**）
+| 项目 | 结果 |
+|---|---|
+| 链上只读（BSC block 141,548,841） | V9 `roomCount=4`、room 3 `enabled=true` 10U/200 席/4 中奖、`dailyRoundLimit=22 todayRounds=22 todayRoundsDay=20813`（今日已打满）、`expectedRound=142`（roundInfo state 0 count 0）、`circuitTripped=false`；FStar 新队列 room 0/1/2 `enabled=true`、daily 20/15/10 且 `roundsRemainingToday=0`（今日已用完）、`expectedRound=130/105/70`、`roundScheduleEnforced=true`、`circuitTripped=false` |
+| 发行版 `dist/autofts.sh --selftest`（真实网络） | exit 1（仅因随机钱包 BNB=0）；RPC 6/15 节点可用、合约代码/方法探测通过、明确输出「房间3 今日轮次已用完 (22/22)，现在入场会 revert "Queue: daily round limit"，需等次日重置」 |
+| 发行版同一份 `src/v9.js` — Node 最小请求头通道 | V9 许可 OK（room 3 round 142，约 2s）；FStar 403 `CLIENT_FORBIDDEN`「请通过官方 DApp 浏览器页面参与」 |
+| 发行版同一份 `src/v9.js` — 受管 Chrome 157（headless，真实 `/dapp/game` + `/fstar/` 页面上下文） | V9 许可 OK（round 142，约 5.7s，环境画像 zh-TW）；FStar 许可 OK（room 0 round 130，约 3.9s，环境画像 vi-VN） |
+| 真实链只读 `eth_call` 模拟 `enterQueueWithPermit(3, referrer, permit, signature)`（真实 V9 许可 + 随机钱包） | revert `Queue: daily round limit` —— 与链上 `todayRounds=22/22` 一致，4 参数 ABI 被合约识别；因每日上限检查在许可校验之前，未走到许可校验/扣款（列入 UNVERIFIED X9） |
+| 结论 | 入场链路中「真实许可签发（V9/FStar）+ 合约调用编码 + 链上业务状态判断」均已真实验证；**真实链上入场交易（扣款/入队）与归集/注资等写交易仍未发送**（无资金钱包，且今日额度已满），见 [UNVERIFIED.md](UNVERIFIED.md) X2/X9/X10 |
+
+# 历史：测试报告 v1.12.0（以下为 v1.12.0 发布时的原始报告，数字/哈希为当时值，保留对照）
 
 日期：2026-12-26（Asia/Shanghai）。目标版本：v1.12.0（基于 v1.11.0，原仓库原地升级）。环境：Windows 11 开发机，Node v25.2.1，Git Bash（bash 5.x），Python 3.14，ethers 6.15.0 / ws 8.18.0 / fflate 0.8.2（node_modules）。
 

@@ -12,6 +12,12 @@
  *   S43 资源不足提醒: P×C<W 告警(P/W/C/缺口) + throttle 自动排队 + 代理被封后动态重估
  *   S44 资源不足策略: block 阻止启动(exit 31, 零交易) / warn 仅告警继续(窗口内不超额)
  *   S45 日终归集 core.js sweep: 先代币后 BNB 预留 gas / 精确余额 / 灰尘跳过 / 白名单与母账户永不被归集
+ *   S46 钱包角色(2.txt): 列表账号只出资不入场 + 脚本按代理数生成游戏钱包并下发资金
+ *   S47 资金账户按需补足(2.txt): 游戏钱包缺 USDT 时由所属列表账号补足门票 → 入场
+ *   S48 归集默认目标(2.txt): 未配置 SWEEP_ACCOUNT 时游戏钱包把全部资产转回自己的出资列表账号
+ *   S49 次日重新注资(2.txt): 昨日已归集的钱包由资金账户重新注资 → 重新进入今日调度并入场
+ *   S50 代理体检 + 代理↔RPC 同区亲和 + 钱包→代理绑定持久化 (v1.13.0)
+ *   S51 归集安全加固: 钱包有代币缺 BNB gas → 列表账户预补 gas 后转回(资金守恒无损失); quarantined 钱包资金转回但记录保持 quarantined
  *
  * 用法: node test/ops-sim-e2e.js [--only S41]
  */
@@ -22,7 +28,7 @@ const path = require('path');
 const ROOT = path.dirname(__dirname);
 const strip = s => String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
-const SCENARIOS = ['S38', 'S39', 'S40', 'S41', 'S42', 'S43', 'S44', 'S45'].filter(s => !only || s === only);
+const SCENARIOS = ['S38', 'S39', 'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51'].filter(s => !only || s === only);
 
 let failed = 0;
 const t0 = Date.now();
@@ -40,5 +46,5 @@ for (const s of SCENARIOS) {
     out.split('\n').filter(l => /❌|异常|Error|超时/.test(l)).slice(0, 14).forEach(l => console.log('      ' + l.trim()));
   }
 }
-console.log(`\nv1.12.0 运维调度模拟链端到端: ${SCENARIOS.length - failed}/${SCENARIOS.length} 场景通过 (${Math.round((Date.now() - t0) / 1000)}s)`);
+console.log(`\nv1.13.0 运维调度/钱包角色 模拟链端到端: ${SCENARIOS.length - failed}/${SCENARIOS.length} 场景通过 (${Math.round((Date.now() - t0) / 1000)}s)`);
 process.exit(failed ? 1 : 0);

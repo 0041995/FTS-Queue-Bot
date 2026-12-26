@@ -9,3 +9,4 @@ export * from './silent-failure.mjs';
 export * from './sweep.mjs';
 export * from './gas-policy.mjs';
 export * from './proxy-transport.mjs';
+export * from './proxy-relay.mjs';
