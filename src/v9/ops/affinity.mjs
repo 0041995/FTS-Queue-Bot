@@ -30,12 +30,13 @@ export class AffinityScheduler {
    * @param {object} [opts.regionRpcMap]  url -> region
    * @param {Function} [opts.now]
    */
-  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now() } = {}) {
+  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now(), speedFirst = true } = {}) {
     if (!pool) throw new Error('AffinityScheduler 需要 ProxyPool');
     this.pool = pool;
     this.now = typeof now === 'function' ? now : () => Date.now();
     this.regionRpcMap = regionRpcMap || {};
     this.nodes = rpcNodes.map((n) => normalizeRpcNode(n, this.regionRpcMap)).filter(Boolean);
+    this.speedFirst = speedFirst !== false; // v1.14.0: 同等容量下优先低延迟代理（速度最快）
     this.bindings = new Map(); // wallet(lower) -> { proxyId, boundAt, boundCount }
     this.stats = { binds: 0, rebinds: 0, releases: 0, rpcAssignments: 0, rpcUnmatched: 0 };
   }
@@ -60,6 +61,13 @@ export class AffinityScheduler {
     return this.bindings.get(lc(wallet)) || null;
   }
 
+  _effectiveLatency(p) {
+    const lat = Number(p && p.latencyMs);
+    if (Number.isFinite(lat) && lat > 0) return lat;
+    // 尚未体检的代理给一个较大的默认值，体检成功后按真实延迟参与排序
+    return 60000;
+  }
+
   _candidates(exclude = []) {
     const ex = new Set((exclude || []).map(String));
     const boundCount = new Map();
@@ -67,6 +75,17 @@ export class AffinityScheduler {
     return this.pool.list()
       .filter((p) => this.pool.isUsable(p.id) && !ex.has(p.id))
       .sort((a, b) => {
+        // v1.14.0 速度优先：有剩余容量的前提下，低延迟代理优先；
+        // 同一延迟档位再按已绑定钱包数均衡（避免一个出口堆太多钱包），最后按容量余量。
+        if (this.speedFirst) {
+          const la = this._effectiveLatency(a), lb = this._effectiveLatency(b);
+          if (lb !== la) return la - lb;
+          const ba = boundCount.get(a.id) || 0, bb = boundCount.get(b.id) || 0;
+          if (ba !== bb) return ba - bb;
+          const ra = this.pool.remaining(a.id), rb = this.pool.remaining(b.id);
+          if (rb !== ra) return rb - ra;
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        }
         const ra = this.pool.remaining(a.id), rb = this.pool.remaining(b.id);
         if (rb !== ra) return rb - ra;                                  // most remaining capacity first
         const ba = boundCount.get(a.id) || 0, bb = boundCount.get(b.id) || 0;

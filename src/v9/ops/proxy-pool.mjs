@@ -78,6 +78,11 @@ export function normalizeProxyEntry(entry) {
   const boolRaw = isObj ? pick(pick(entry.tlsInsecure, entry.insecure), q && pick(q.get('tlsInsecure'), q.get('insecure'))) : (q && pick(q.get('tlsInsecure'), q.get('insecure')));
   const tlsInsecure = ['1', 'true', 'yes', 'on'].includes(String(boolRaw || '').trim().toLowerCase());
   const sni = (isObj && entry.sni) ? String(entry.sni) : (q && q.get('sni')) || null;
+  // v1.14.0: 同代理换 IP 接口(供应商 rotate URL，可带一次性 token) + 换 IP 后等待时间。rotateUrl 含凭证/密钥，绝不进日志/快照。
+  const rotateRaw = isObj ? pick(entry.rotateUrl, entry.rotateURL || entry.rotate) : null;
+  const rotateUrl = rotateRaw ? String(rotateRaw).trim() : null;
+  const rotateDelayNum = Number(isObj ? pick(entry.rotateDelayMs, q && q.get('rotateDelayMs')) : (q && q.get('rotateDelayMs')));
+  const rotateDelayMs = Number.isFinite(rotateDelayNum) && rotateDelayNum >= 0 ? Math.floor(rotateDelayNum) : null;
   return {
     id: proxyIdFor(raw),
     url: String(raw).trim(),
@@ -93,6 +98,8 @@ export function normalizeProxyEntry(entry) {
     rpcNodes,
     name: isObj && entry.name ? String(entry.name).slice(0, 40) : null,
     timeoutMs, tlsInsecure, sni,
+    rotateUrl,
+    rotateDelayMs,
   };
 }
 
@@ -133,6 +140,8 @@ export class ProxyPool {
       // Metadata refresh only; usage counters/cooldowns are preserved.
       existing.type = norm.type; existing.region = norm.region; existing.label = norm.label;
       existing.rpcNodes = norm.rpcNodes; existing.name = norm.name;
+      existing.rotateUrl = norm.rotateUrl; existing.rotateDelayMs = norm.rotateDelayMs;
+      existing.timeoutMs = norm.timeoutMs; existing.tlsInsecure = norm.tlsInsecure; existing.sni = norm.sni;
       return existing;
     }
     const state = {
@@ -143,6 +152,7 @@ export class ProxyPool {
       cooldownUntil: 0,
       banned: false, bannedAt: 0, banReason: null,
       captchaCount: 0, permitCount: 0, lastError: null,
+      exitIp: null, lastExitIp: null, lastRotatedAt: 0, rotations: 0,
     };
     this.proxies.set(norm.id, state);
     return state;
@@ -279,6 +289,41 @@ export class ProxyPool {
     return p;
   }
 
+  /** v1.14.0: 记录代理体检延迟（ms），供亲和调度按速度优先排序。 */
+  setLatency(id, latencyMs) {
+    const p = this.get(id);
+    if (!p) return null;
+    const v = Number(latencyMs);
+    if (Number.isFinite(v) && v >= 0) p.latencyMs = Math.floor(v);
+    return p;
+  }
+
+  /** v1.14.0: 记录经代理探测到的出口 IP。 */
+  setExitIp(id, ip) {
+    const p = this.get(id);
+    if (!p) return null;
+    const s = String(ip || '').trim();
+    if (!s) return p;
+    if (p.exitIp && p.exitIp !== s) p.lastExitIp = p.exitIp;
+    p.exitIp = s;
+    return p;
+  }
+
+  /** v1.14.0: 同代理换 IP 成功（新出口 IP 已验证）→ 清 ban/冷却并记录历史，可立即恢复使用。 */
+  markRotated(id, { exitIp = null, now = this.now() } = {}) {
+    const p = this.get(id);
+    if (!p) return null;
+    const prev = p.exitIp;
+    p.rotations = (p.rotations || 0) + 1;
+    p.lastRotatedAt = now;
+    if (exitIp) { p.lastExitIp = prev && prev !== exitIp ? prev : p.lastExitIp; p.exitIp = String(exitIp); }
+    else if (prev) { p.lastExitIp = prev; }
+    p.banned = false; p.bannedAt = 0; p.banReason = null; p.cooldownUntil = 0; p.failures = 0; p.lastError = null;
+    // 换 IP 后是新出口，时间窗发证计数清零（旧 IP 的窗口计数不再适用）
+    p.windowPermits = []; p.captchaEvents = [];
+    return p;
+  }
+
   /** Credential-free snapshot for logs / UI / alerts. */
   snapshot(now = this.now()) {
     const proxies = this.list().map((p) => {
@@ -291,6 +336,8 @@ export class ProxyPool {
         inWindow: p.windowPermits.length, remaining: Math.max(0, this.capacity - p.windowPermits.length),
         latencyMs: p.latencyMs, failures: p.failures, successes: p.successes,
         captchaCount: p.captchaCount, permitCount: p.permitCount,
+        exitIp: p.exitIp || null, lastExitIp: p.lastExitIp || null,
+        hasRotateUrl: Boolean(p.rotateUrl), rotations: p.rotations || 0, lastRotatedAt: p.lastRotatedAt || 0,
       };
     });
     return {

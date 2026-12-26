@@ -16,6 +16,15 @@ import {
   computeLegacyGasPrice, computeEip1559Fees, computeGasLimit, evaluateGasAlert, GasLedger, dayKeyCn, clampGasPrice,
   requestViaProxy, socks5Connect, createProxyFetch, toWei, fromWei,
   socks4Connect, openTunnelThroughProxy, parseProxyEndpoint, startLocalRelay, probeProxyTunnel,
+  // v1.14.0: 钱包生命周期 / 每日限制 / 储备 / 安全删除 / 换 IP / 矿机
+  CST_OFFSET_MS, DAY_MS, cstDayKey, cstDayNumber, cstNextMidnightMs, cstHHMM,
+  isDailyLimitCode, isDailyLimitMessage, isDailyLimitError, normalizeDailyScope,
+  dailyLimitPatch, parseDailyScopes, isDailyLimitExpired, clearDailyLimitPatch, clearDailyLimitFields,
+  isGameRecord, isReserveRecord, isRosterRecord, rosterCount, reserveCount, planReserveTopUp, makeReserveRecord,
+  canDeleteWallet, parseTimeMs, isPendingSweepRecord, findMissedSweeps, pendingSweepPatch, sweepSuccessPatch, fundSuccessPatch, blocksFunding,
+  IP_ROTATE_MODES, normalizeRotateMode, planIpRotation, parseExitIpResponse, isExitIpChanged, IpRotationTracker,
+  MINER_RELEASE_DAYS, releaseEndMs, normalizeV9Position, normalizeFstarPosition, normalizeLegacyLock, normalizeLegacyMachine,
+  positionStatus, summarizeMinerScan, hasActiveMiner, minerProtectionUntil, buildFstarWithdrawMins, buildV9WithdrawMins, planMinerWithdraw,
 } from '../src/v9/ops/index.mjs';
 
 const require = createRequire(import.meta.url);
@@ -1013,6 +1022,260 @@ test('代理传输 v1.13.0: SOCKS4(userid)/SOCKS4a + 本地中继 startLocalRela
   }
 });
 
+// ============================================================================
+// v1.14.0: 每日限制标记 / 储备 / 安全删除 / 隔日转出 / 换 IP / 矿机
+// ============================================================================
+test('wallet-lifecycle: 官方每日限制标记只标记当天(UTC+8 日界)，次日自动取消', () => {
+  const now = Date.UTC(2026, 11, 26, 4, 0, 0);   // 2026-12-26 12:00 UTC+8
+  const p = dailyLimitPatch({ scope: 'v9', reason: 'V9 官方每日场次已用完(100/100)', nowMs: now, prevStatus: 'active' });
+  assert.equal(p.STATUS, 'daily_limited');
+  assert.equal(p.DAILY_LIMITED, true);
+  assert.equal(p.DAILY_LIMITED_SCOPE, 'v9');
+  assert.equal(p.DAILY_LIMITED_DAY, '2026-12-26');
+  assert.equal(p.DAILY_LIMITED_UNTIL, '2026-12-26T16:00:00.000Z');   // 次日 00:00 UTC+8 = 16:00Z
+  assert.equal(Date.parse(p.DAILY_LIMITED_UNTIL), cstNextMidnightMs(now));
+  const rec = Object.assign({ STATUS: 'active', ADDRESS: '0x' + '1'.repeat(40) }, p);
+  assert.equal(isDailyLimitExpired(rec, now), false);
+  assert.equal(isDailyLimitExpired(rec, Date.parse(p.DAILY_LIMITED_UNTIL) - 1), false);
+  assert.equal(isDailyLimitExpired(rec, Date.parse(p.DAILY_LIMITED_UNTIL)), true);
+  assert.equal(clearDailyLimitPatch(rec, now), null, '当天不取消');
+  const cleared = clearDailyLimitPatch(rec, Date.parse(p.DAILY_LIMITED_UNTIL));
+  assert.equal(cleared.STATUS, 'active');
+  assert.equal(cleared.DAILY_LIMITED, false);
+  // 追加 scope: v9 + fstar；all 覆盖全部
+  const p2 = dailyLimitPatch({ scope: 'fstar', nowMs: now, prevScopes: ['v9'] });
+  assert.equal(p2.DAILY_LIMITED_SCOPE, 'v9,fstar');
+  assert.deepEqual([...parseDailyScopes(p2)].sort(), ['fstar', 'v9']);
+  assert.equal(dailyLimitPatch({ scope: 'all', nowMs: now, prevScopes: ['v9'] }).DAILY_LIMITED_SCOPE, 'all');
+  assert.equal(normalizeDailyScope('xyz'), 'all');
+  // TTL 覆盖(测试/自定义)
+  const ttl = dailyLimitPatch({ scope: 'all', nowMs: now, ttlMs: 5000 });
+  assert.equal(ttl.DAILY_LIMITED_UNTIL, new Date(now + 5000).toISOString());
+  assert.equal(isDailyLimitExpired(ttl, now + 5001), true);
+  // 次日取消时若已归集(swept)保持 swept
+  const sweptRec = Object.assign({}, ttl, { STATUS: 'swept', DAILY_LIMITED_PREV_STATUS: 'swept' });
+  const cl2 = clearDailyLimitPatch(sweptRec, now + 6000);
+  assert.equal(cl2.STATUS, 'swept');
+  // 清理字段
+  assert.equal(clearDailyLimitFields(Object.assign({}, p)).DAILY_LIMITED_UNTIL, undefined);
+  // 错误识别
+  assert.equal(isDailyLimitCode('DAILY_ROUND_LIMIT'), true);
+  assert.equal(isDailyLimitMessage('execution reverted: daily round limit reached'), true);
+  assert.equal(isDailyLimitError({ reason: 'daily round limit' }), true);
+  assert.equal(isDailyLimitError({ code: 'DAILY_LIMIT_REACHED' }), true);
+  assert.equal(isDailyLimitError({ message: 'insufficient funds' }), false);
+  // CST 日界与 HH:MM
+  assert.equal(cstDayKey(now), '2026-12-26');
+  assert.equal(cstDayNumber(now), Math.floor((Math.floor(now / 1000) + 8 * 3600) / 86400));
+  assert.equal(cstHHMM(now), '12:00');
+  assert.equal(CST_OFFSET_MS + DAY_MS, 8 * 3600 * 1000 + 86400 * 1000);
+});
+
+test('wallet-lifecycle: 安全删除判定(无矿机+无币+不可参加游戏) / 储备 / 隔日转出', () => {
+  const now = Date.UTC(2026, 11, 26, 4, 0, 0);
+  const addr = '0x' + 'a'.repeat(40);
+  const gameRec = { ADDRESS: addr, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, STATUS: 'quarantined', QUARANTINED: true };
+  const goodBal = { ok: true, balancesOk: true, nativeWei: 500n, tokens: { USDT: 0n, FTS: 0n } };
+  const dust = { BNB: 1000n, USDT: 0n, FTS: 0n };
+  const noMiner = { ok: true, hasMiner: false, positions: [] };
+  assert.equal(canDeleteWallet({ record: gameRec, balances: goodBal, dustWei: dust, miners: noMiner, nowMs: now }).ok, true);
+  // 非生成钱包 / 仍可参加游戏
+  assert.equal(canDeleteWallet({ record: { ADDRESS: addr, ROLE: 'list' }, balances: goodBal, dustWei: dust, miners: noMiner, nowMs: now }).ok, false);
+  assert.equal(canDeleteWallet({ record: Object.assign({}, gameRec, { STATUS: 'active', QUARANTINED: false }), balances: goodBal, dustWei: dust, miners: noMiner, nowMs: now }).ok, false);
+  // 有矿机 / 扫描异常 fail-safe
+  assert.equal(canDeleteWallet({ record: gameRec, balances: goodBal, dustWei: dust, miners: { ok: true, hasMiner: true, positions: [{}] }, nowMs: now }).ok, false);
+  assert.equal(canDeleteWallet({ record: gameRec, balances: goodBal, dustWei: dust, miners: { ok: false, error: 'rpc' }, nowMs: now }).ok, false);
+  // 有余额 / 余额读取失败
+  assert.equal(canDeleteWallet({ record: gameRec, balances: { ok: true, balancesOk: true, nativeWei: 1001n, tokens: {} }, dustWei: dust, miners: noMiner, nowMs: now }).ok, false);
+  assert.equal(canDeleteWallet({ record: gameRec, balances: { ok: true, balancesOk: true, nativeWei: 0n, tokens: { USDT: 1n } }, dustWei: dust, miners: noMiner, nowMs: now }).ok, false);
+  assert.equal(canDeleteWallet({ record: gameRec, balances: { ok: false }, dustWei: dust, miners: noMiner, nowMs: now }).ok, false);
+  // 矿机保护期
+  const future = new Date(now + 86400000).toISOString();
+  assert.equal(canDeleteWallet({ record: Object.assign({}, gameRec, { MINER_UNTIL: future }), balances: goodBal, dustWei: dust, miners: noMiner, nowMs: now }).ok, false);
+  assert.equal(canDeleteWallet({ record: Object.assign({}, gameRec, { MINER_UNTIL: future }), balances: goodBal, dustWei: dust, miners: noMiner, nowMs: now + 2 * 86400000 }).ok, true);
+  // 储备账号
+  const r1 = makeReserveRecord({ address: '0x' + 'b'.repeat(40), privateKey: '0x' + '1'.repeat(64), nowMs: now });
+  const r2 = makeReserveRecord({ address: '0x' + 'c'.repeat(40), privateKey: '0x' + '2'.repeat(64), nowMs: now });
+  assert.equal(r1.ENABLED, false); assert.equal(r1.STATUS, 'reserve'); assert.equal(r1.RESERVE, true);
+  assert.equal(isReserveRecord(r1), true); assert.equal(isRosterRecord(r1), false);
+  const roster = { ADDRESS: addr, ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, ENABLED: true, STATUS: 'active' };
+  assert.equal(isRosterRecord(roster), true); assert.equal(isRosterRecord(Object.assign({}, roster, { STATUS: 'swept' })), true);
+  assert.equal(isRosterRecord(Object.assign({}, roster, { STATUS: 'quarantined' })), false);
+  assert.equal(isRosterRecord(Object.assign({}, roster, { STATUS: 'daily_limited', DAILY_LIMITED: true })), true);
+  assert.equal(rosterCount([roster, r1, r2]), 1);
+  assert.equal(reserveCount([roster, r1, r2]), 2);
+  assert.equal(planReserveTopUp([roster, r1], 3), 2);
+  assert.equal(planReserveTopUp([r1, r2], 2), 0);
+  // 隔日未转出检测
+  const yesterday = new Date(now - 86400000).toISOString();
+  const todayIso = new Date(now).toISOString();
+  const wMissed = { ADDRESS: '0x' + 'd'.repeat(40), ROLE: 'game', ORIGIN: 'auto-created', MANAGED: true, ENABLED: true, STATUS: 'active', LAST_FUNDED_AT: yesterday };
+  const wDone = Object.assign({}, wMissed, { ADDRESS: '0x' + 'e'.repeat(40), SWEPT_AT: todayIso, LAST_SWEEP_AT: todayIso });
+  const wToday = Object.assign({}, wMissed, { ADDRESS: '0x' + 'f'.repeat(40), LAST_FUNDED_AT: todayIso });
+  const wReserve = Object.assign({}, wMissed, r1, { LAST_FUNDED_AT: yesterday });
+  const wPending = Object.assign({}, wMissed, { ADDRESS: '0x' + '9'.repeat(40), PENDING_SWEEP: true });
+  const wQuar = Object.assign({}, wMissed, { ADDRESS: '0x' + '8'.repeat(40), STATUS: 'quarantined' });
+  const missed = findMissedSweeps([wMissed, wDone, wToday, wReserve, wPending, wQuar, { ADDRESS: addr, ROLE: 'list' }], now);
+  assert.deepEqual(missed, [wMissed.ADDRESS]);
+  assert.equal(isPendingSweepRecord(pendingSweepPatch(now, 'err')), true);
+  assert.equal(blocksFunding({ PENDING_SWEEP: true }), 'pending-sweep');
+  assert.equal(blocksFunding({}, { transferBusy: true }), 'transfer-busy');
+  assert.equal(blocksFunding({}), null);
+  const sp = sweepSuccessPatch({ nowMs: now, trigger: 'idle', target: addr, status: 'swept' });
+  assert.equal(sp.STATUS, 'swept'); assert.equal(sp.SWEEP_DAY, '2026-12-26'); assert.equal(sp.PENDING_SWEEP, false);
+  const fp = fundSuccessPatch({ nowMs: now, funder: addr });
+  assert.equal(fp.STATUS, 'active'); assert.equal(fp.FUND_DAY, '2026-12-26'); assert.equal(fp.PENDING_SWEEP, false);
+  assert.ok(parseTimeMs(yesterday) > 0 && parseTimeMs('bad') === 0);
+});
+
+test('ip-rotation: 换 IP 策略(同代理→切换→VPN→放弃) / 出口 IP 解析 / 追踪器', () => {
+  assert.deepEqual(IP_ROTATE_MODES, ['auto', 'same', 'switch', 'vpn']);
+  assert.equal(normalizeRotateMode('SUCH'), 'auto');
+  const proxyRot = { id: 'p1', rotateUrl: 'https://api.example/rotate' };
+  const proxyPlain = { id: 'p2' };
+  assert.equal(planIpRotation({ proxy: proxyRot, mode: 'auto' }).action, 'same-proxy');
+  assert.equal(planIpRotation({ proxy: proxyPlain, mode: 'auto', hasOtherProxy: true }).action, 'switch-proxy');
+  assert.equal(planIpRotation({ proxy: proxyPlain, mode: 'auto', hasVpnCommand: true }).action, 'vpn');
+  assert.equal(planIpRotation({ proxy: proxyPlain, mode: 'auto' }).action, 'give-up');
+  // 同代理换 IP 最小间隔内 → 回退切换代理
+  assert.equal(planIpRotation({ proxy: proxyRot, mode: 'same', now: 10000, lastSameRotateAt: 9000, minIntervalMs: 5000, hasOtherProxy: true }).action, 'switch-proxy');
+  assert.equal(planIpRotation({ proxy: proxyRot, mode: 'same', now: 10000, lastSameRotateAt: 9000, minIntervalMs: 5000 }).action, 'give-up');
+  // switch 模式但无其它代理 → 仍可同代理换/VPN
+  assert.equal(planIpRotation({ proxy: proxyRot, mode: 'switch', hasOtherProxy: false }).action, 'same-proxy');
+  assert.equal(planIpRotation({ proxy: proxyPlain, mode: 'switch', hasVpnCommand: true }).action, 'vpn');
+  // 超过最大尝试次数
+  assert.equal(planIpRotation({ proxy: proxyRot, mode: 'auto', attempt: 3, maxAttempts: 2 }).action, 'give-up');
+  // 出口 IP 解析
+  assert.equal(parseExitIpResponse('{"ip":"1.2.3.4"}'), '1.2.3.4');
+  assert.equal(parseExitIpResponse('{"origin":"5.6.7.8, 9.9.9.9"}'), '5.6.7.8');
+  assert.equal(parseExitIpResponse('8.8.8.8\n'), '8.8.8.8');
+  assert.equal(parseExitIpResponse('not an ip'), null);
+  assert.equal(isExitIpChanged('1.2.3.4', '1.2.3.5'), true);
+  assert.equal(isExitIpChanged('1.2.3.4', '1.2.3.4'), false);
+  assert.equal(isExitIpChanged('', '1.2.3.4'), true);
+  assert.equal(isExitIpChanged('1.2.3.4', ''), false);
+  // 追踪器
+  const clk = fakeClock(100000);
+  const tr = new IpRotationTracker({ minIntervalMs: 30000, maxAttempts: 2, now: clk.now });
+  assert.equal(tr.canAttempt('k'), true);
+  tr.begin('k', { action: 'same-proxy', reason: 'test', prevIp: '1.1.1.1' });
+  assert.equal(tr.lastSameRotateAt('k'), 100000);
+  assert.equal(tr.canAttempt('k'), false);
+  tr.finish('k', { ok: false, detail: 'exit-ip-unchanged' });
+  assert.equal(tr.stats.failures, 1);
+  assert.equal(tr.snapshot('k').attempts, 1);
+  clk.advance(30001);
+  assert.equal(tr.canAttempt('k'), true);
+  tr.begin('k', { action: 'same-proxy', reason: 'retry', prevIp: '1.1.1.1' });
+  tr.finish('k', { ok: true, newIp: '1.1.1.2' });
+  assert.equal(tr.stats.successes, 1);
+  assert.equal(tr.snapshot('k').attempts, 0);
+  assert.equal(tr.snapshot('k').lastNewIp, '1.1.1.2');
+  assert.equal(tr.snapshot('k').history.length, 2);
+  assert.equal(tr.stats.byAction['same-proxy'], 2);
+  tr.reset('k');
+  assert.equal(tr.lastSameRotateAt('k'), 0);
+});
+
+test('miners: V9/FStar 矿机仓位归一化、释放期保护、撤仓最小输出与计划', () => {
+  assert.equal(MINER_RELEASE_DAYS, 100);
+  const daySec = Math.floor(Date.now() / 1000);
+  const today = Math.floor((daySec + 8 * 3600) / 86400);
+  // 归一化(named + index)
+  const v9 = normalizeV9Position('7', { account: '0xAbC', lpAmount: 10n, initialUsdtLeg: 1n, initialFtsLeg: 2n, quotaUsd: 100n, releasedUsd: 5n, startDay: today, claimedDays: 1, machineDone: false, lockActive: true, source: 1, offeredTo: '0x0', transferCount: 0 });
+  assert.equal(v9.channel, 'v9-position'); assert.equal(v9.id, '7'); assert.equal(v9.account, '0xabc'); assert.equal(v9.lockActive, true); assert.equal(v9.machineDone, false);
+  const v9arr = normalizeV9Position('8', ['0xDef', 3n, 0n, 0n, 50n, 0n, today, 0, false, true, 0, '0x0', 0]);
+  assert.equal(v9arr.account, '0xdef'); assert.equal(v9arr.lpAmount, 3n); assert.equal(v9arr.lockActive, true);
+  const fs = normalizeFstarPosition('9', { owner: '0xAa', room: 1, lpAmount: 5n, initialFtsLeg: 1n, initialFstarLeg: 2n, totalQuotaUsd: 100n, releasedUsd: 0n, totalClaimedFstar: 0n, startDay: today, claimedDays: 0, machineDone: false, lockActive: true });
+  assert.equal(fs.channel, 'fstar-position'); assert.equal(fs.id, '9'); assert.equal(fs.room, 1); assert.equal(fs.lockActive, true);
+  const gl = normalizeLegacyLock([2n, 3n, 4n, true]);
+  assert.equal(gl.lpAmount, 2n); assert.equal(gl.active, true);
+  const lm = normalizeLegacyMachine({ quotaUsd: 100n, releasedUsd: 1n, startDay: today, claimedDays: 0, active: true }, { channel: 'v9-legacy-machine' });
+  assert.equal(lm.active, true); assert.equal(lm.channel, 'v9-legacy-machine');
+  // 释放期保护
+  assert.equal(releaseEndMs(today, 100), (today + 100) * 86400 * 1000 - 8 * 3600 * 1000);
+  const st = positionStatus(v9, { releaseDays: 100 });
+  assert.equal(st.hasMiner, true); assert.equal(st.withdrawable, true);
+  assert.equal(st.releaseEndAt, releaseEndMs(today, 100));
+  assert.equal(positionStatus({ channel: 'v9-position', startDay: today, machineDone: true, lockActive: false }).hasMiner, false);
+  assert.equal(positionStatus({ channel: 'v9-position', startDay: today, machineDone: false, lockActive: false }).hasMiner, true);
+  assert.equal(positionStatus({ channel: 'v9-gamelock', active: true }).hasMiner, true);
+  assert.equal(positionStatus({ channel: 'v9-gamelock', active: false }).hasMiner, false);
+  // 汇总扫描
+  const empty = summarizeMinerScan({ address: '0x1', nowMs: Date.now() });
+  assert.equal(empty.hasMiner, false); assert.equal(empty.ok, true); assert.equal(empty.protectedUntil, null);
+  assert.equal(hasActiveMiner(empty), false); assert.equal(minerProtectionUntil(empty), 0);
+  const withV9 = summarizeMinerScan({ address: '0x1', v9Positions: [v9], nowMs: Date.now() });
+  assert.equal(withV9.hasMiner, true); assert.equal(withV9.channels.v9, true); assert.equal(withV9.channels.fstar, false);
+  assert.equal(Math.round(minerProtectionUntil(withV9) / 1000), Math.round(releaseEndMs(today, 100) / 1000));
+  const withFs = summarizeMinerScan({ address: '0x1', fstarPositions: [fs], nowMs: Date.now() });
+  assert.equal(withFs.hasMiner, true); assert.equal(withFs.channels.fstar, true); assert.equal(withFs.channels.v9, false);
+  const withLock = summarizeMinerScan({ address: '0x1', gameLocks: [Object.assign({ contractAddr: '0xL' }, gl)], nowMs: Date.now() });
+  assert.equal(withLock.hasMiner, true);
+  const withLegacy = summarizeMinerScan({ address: '0x1', machines: [lm], nowMs: Date.now() });
+  assert.equal(withLegacy.hasMiner, true); assert.equal(withLegacy.channels.v9, true);
+  const badScan = summarizeMinerScan({ address: '0x1', errors: ['rpc fail'], nowMs: Date.now() });
+  assert.equal(badScan.ok, false); assert.equal(badScan.hasMiner, false); assert.match(badScan.error, /rpc fail/);
+  // 撤仓最小输出
+  const big = parseUnits('100', 18);
+  const m = buildV9WithdrawMins({ lpAmount: big, totalSupply: parseUnits('1000', 18), reserveUsdt: parseUnits('1000', 18), reserveFts: parseUnits('2000', 18), slippageBps: 200 });
+  assert.equal(m.minUsdt, parseUnits('98', 18));
+  assert.equal(m.minFts, parseUnits('196', 18));
+  assert.deepEqual(buildV9WithdrawMins({ lpAmount: 0n, totalSupply: 1n, reserveUsdt: 1n, reserveFts: 1n }), { minUsdt: 1n, minFts: 1n });
+  assert.deepEqual(buildFstarWithdrawMins({ lpAmount: 0n, totalSupply: 1n, reserveFts: 1n, reserveFstar: 1n }), { minFtsOut: 1n, minFstarOut: 1n });
+  const mf = buildFstarWithdrawMins({ lpAmount: big, totalSupply: parseUnits('1000', 18), reserveFts: parseUnits('500', 18), reserveFstar: parseUnits('50000', 18), slippageBps: 200 });
+  assert.equal(mf.minFtsOut, parseUnits('49', 18));
+  assert.equal(mf.minFstarOut, parseUnits('4900', 18));
+  // 撤仓计划 (仅可撤仓位)
+  const plan = planMinerWithdraw(withV9);
+  assert.equal(plan.length, 1); assert.equal(plan[0].channel, 'v9-position'); assert.equal(plan[0].method, 'withdrawPosition'); assert.equal(plan[0].needMins, 'v9');
+  const planFs = planMinerWithdraw(withFs);
+  assert.equal(planFs.length, 1); assert.equal(planFs[0].needMins, 'fstar');
+  const planLock = planMinerWithdraw(withLock);
+  assert.equal(planLock.length, 1); assert.equal(planLock[0].method, 'withdrawGameLP'); assert.equal(planLock[0].contractAddr, '0xL');
+  const donePos = positionStatus({ channel: 'v9-position', id: '2', startDay: today, machineDone: true, lockActive: false });
+  assert.equal(planMinerWithdraw({ positions: [donePos] }).length, 0);
+});
+
+test('ProxyPool/Affinity v1.14.0: 体检延迟入库 / 速度优先排序 / 同代理换 IP 解除封禁 / 同区 RPC', () => {
+  const clk = fakeClock();
+  const pool = new ProxyPool({ capacity: 5, windowMs: 60000, now: clk.now });
+  const e = normalizeProxyEntry({ url: 'http://1.1.1.1:8080', type: 'residential', region: 'SG', rotateUrl: 'https://api.provider/rotate?token=x', rotateDelayMs: 2500 });
+  assert.equal(e.rotateUrl, 'https://api.provider/rotate?token=x');
+  assert.equal(e.rotateDelayMs, 2500);
+  const fast = pool.add({ url: 'http://1.1.1.1:8080', type: 'residential', region: 'sg', rotateUrl: 'https://api.provider/rotate?token=x', rotateDelayMs: 2500 });
+  const mid = pool.add({ url: 'http://2.2.2.2:8080', region: 'jp' });
+  const slow = pool.add({ url: 'http://3.3.3.3:8080', region: 'us' });
+  pool.setLatency(fast.id, 50); pool.setLatency(mid.id, 100); pool.setLatency(slow.id, 500);
+  assert.equal(pool.get(fast.id).latencyMs, 50);
+  pool.setExitIp(fast.id, '10.0.0.1');
+  pool.setExitIp(fast.id, '10.0.0.2');
+  assert.equal(pool.get(fast.id).exitIp, '10.0.0.2'); assert.equal(pool.get(fast.id).lastExitIp, '10.0.0.1');
+  // 速度优先: 两个钱包都优先绑低延迟代理(即使第二个钱包时 fast 剩余容量更少)
+  const sched = new AffinityScheduler({ pool, rpcNodes: [{ url: 'https://rpc.sg', region: 'sg', latencyMs: 300 }, { url: 'https://rpc.jp', region: 'jp', latencyMs: 10 }, 'https://rpc.global' ] });
+  assert.equal(sched.bindWallet('0xW1'), fast.id);
+  assert.equal(sched.bindWallet('0xW2'), fast.id);
+  // 旧排序(非 speedFirst): 剩余容量优先 → 第二个钱包分流到 mid
+  const legacy = new AffinityScheduler({ pool, speedFirst: false });
+  assert.equal(legacy.bindWallet('0xL1'), fast.id);
+  assert.equal(legacy.bindWallet('0xL2'), mid.id);
+  // 同区 RPC 优先(sg 匹配即使延迟更高, 也不会错配到 jp)
+  assert.equal(sched.rpcFor(fast.id).url, 'https://rpc.sg');
+  // markBanned → 不可用；markRotated 清 ban/冷却/窗口并记录新出口 IP
+  pool.tryAcquirePermit(fast.id);
+  pool.markBanned(fast.id, 'ip-ban');
+  assert.equal(pool.isUsable(fast.id), false);
+  assert.equal(pool.snapshot().proxies.find(x => x.id === fast.id).banned, true);
+  const rot = pool.markRotated(fast.id, { exitIp: '10.0.0.9', now: clk.now() });
+  assert.equal(rot.banned, false); assert.equal(rot.cooldownUntil, 0); assert.equal(rot.failures, 0);
+  assert.equal(rot.exitIp, '10.0.0.9'); assert.equal(rot.lastExitIp, '10.0.0.2');
+  assert.equal(rot.rotations, 1); assert.equal(rot.windowPermits.length, 0);
+  assert.equal(pool.isUsable(fast.id), true);
+  const snap = pool.snapshot().proxies.find(x => x.id === fast.id);
+  assert.equal(snap.hasRotateUrl, Boolean(pool.get(fast.id).rotateUrl));
+  assert.equal(planIpRotation({ proxy: pool.get(fast.id), mode: 'auto' }).action, 'same-proxy');
+});
+
 test('v9 引擎包导出 ops 模块（core.js 经 globalThis.__FTSV9.ops 使用）', () => {
   assert.equal(typeof V9.ops.ProxyPool, 'function');
   assert.equal(typeof V9.ops.evaluateCapacity, 'function');
@@ -1024,4 +1287,13 @@ test('v9 引擎包导出 ops 模块（core.js 经 globalThis.__FTSV9.ops 使用�
   assert.equal(typeof V9.ops.startLocalRelay, 'function');
   assert.equal(typeof V9.ops.probeProxyTunnel, 'function');
   assert.equal(typeof V9.ops.socks4Connect, 'function');
+  // v1.14.0
+  assert.equal(typeof V9.ops.canDeleteWallet, 'function');
+  assert.equal(typeof V9.ops.dailyLimitPatch, 'function');
+  assert.equal(typeof V9.ops.planIpRotation, 'function');
+  assert.equal(typeof V9.ops.IpRotationTracker, 'function');
+  assert.equal(typeof V9.ops.summarizeMinerScan, 'function');
+  assert.equal(typeof V9.ops.planMinerWithdraw, 'function');
+  assert.equal(typeof V9.ops.findMissedSweeps, 'function');
+  assert.equal(typeof V9.ops.makeReserveRecord, 'function');
 });

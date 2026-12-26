@@ -1,6 +1,6 @@
 #!/bin/bash
 # ==============================================================
-# FTS 多账号自动打金脚本 v1.13.0 - 加固版 (Termux / Linux 通用)
+# FTS 多账号自动打金脚本 v1.14.0 - 加固版 (Termux / Linux 通用)
 # ==============================================================
 set -uo pipefail
 
@@ -10,7 +10,7 @@ export FTS_LAUNCHER=bash
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$WORK_DIR" || exit 1
 ORIG_ARGS=("$@")        # 自动更新后原地重启用
-export FTS_APP_VERSION="1.13.0"
+export FTS_APP_VERSION="1.14.0"
 mkdir -p logs
 # Windows 上用记事本把 json 存成 "UTF-8 带 BOM" 时，JSON.parse 会直接抛错、
 # 整份配置被静默忽略。启动时统一把 BOM 去掉，一劳永逸。
@@ -25,18 +25,23 @@ MODE="run"
 DO_INIT=0
 DO_WIZARD=0
 PROBE_ARGS=""
+CLEANUP_ARGS=""
+MINER_ARGS=""
 
 usage() {
   cat << 'HELP'
 用法: bash autofts.sh [模式]
 
-模式(共 9 个):
+模式(共 12 个):
   --install    仅安装/修复依赖(自动依次尝试多个国内镜像，禁用官方源)，装完退出
   --probe      先探测网页合约，再链上只读探测: 验证合约地址/函数在不在(不需要私钥)
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
   --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出（--init 向导 [10] 一键转回 同效）
+  --cleanup    安全清理不可用生成钱包: 链上确认无矿机/无币/已无法参加游戏后才删除(先 --cleanup --dry-run 预览；向导 [12]→[4] 同效)
+  --miners     矿机管理: scan 扫描全部游戏钱包(V9+FStar) / list 列表 / withdraw --select 1,3|all 提前撤仓 / sweep --select 同上转出（向导 [12] 同效）
+  --proxy-test 代理体检: 逐代理测试连通、延迟与出口 IP（不打印凭据/换IP地址；向导 [11]→[6] 同效）
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -52,7 +57,7 @@ usage() {
 
 常用可调项(都在 --init 向导里，也可直接改 config.json):
   ROOMS              参与房间 0=10U 1=50U 2=100U 3=10U主房（默认 ROOMS_AUTO 会按链上 roomCount 自动纳入全部房间）
-  SNIPE_MIN_COUNT / SNIPE_MAX_COUNT  抢单人数区间，默认 30/60
+  SNIPE_MIN_COUNT / SNIPE_MAX_COUNT  抢单人数区间，默认 0/220（尽量不因人数区间错过入场）
   SNIPE_DELAY_MS     抢单延迟(毫秒)，默认 0
   GAS_GWEI           固定 gas 价，默认 0.05；写 null 则改为自动(按链上价 × GAS_MULT)
   CLAIM_INTERVAL_MS  领取返利扫描间隔，默认 20000
@@ -190,6 +195,14 @@ while [ $# -gt 0 ]; do
     --probe)
       MODE="probe"; shift
       PROBE_ARGS="$*"; break ;;
+    --cleanup)
+      MODE="cleanup"; shift
+      CLEANUP_ARGS="$*"; break ;;
+    --miners)
+      MODE="miners"; shift
+      MINER_ARGS="$*"; break ;;
+    --proxy-test)
+      MODE="proxy-test" ;;
     --install)  MODE="install" ;;
     --selftest) MODE="selftest" ;;
     --dry-run)  MODE="dry-run" ;;
@@ -3575,6 +3588,8 @@ __export(ops_exports, {
   AffinityScheduler: () => AffinityScheduler,
   BanAttributor: () => BanAttributor,
   CAPACITY_POLICIES: () => CAPACITY_POLICIES,
+  CST_OFFSET_MS: () => CST_OFFSET_MS,
+  DAY_MS: () => DAY_MS,
   DEFAULT_NATIVE_GAS_LIMIT: () => DEFAULT_NATIVE_GAS_LIMIT,
   DEFAULT_PROXY_BAN_COOLDOWN_MS: () => DEFAULT_PROXY_BAN_COOLDOWN_MS,
   DEFAULT_PROXY_CAPACITY: () => DEFAULT_PROXY_CAPACITY,
@@ -3584,6 +3599,9 @@ __export(ops_exports, {
   DEFAULT_TOKEN_GAS_LIMIT: () => DEFAULT_TOKEN_GAS_LIMIT,
   GWEI: () => GWEI,
   GasLedger: () => GasLedger,
+  IP_ROTATE_MODES: () => IP_ROTATE_MODES,
+  IpRotationTracker: () => IpRotationTracker,
+  MINER_RELEASE_DAYS: () => MINER_RELEASE_DAYS,
   OUTCOME: () => OUTCOME,
   PROXY_DEFAULT_PORTS: () => PROXY_DEFAULT_PORTS2,
   PROXY_PROTOCOLS: () => PROXY_PROTOCOLS,
@@ -3593,41 +3611,85 @@ __export(ops_exports, {
   SILENT_KINDS: () => SILENT_KINDS,
   SilentFailureTracker: () => SilentFailureTracker,
   _splitHostPort: () => splitHostPort,
+  blocksFunding: () => blocksFunding,
+  buildFstarWithdrawMins: () => buildFstarWithdrawMins,
+  buildV9WithdrawMins: () => buildV9WithdrawMins,
+  canDeleteWallet: () => canDeleteWallet,
   clampGasPrice: () => clampGasPrice,
   classifyPermitError: () => classifyPermitError,
   classifyPermitOutcome: () => classifyPermitOutcome,
   classifyRpcOutcome: () => classifyRpcOutcome,
+  clearDailyLimitFields: () => clearDailyLimitFields,
+  clearDailyLimitPatch: () => clearDailyLimitPatch,
   computeEip1559Fees: () => computeEip1559Fees,
   computeGasLimit: () => computeGasLimit,
   computeLegacyGasPrice: () => computeLegacyGasPrice,
   createProxyFetch: () => createProxyFetch,
   crossCheckRead: () => crossCheckRead,
+  cstDayKey: () => cstDayKey,
+  cstDayNumber: () => cstDayNumber,
+  cstHHMM: () => cstHHMM,
+  cstNextMidnightMs: () => cstNextMidnightMs,
+  dailyLimitPatch: () => dailyLimitPatch,
   dayKeyCn: () => dayKeyCn,
   defaultEqual: () => defaultEqual,
   describeVerdict: () => describeVerdict,
   evaluateCapacity: () => evaluateCapacity,
   evaluateGasAlert: () => evaluateGasAlert,
+  findMissedSweeps: () => findMissedSweeps,
   formatCapacityAlert: () => formatCapacityAlert,
   fromWei: () => fromWei,
+  fundSuccessPatch: () => fundSuccessPatch,
+  hasActiveMiner: () => hasActiveMiner,
   httpConnectTunnel: () => httpConnectTunnel,
+  isDailyLimitCode: () => isDailyLimitCode,
+  isDailyLimitError: () => isDailyLimitError,
+  isDailyLimitExpired: () => isDailyLimitExpired,
+  isDailyLimitMessage: () => isDailyLimitMessage,
+  isExitIpChanged: () => isExitIpChanged,
+  isGameRecord: () => isGameRecord,
+  isPendingSweepRecord: () => isPendingSweepRecord,
+  isReserveRecord: () => isReserveRecord,
+  isRosterRecord: () => isRosterRecord,
+  makeReserveRecord: () => makeReserveRecord,
   maskProxyRaw: () => maskProxyRaw,
+  minerProtectionUntil: () => minerProtectionUntil,
   normalizeCapacityPolicy: () => normalizeCapacityPolicy,
+  normalizeDailyScope: () => normalizeDailyScope,
+  normalizeFstarPosition: () => normalizeFstarPosition,
+  normalizeLegacyLock: () => normalizeLegacyLock,
+  normalizeLegacyMachine: () => normalizeLegacyMachine,
   normalizeProxyEntry: () => normalizeProxyEntry,
   normalizeReceipt: () => normalizeReceipt,
+  normalizeRotateMode: () => normalizeRotateMode,
   normalizeRpcNode: () => normalizeRpcNode,
+  normalizeV9Position: () => normalizeV9Position,
   openTunnelThroughProxy: () => openTunnelThroughProxy,
+  parseDailyScopes: () => parseDailyScopes,
+  parseExitIpResponse: () => parseExitIpResponse,
   parseProxyEndpoint: () => parseProxyEndpoint,
+  parseTimeMs: () => parseTimeMs,
+  pendingSweepPatch: () => pendingSweepPatch,
+  planIpRotation: () => planIpRotation,
+  planMinerWithdraw: () => planMinerWithdraw,
   planNativeStep: () => planNativeStep,
+  planReserveTopUp: () => planReserveTopUp,
   planWalletSweep: () => planWalletSweep,
+  positionStatus: () => positionStatus,
   probeProxyTunnel: () => probeProxyTunnel,
   proxyIdFor: () => proxyIdFor,
   reconcilePendingTx: () => reconcilePendingTx,
+  releaseEndMs: () => releaseEndMs,
   requestViaProxy: () => requestViaProxy,
+  reserveCount: () => reserveCount,
+  rosterCount: () => rosterCount,
   runWalletSweep: () => runWalletSweep,
   socks4Connect: () => socks4Connect,
   socks5Connect: () => socks5Connect,
   startLocalRelay: () => startLocalRelay,
+  summarizeMinerScan: () => summarizeMinerScan,
   sweepSafety: () => sweepSafety,
+  sweepSuccessPatch: () => sweepSuccessPatch,
   toWei: () => toWei,
   txGasWei: () => txGasWei,
   verdictKey: () => verdictKey,
@@ -3696,6 +3758,10 @@ function normalizeProxyEntry(entry) {
   const boolRaw = isObj ? pick2(pick2(entry.tlsInsecure, entry.insecure), q && pick2(q.get("tlsInsecure"), q.get("insecure"))) : q && pick2(q.get("tlsInsecure"), q.get("insecure"));
   const tlsInsecure = ["1", "true", "yes", "on"].includes(String(boolRaw || "").trim().toLowerCase());
   const sni = isObj && entry.sni ? String(entry.sni) : q && q.get("sni") || null;
+  const rotateRaw = isObj ? pick2(entry.rotateUrl, entry.rotateURL || entry.rotate) : null;
+  const rotateUrl = rotateRaw ? String(rotateRaw).trim() : null;
+  const rotateDelayNum = Number(isObj ? pick2(entry.rotateDelayMs, q && q.get("rotateDelayMs")) : q && q.get("rotateDelayMs"));
+  const rotateDelayMs = Number.isFinite(rotateDelayNum) && rotateDelayNum >= 0 ? Math.floor(rotateDelayNum) : null;
   return {
     id: proxyIdFor(raw),
     url: String(raw).trim(),
@@ -3712,7 +3778,9 @@ function normalizeProxyEntry(entry) {
     name: isObj && entry.name ? String(entry.name).slice(0, 40) : null,
     timeoutMs,
     tlsInsecure,
-    sni
+    sni,
+    rotateUrl,
+    rotateDelayMs
   };
 }
 var ProxyPool = class {
@@ -3756,6 +3824,11 @@ var ProxyPool = class {
       existing.label = norm.label;
       existing.rpcNodes = norm.rpcNodes;
       existing.name = norm.name;
+      existing.rotateUrl = norm.rotateUrl;
+      existing.rotateDelayMs = norm.rotateDelayMs;
+      existing.timeoutMs = norm.timeoutMs;
+      existing.tlsInsecure = norm.tlsInsecure;
+      existing.sni = norm.sni;
       return existing;
     }
     const state = {
@@ -3772,7 +3845,11 @@ var ProxyPool = class {
       banReason: null,
       captchaCount: 0,
       permitCount: 0,
-      lastError: null
+      lastError: null,
+      exitIp: null,
+      lastExitIp: null,
+      lastRotatedAt: 0,
+      rotations: 0
     };
     this.proxies.set(norm.id, state);
     return state;
@@ -3910,6 +3987,47 @@ var ProxyPool = class {
     p.failures = 0;
     return p;
   }
+  /** v1.14.0: 记录代理体检延迟（ms），供亲和调度按速度优先排序。 */
+  setLatency(id, latencyMs) {
+    const p = this.get(id);
+    if (!p) return null;
+    const v = Number(latencyMs);
+    if (Number.isFinite(v) && v >= 0) p.latencyMs = Math.floor(v);
+    return p;
+  }
+  /** v1.14.0: 记录经代理探测到的出口 IP。 */
+  setExitIp(id, ip) {
+    const p = this.get(id);
+    if (!p) return null;
+    const s = String(ip || "").trim();
+    if (!s) return p;
+    if (p.exitIp && p.exitIp !== s) p.lastExitIp = p.exitIp;
+    p.exitIp = s;
+    return p;
+  }
+  /** v1.14.0: 同代理换 IP 成功（新出口 IP 已验证）→ 清 ban/冷却并记录历史，可立即恢复使用。 */
+  markRotated(id, { exitIp = null, now = this.now() } = {}) {
+    const p = this.get(id);
+    if (!p) return null;
+    const prev = p.exitIp;
+    p.rotations = (p.rotations || 0) + 1;
+    p.lastRotatedAt = now;
+    if (exitIp) {
+      p.lastExitIp = prev && prev !== exitIp ? prev : p.lastExitIp;
+      p.exitIp = String(exitIp);
+    } else if (prev) {
+      p.lastExitIp = prev;
+    }
+    p.banned = false;
+    p.bannedAt = 0;
+    p.banReason = null;
+    p.cooldownUntil = 0;
+    p.failures = 0;
+    p.lastError = null;
+    p.windowPermits = [];
+    p.captchaEvents = [];
+    return p;
+  }
   /** Credential-free snapshot for logs / UI / alerts. */
   snapshot(now = this.now()) {
     const proxies = this.list().map((p) => {
@@ -3931,7 +4049,12 @@ var ProxyPool = class {
         failures: p.failures,
         successes: p.successes,
         captchaCount: p.captchaCount,
-        permitCount: p.permitCount
+        permitCount: p.permitCount,
+        exitIp: p.exitIp || null,
+        lastExitIp: p.lastExitIp || null,
+        hasRotateUrl: Boolean(p.rotateUrl),
+        rotations: p.rotations || 0,
+        lastRotatedAt: p.lastRotatedAt || 0
       };
     });
     return {
@@ -4332,12 +4455,13 @@ var AffinityScheduler = class {
    * @param {object} [opts.regionRpcMap]  url -> region
    * @param {Function} [opts.now]
    */
-  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now() } = {}) {
+  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now(), speedFirst = true } = {}) {
     if (!pool) throw new Error("AffinityScheduler 需要 ProxyPool");
     this.pool = pool;
     this.now = typeof now === "function" ? now : () => Date.now();
     this.regionRpcMap = regionRpcMap || {};
     this.nodes = rpcNodes.map((n) => normalizeRpcNode(n, this.regionRpcMap)).filter(Boolean);
+    this.speedFirst = speedFirst !== false;
     this.bindings = /* @__PURE__ */ new Map();
     this.stats = { binds: 0, rebinds: 0, releases: 0, rpcAssignments: 0, rpcUnmatched: 0 };
   }
@@ -4357,11 +4481,25 @@ var AffinityScheduler = class {
   binding(wallet) {
     return this.bindings.get(lc2(wallet)) || null;
   }
+  _effectiveLatency(p) {
+    const lat = Number(p && p.latencyMs);
+    if (Number.isFinite(lat) && lat > 0) return lat;
+    return 6e4;
+  }
   _candidates(exclude = []) {
     const ex = new Set((exclude || []).map(String));
     const boundCount = /* @__PURE__ */ new Map();
     for (const b of this.bindings.values()) boundCount.set(b.proxyId, (boundCount.get(b.proxyId) || 0) + 1);
     return this.pool.list().filter((p) => this.pool.isUsable(p.id) && !ex.has(p.id)).sort((a, b) => {
+      if (this.speedFirst) {
+        const la = this._effectiveLatency(a), lb = this._effectiveLatency(b);
+        if (lb !== la) return la - lb;
+        const ba2 = boundCount.get(a.id) || 0, bb2 = boundCount.get(b.id) || 0;
+        if (ba2 !== bb2) return ba2 - bb2;
+        const ra2 = this.pool.remaining(a.id), rb2 = this.pool.remaining(b.id);
+        if (rb2 !== ra2) return rb2 - ra2;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      }
       const ra = this.pool.remaining(a.id), rb = this.pool.remaining(b.id);
       if (rb !== ra) return rb - ra;
       const ba = boundCount.get(a.id) || 0, bb = boundCount.get(b.id) || 0;
@@ -5855,6 +5993,580 @@ async function probeProxyTunnel({ proxyUrl, host = "fatris.fans", port = 443, ti
   }
 }
 
+// src/v9/ops/wallet-lifecycle.mjs
+var CST_OFFSET_MS = 8 * 3600 * 1e3;
+var DAY_MS = 86400 * 1e3;
+function cstDayKey(ms = Date.now()) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return "";
+  try {
+    return new Date(n + CST_OFFSET_MS).toISOString().slice(0, 10);
+  } catch {
+    return "";
+  }
+}
+function cstDayNumber(ms = Date.now()) {
+  return Math.floor((Math.floor(Number(ms) / 1e3) + 8 * 3600) / 86400);
+}
+function cstNextMidnightMs(ms = Date.now()) {
+  const n = Number(ms);
+  const dayStart = Math.floor((n + CST_OFFSET_MS) / DAY_MS) * DAY_MS - CST_OFFSET_MS;
+  return dayStart + DAY_MS;
+}
+function cstHHMM(ms = Date.now()) {
+  const d = new Date(Number(ms) + CST_OFFSET_MS);
+  return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+}
+var DAILY_LIMIT_CODES = /* @__PURE__ */ new Set([
+  "DAILY_LIMIT",
+  "DAILY_ROUND_LIMIT",
+  "DAILY_LIMIT_REACHED",
+  "DAILY_ROUND_LIMIT_REACHED",
+  "DAILY_QUOTA_EXCEEDED",
+  "DAILY_ENTRY_LIMIT",
+  "ROUNDS_REMAINING_ZERO",
+  "NO_ROUNDS_REMAINING"
+]);
+var DAILY_LIMIT_RE = /daily\s*round\s*limit|daily\s*limit|daily\s*quota|rounds?\s*remaining|每日.*(限制|上限|已满|用完)|今日.*(已满|用完)/i;
+function isDailyLimitCode(code) {
+  return DAILY_LIMIT_CODES.has(String(code || "").trim().toUpperCase());
+}
+function isDailyLimitMessage(text) {
+  return DAILY_LIMIT_RE.test(String(text || ""));
+}
+function isDailyLimitError(err2) {
+  if (!err2) return false;
+  if (isDailyLimitCode(err2.code)) return true;
+  const parts = [err2.message, err2.shortMessage, err2.reason, err2.info && err2.info.error && err2.info.error.message, err2.data];
+  return parts.some((p) => p && isDailyLimitMessage(p));
+}
+function normalizeDailyScope(scope) {
+  const s = String(scope || "").trim().toLowerCase();
+  if (s === "v9" || s === "fstar") return s;
+  return "all";
+}
+function dailyLimitPatch({ scope = "all", reason = "", nowMs = Date.now(), ttlMs = 0, prevStatus = null, prevScopes = [] } = {}) {
+  const unscoped = normalizeDailyScope(scope);
+  let scopes = Array.isArray(prevScopes) ? prevScopes.map(normalizeDailyScope).filter(Boolean) : [];
+  if (unscoped === "all") scopes = ["all"];
+  else if (!scopes.includes("all") && !scopes.includes(unscoped)) scopes.push(unscoped);
+  const until = Number(ttlMs) > 0 ? Number(nowMs) + Number(ttlMs) : cstNextMidnightMs(nowMs);
+  return {
+    STATUS: "daily_limited",
+    DAILY_LIMITED: true,
+    DAILY_LIMITED_SCOPE: scopes.join(","),
+    DAILY_LIMITED_DAY: cstDayKey(nowMs),
+    DAILY_LIMITED_UNTIL: new Date(until).toISOString(),
+    DAILY_LIMITED_REASON: String(reason || "daily-limit").slice(0, 200),
+    DAILY_LIMITED_AT: new Date(nowMs).toISOString(),
+    DAILY_LIMITED_PREV_STATUS: prevStatus || "active"
+  };
+}
+function parseDailyScopes(rec) {
+  const raw = rec && rec.DAILY_LIMITED_SCOPE ? String(rec.DAILY_LIMITED_SCOPE) : "";
+  const out = /* @__PURE__ */ new Set();
+  for (const s of raw.split(",")) {
+    const n = normalizeDailyScope(s);
+    if (n) out.add(n);
+  }
+  return out;
+}
+function isDailyLimitExpired(rec, nowMs = Date.now()) {
+  if (!rec) return true;
+  const untilMs = Date.parse(String(rec.DAILY_LIMITED_UNTIL || ""));
+  if (Number.isFinite(untilMs)) return Number(nowMs) >= untilMs;
+  const day = String(rec.DAILY_LIMITED_DAY || "");
+  if (day && day !== cstDayKey(nowMs)) return true;
+  return !rec.DAILY_LIMITED && String(rec.STATUS || "").toLowerCase() !== "daily_limited";
+}
+function clearDailyLimitPatch(rec, nowMs = Date.now(), { restoreStatus = null } = {}) {
+  if (!rec) return null;
+  const hasMark = rec.DAILY_LIMITED === true || String(rec.STATUS || "").toLowerCase() === "daily_limited" || !!rec.DAILY_LIMITED_UNTIL || !!rec.DAILY_LIMITED_DAY;
+  if (!hasMark) return null;
+  if (!isDailyLimitExpired(rec, nowMs)) return null;
+  let status = restoreStatus || rec.DAILY_LIMITED_PREV_STATUS || "active";
+  if (String(rec.STATUS || "").toLowerCase() === "swept" || String(rec.STATUS || "").toLowerCase() === "empty") status = rec.STATUS;
+  return {
+    STATUS: status,
+    DAILY_LIMITED: false,
+    clearDaily: true
+  };
+}
+function clearDailyLimitFields(rec) {
+  if (!rec) return rec;
+  delete rec.DAILY_LIMITED;
+  delete rec.DAILY_LIMITED_SCOPE;
+  delete rec.DAILY_LIMITED_DAY;
+  delete rec.DAILY_LIMITED_UNTIL;
+  delete rec.DAILY_LIMITED_REASON;
+  delete rec.DAILY_LIMITED_AT;
+  delete rec.DAILY_LIMITED_PREV_STATUS;
+  return rec;
+}
+function isGameRecord(w) {
+  return !!(w && (w.ROLE === "game" || w.MANAGED === true || w.ORIGIN === "auto-created" || w.ORIGIN === "reserve"));
+}
+function isReserveRecord(w) {
+  if (!isGameRecord(w)) return false;
+  const st = String(w.STATUS || "").toLowerCase();
+  if (w.RESERVE === true || st === "reserve") return true;
+  return w.ENABLED === false && w.ORIGIN === "reserve";
+}
+function isRosterRecord(w) {
+  if (!isGameRecord(w) || isReserveRecord(w)) return false;
+  const st = String(w.STATUS || "").toLowerCase();
+  if (st === "quarantined" || st === "deleted" || st === "retired") return false;
+  return w.ENABLED !== false;
+}
+function rosterCount(wallets) {
+  return (wallets || []).filter(isRosterRecord).length;
+}
+function reserveCount(wallets) {
+  return (wallets || []).filter(isReserveRecord).length;
+}
+function planReserveTopUp(wallets, target) {
+  const t = Math.max(0, Math.floor(Number(target) || 0));
+  if (t <= 0) return 0;
+  return Math.max(0, t - reserveCount(wallets));
+}
+function makeReserveRecord({ address, privateKey, referrer = null, fundedBy = null, nowMs = Date.now() } = {}) {
+  return {
+    PRIVATE_KEY: String(privateKey || "").replace(/^0x/i, ""),
+    ADDRESS: address,
+    REFERRER: referrer || "0x0000000000000000000000000000000000000000",
+    ROLE: "game",
+    ORIGIN: "reserve",
+    MANAGED: true,
+    ENABLED: false,
+    STATUS: "reserve",
+    RESERVE: true,
+    FUNDED_BY: fundedBy || "",
+    SOURCE: fundedBy || "",
+    CREATED_AT: new Date(nowMs).toISOString()
+  };
+}
+function canDeleteWallet({ record, balances = null, dustWei = {}, miners = null, nowMs = Date.now() } = {}) {
+  const reasons = [];
+  if (!record || !/^0x[a-fA-F0-9]{40}$/.test(String(record.ADDRESS || ""))) return { ok: false, code: "BAD_RECORD", reasons: ["记录无效"] };
+  if (!isGameRecord(record)) return { ok: false, code: "NOT_GAME_WALLET", reasons: ["不是脚本生成的游戏钱包(列表/资金账户永不删除)"] };
+  if (record.PROTECTED === true) return { ok: false, code: "PROTECTED", reasons: ["受保护账户"] };
+  const st = String(record.STATUS || "").toLowerCase();
+  const cannotParticipate = st === "quarantined" || record.QUARANTINED === true || st === "disabled" || record.RETIRED === true || record.ENABLED === false && st !== "reserve";
+  if (!cannotParticipate) reasons.push("仍可参加游戏(只有已隔离/封禁/停用的钱包才允许删除)");
+  if (record.MINER_UNTIL) {
+    const until = Date.parse(String(record.MINER_UNTIL));
+    if (Number.isFinite(until) && until > Number(nowMs)) reasons.push(`矿机释放期未结束(保护至 ${record.MINER_UNTIL})`);
+  }
+  if (record.MINER_ACTIVE === true) reasons.push("记录显示仍有在产矿机");
+  if (!miners || miners.ok !== true) {
+    reasons.push(`无法确认链上无矿机(${miners && miners.error ? miners.error : "未扫描"})`);
+  } else if (miners.hasMiner) {
+    reasons.push(`仍有 ${miners.positions ? miners.positions.length : "?"} 个矿机仓位(需先撤仓至释放结束或提前撤仓)`);
+  }
+  if (!balances || balances.ok !== true) {
+    reasons.push(`无法确认钱包已无余额(${balances && balances.error ? balances.error : "未读取"})`);
+  } else {
+    const native = BigInt(balances.nativeWei ?? balances.bnbWei ?? 0n);
+    const nativeDust = BigInt(dustWei.BNB ?? dustWei.native ?? 0n);
+    if (native > nativeDust) reasons.push(`仍有 BNB ${native.toString()} wei > 灰尘阈值 ${nativeDust.toString()}`);
+    for (const [sym, balRaw] of Object.entries(balances.tokens || {})) {
+      const bal = BigInt(balRaw || 0n);
+      const dust = BigInt(dustWei[sym] ?? 0n);
+      if (bal > dust) reasons.push(`仍有 ${sym} ${bal.toString()} > 灰尘阈值 ${dust.toString()}`);
+    }
+    if (balances.balancesOk === false) reasons.push(balances.balanceError || "部分代币余额读取失败");
+  }
+  return { ok: reasons.length === 0, code: reasons.length ? "NOT_SAFE" : "ok", reasons };
+}
+function parseTimeMs(v) {
+  if (v === void 0 || v === null || v === "") return 0;
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  const t = Date.parse(String(v));
+  return Number.isFinite(t) ? t : 0;
+}
+function isPendingSweepRecord(rec) {
+  return !!(rec && (rec.PENDING_SWEEP === true || String(rec.STATUS || "").toLowerCase() === "pending_sweep"));
+}
+function findMissedSweeps(wallets, nowMs = Date.now()) {
+  const today = cstDayKey(nowMs);
+  const out = [];
+  for (const w of wallets || []) {
+    if (!isGameRecord(w) || isReserveRecord(w) || w.PROTECTED === true) continue;
+    if (String(w.STATUS || "").toLowerCase() === "quarantined") continue;
+    if (isPendingSweepRecord(w)) continue;
+    const fundedAt = parseTimeMs(w.LAST_FUNDED_AT) || parseTimeMs(w.REACTIVATED_AT) || parseTimeMs(w.CREATED_AT);
+    if (!fundedAt) continue;
+    const fundedDay = cstDayKey(fundedAt);
+    if (!fundedDay || fundedDay >= today) continue;
+    const sweptAt = parseTimeMs(w.SWEPT_AT);
+    if (sweptAt && sweptAt >= fundedAt) continue;
+    if (String(w.STATUS || "").toLowerCase() === "swept" || String(w.STATUS || "").toLowerCase() === "empty") {
+      if (sweptAt) continue;
+    }
+    out.push(w.ADDRESS);
+  }
+  return out;
+}
+function pendingSweepPatch(nowMs = Date.now(), error = "") {
+  return {
+    PENDING_SWEEP: true,
+    PENDING_SWEEP_SINCE: new Date(nowMs).toISOString(),
+    SWEEP_FAILED_AT: new Date(nowMs).toISOString(),
+    SWEEP_LAST_ERROR: String(error || "").slice(0, 200)
+  };
+}
+function sweepSuccessPatch({ nowMs = Date.now(), trigger = "manual", target = "", status = "swept", quarantined = false, prevStatus = "active" } = {}) {
+  const at = new Date(nowMs).toISOString();
+  const patch = {
+    SWEPT_AT: at,
+    LAST_SWEEP_AT: at,
+    SWEEP_DAY: cstDayKey(nowMs),
+    SWEEP_TRIGGER: trigger,
+    SWEEP_TARGET: target,
+    PENDING_SWEEP: false,
+    SWEEP_ATTEMPTS: 0,
+    SWEEP_LAST_ERROR: void 0
+  };
+  if (quarantined) {
+    patch.QUARANTINE_SWEEP_AT = at;
+  } else {
+    patch.STATUS = status === "swept" ? "swept" : "empty";
+  }
+  if (prevStatus && !quarantined) patch.DAILY_LIMITED_PREV_STATUS = status === "swept" ? "swept" : "empty";
+  return patch;
+}
+function fundSuccessPatch({ nowMs = Date.now(), funder = "" } = {}) {
+  const at = new Date(nowMs).toISOString();
+  return {
+    STATUS: "active",
+    ENABLED: true,
+    REACTIVATED_AT: at,
+    LAST_FUNDED_AT: at,
+    FUND_DAY: cstDayKey(nowMs),
+    LAST_FUNDED_BY: funder,
+    PENDING_SWEEP: false,
+    DAILY_LIMITED: false
+  };
+}
+function blocksFunding(rec, { transferBusy = false } = {}) {
+  if (transferBusy) return "transfer-busy";
+  if (isPendingSweepRecord(rec)) return "pending-sweep";
+  return null;
+}
+
+// src/v9/ops/ip-rotation.mjs
+var IP_ROTATE_MODES = Object.freeze(["auto", "same", "switch", "vpn"]);
+function normalizeRotateMode(mode) {
+  const s = String(mode || "").trim().toLowerCase();
+  return IP_ROTATE_MODES.includes(s) ? s : "auto";
+}
+function planIpRotation({
+  proxy = null,
+  mode = "auto",
+  hasVpnCommand = false,
+  hasOtherProxy = false,
+  attempt = 1,
+  maxAttempts = 2,
+  now = Date.now(),
+  lastSameRotateAt = 0,
+  minIntervalMs = 15e3
+} = {}) {
+  const m = normalizeRotateMode(mode);
+  if (attempt > Math.max(1, Number(maxAttempts) || 1)) return { action: "give-up", reason: "max-attempts" };
+  const hasRotate = !!(proxy && proxy.rotateUrl);
+  const intervalOk = !lastSameRotateAt || now - lastSameRotateAt >= Math.max(0, Number(minIntervalMs) || 0);
+  const canSame = hasRotate && intervalOk;
+  if (m === "same") {
+    if (canSame) return { action: "same-proxy", reason: "configured-same-proxy" };
+    if (hasOtherProxy) return { action: "switch-proxy", reason: hasRotate ? "rotate-interval-wait" : "no-rotate-url" };
+    return { action: "give-up", reason: hasRotate ? "rotate-interval-wait" : "no-rotate-url" };
+  }
+  if (m === "switch") {
+    if (hasOtherProxy) return { action: "switch-proxy", reason: "configured-switch" };
+    if (canSame) return { action: "same-proxy", reason: "no-other-proxy" };
+    if (hasVpnCommand) return { action: "vpn", reason: "no-other-proxy" };
+    return { action: "give-up", reason: "no-alternative" };
+  }
+  if (m === "vpn") {
+    if (hasVpnCommand) return { action: "vpn", reason: "configured-vpn" };
+    if (canSame) return { action: "same-proxy", reason: "no-vpn-command" };
+    if (hasOtherProxy) return { action: "switch-proxy", reason: "no-vpn-command" };
+    return { action: "give-up", reason: "no-vpn-command" };
+  }
+  if (canSame) return { action: "same-proxy", reason: "auto-same-proxy" };
+  if (hasOtherProxy) return { action: "switch-proxy", reason: "auto-switch-proxy" };
+  if (hasVpnCommand) return { action: "vpn", reason: "auto-vpn" };
+  if (hasRotate && !intervalOk) return { action: "give-up", reason: "rotate-interval-wait" };
+  return { action: "give-up", reason: "no-alternative" };
+}
+function parseExitIpResponse(text) {
+  const s = String(text || "").trim();
+  if (!s) return null;
+  try {
+    const j = JSON.parse(s);
+    const v = j && (j.ip || j.origin || j.address || j.query);
+    if (typeof v === "string") {
+      const first = v.split(",")[0].trim();
+      if (/^[0-9a-fA-F:.]{3,45}$/.test(first)) return first;
+    }
+  } catch {
+  }
+  const m = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(s);
+  if (m) return m[1];
+  if (/^[0-9a-fA-F:]{3,45}$/.test(s)) return s;
+  return null;
+}
+function isExitIpChanged(prevIp, nextIp) {
+  const a = String(prevIp || "").trim();
+  const b = String(nextIp || "").trim();
+  if (!b) return false;
+  if (!a) return true;
+  return a !== b;
+}
+var IpRotationTracker = class {
+  constructor({ minIntervalMs = 15e3, maxAttempts = 2, now = () => Date.now() } = {}) {
+    this.minIntervalMs = Math.max(0, Number(minIntervalMs) || 0);
+    this.maxAttempts = Math.max(1, Math.floor(Number(maxAttempts) || 1));
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.state = /* @__PURE__ */ new Map();
+    this.stats = { attempts: 0, successes: 0, failures: 0, byAction: {} };
+  }
+  _get(key) {
+    let s = this.state.get(key);
+    if (!s) {
+      s = { lastAt: 0, attempts: 0, lastAction: null, lastReason: null, lastPrevIp: null, lastNewIp: null, history: [] };
+      this.state.set(key, s);
+    }
+    return s;
+  }
+  snapshot(key) {
+    return this._get(key);
+  }
+  canAttempt(key, now = this.now()) {
+    const s = this._get(key);
+    return s.attempts < this.maxAttempts && now - s.lastAt >= this.minIntervalMs;
+  }
+  lastSameRotateAt(key) {
+    return this._get(key).lastAt || 0;
+  }
+  begin(key, { action, reason, prevIp = null } = {}) {
+    const now = this.now();
+    const s = this._get(key);
+    s.lastAt = now;
+    s.attempts++;
+    s.lastAction = action;
+    s.lastReason = reason;
+    s.lastPrevIp = prevIp;
+    this.stats.attempts++;
+    this.stats.byAction[action] = (this.stats.byAction[action] || 0) + 1;
+    return s;
+  }
+  finish(key, { ok, newIp = null, detail = "" } = {}) {
+    const now = this.now();
+    const s = this._get(key);
+    s.lastNewIp = newIp;
+    s.history.push({ at: now, action: s.lastAction, ok: !!ok, prevIp: s.lastPrevIp, newIp, detail: String(detail || "").slice(0, 160) });
+    if (s.history.length > 20) s.history.shift();
+    if (ok) {
+      this.stats.successes++;
+      s.attempts = 0;
+    } else {
+      this.stats.failures++;
+    }
+    return s;
+  }
+  reset(key) {
+    this.state.delete(key);
+  }
+};
+
+// src/v9/ops/miners.mjs
+var MINER_RELEASE_DAYS = 100;
+var DAY_MS2 = 86400 * 1e3;
+var CST_OFFSET_MS2 = 8 * 3600 * 1e3;
+function big(v, d = 0n) {
+  try {
+    return BigInt(v ?? d);
+  } catch {
+    return BigInt(d);
+  }
+}
+function num(v, d = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+}
+function lc4(s) {
+  return String(s || "").toLowerCase();
+}
+function releaseEndMs(startDay, releaseDays = MINER_RELEASE_DAYS) {
+  const sd = num(startDay, 0);
+  if (!sd) return 0;
+  const days = Math.max(1, Math.floor(num(releaseDays, MINER_RELEASE_DAYS)));
+  return (sd + days) * DAY_MS2 - CST_OFFSET_MS2;
+}
+function normalizeV9Position(id, raw) {
+  const r = raw || {};
+  const p = {
+    channel: "v9-position",
+    id: String(id !== void 0 ? id : r.id ?? r[0] ?? "0"),
+    account: lc4(r.account !== void 0 ? r.account : r[0]),
+    lpAmount: big(r.lpAmount !== void 0 ? r.lpAmount : r[1]),
+    initialUsdtLeg: big(r.initialUsdtLeg !== void 0 ? r.initialUsdtLeg : r[2]),
+    initialFtsLeg: big(r.initialFtsLeg !== void 0 ? r.initialFtsLeg : r[3]),
+    quotaUsd: big(r.quotaUsd !== void 0 ? r.quotaUsd : r[4]),
+    releasedUsd: big(r.releasedUsd !== void 0 ? r.releasedUsd : r[5]),
+    startDay: num(r.startDay !== void 0 ? r.startDay : r[6]),
+    claimedDays: num(r.claimedDays !== void 0 ? r.claimedDays : r[7]),
+    machineDone: Boolean(r.machineDone !== void 0 ? r.machineDone : r[8]),
+    lockActive: Boolean(r.lockActive !== void 0 ? r.lockActive : r[9]),
+    source: num(r.source !== void 0 ? r.source : r[10]),
+    offeredTo: lc4(r.offeredTo !== void 0 ? r.offeredTo : r[11]),
+    transferCount: num(r.transferCount !== void 0 ? r.transferCount : r[12])
+  };
+  return p;
+}
+function normalizeFstarPosition(id, raw) {
+  const r = raw || {};
+  const p = {
+    channel: "fstar-position",
+    id: String(id !== void 0 ? id : r.id ?? r[0] ?? "0"),
+    owner: lc4(r.owner !== void 0 ? r.owner : r[1]),
+    room: num(r.room !== void 0 ? r.room : r[2]),
+    lpAmount: big(r.lpAmount !== void 0 ? r.lpAmount : r[3]),
+    initialFtsLeg: big(r.initialFtsLeg !== void 0 ? r.initialFtsLeg : r[4]),
+    initialFstarLeg: big(r.initialFstarLeg !== void 0 ? r.initialFstarLeg : r[5]),
+    totalQuotaUsd: big(r.totalQuotaUsd !== void 0 ? r.totalQuotaUsd : r[6]),
+    releasedUsd: big(r.releasedUsd !== void 0 ? r.releasedUsd : r[7]),
+    totalClaimedFstar: big(r.totalClaimedFstar !== void 0 ? r.totalClaimedFstar : r[8]),
+    startDay: num(r.startDay !== void 0 ? r.startDay : r[9]),
+    claimedDays: num(r.claimedDays !== void 0 ? r.claimedDays : r[10]),
+    machineDone: Boolean(r.machineDone !== void 0 ? r.machineDone : r[11]),
+    lockActive: Boolean(r.lockActive !== void 0 ? r.lockActive : r[12])
+  };
+  return p;
+}
+function normalizeLegacyLock(raw) {
+  const r = raw || {};
+  return {
+    channel: "v9-gamelock",
+    lpAmount: big(r.lpAmount !== void 0 ? r.lpAmount : r[0]),
+    usdtLeg: big(r.usdtLeg !== void 0 ? r.usdtLeg : r[1]),
+    ftsLeg: big(r.ftsLeg !== void 0 ? r.ftsLeg : r[2]),
+    active: Boolean(r.active !== void 0 ? r.active : r[3])
+  };
+}
+function normalizeLegacyMachine(raw, { channel = "v9-legacy-machine", startDay = null } = {}) {
+  const r = raw || {};
+  return {
+    channel,
+    quotaUsd: big(r.quotaUsd !== void 0 ? r.quotaUsd : r[0]),
+    releasedUsd: big(r.releasedUsd !== void 0 ? r.releasedUsd : r[1]),
+    startDay: startDay !== null ? num(startDay) : num(r.startDay !== void 0 ? r.startDay : r[2]),
+    claimedDays: num(r.claimedDays !== void 0 ? r.claimedDays : r[3]),
+    active: Boolean(r.active !== void 0 ? r.active : r[4])
+  };
+}
+function positionStatus(pos, { releaseDays = MINER_RELEASE_DAYS, nowMs = Date.now() } = {}) {
+  const nowDay = Math.floor((Math.floor(nowMs / 1e3) + 8 * 3600) / 86400);
+  if (pos.channel === "v9-gamelock") {
+    return {
+      ...pos,
+      hasMiner: Boolean(pos.active),
+      withdrawable: Boolean(pos.active),
+      startDay: pos.startDay || nowDay,
+      releaseEndAt: pos.active ? releaseEndMs(pos.startDay || nowDay, releaseDays) : 0,
+      remainingDays: 0
+    };
+  }
+  const lockActive = pos.lockActive !== void 0 ? Boolean(pos.lockActive) : Boolean(pos.active);
+  const machineDone = pos.machineDone !== void 0 ? Boolean(pos.machineDone) : !lockActive;
+  const hasMiner = lockActive || !machineDone;
+  const endAt = releaseEndMs(pos.startDay || nowDay, releaseDays);
+  const lastDay = (pos.startDay || nowDay) + Math.max(1, releaseDays) - 1;
+  const remainingDays = Math.max(0, lastDay - nowDay + 1);
+  return {
+    ...pos,
+    lockActive,
+    machineDone,
+    hasMiner,
+    withdrawable: lockActive,
+    releaseEndAt: hasMiner ? endAt : 0,
+    remainingDays,
+    releasedPct: pos.quotaUsd && pos.quotaUsd > 0n ? Math.min(100, Number((pos.releasedUsd || 0n) * 100n / pos.quotaUsd)) : 0
+  };
+}
+function summarizeMinerScan({ address, v9Positions = [], fstarPositions = [], gameLocks = [], machines = [], errors = [], releaseDays = MINER_RELEASE_DAYS, nowMs = Date.now() } = {}) {
+  const items = [];
+  for (const raw of v9Positions) items.push(positionStatus(raw.channel ? raw : normalizeV9Position(raw.id, raw), { releaseDays, nowMs }));
+  for (const raw of fstarPositions) items.push(positionStatus(raw.channel ? raw : normalizeFstarPosition(raw.id, raw), { releaseDays, nowMs }));
+  for (const raw of gameLocks) {
+    const g = raw.channel ? raw : normalizeLegacyLock(raw);
+    if (g.active || g.lpAmount > 0n) items.push(positionStatus(Object.assign({ id: "gamelock" }, g), { releaseDays, nowMs }));
+  }
+  for (const raw of machines) {
+    const m = raw.channel ? raw : normalizeLegacyMachine(raw);
+    if (m.active || !m.machineDone && m.quotaUsd > 0n) items.push(positionStatus(Object.assign({ id: raw.id || "legacy-machine" }, m), { releaseDays, nowMs }));
+  }
+  const active = items.filter((x) => x.hasMiner);
+  const until = active.reduce((mx, x) => Math.max(mx, x.releaseEndAt || 0), 0);
+  const ok = !(errors && errors.length);
+  return {
+    address,
+    ok,
+    error: ok ? null : errors.join("; ").slice(0, 240),
+    hasMiner: active.length > 0,
+    positions: items,
+    activePositions: active,
+    releaseEndAt: until,
+    protectedUntil: until ? new Date(until).toISOString() : null,
+    channels: {
+      v9: active.some((x) => String(x.channel).startsWith("v9")),
+      fstar: active.some((x) => String(x.channel).startsWith("fstar"))
+    }
+  };
+}
+function hasActiveMiner(scan) {
+  return !!(scan && (scan.hasMiner || scan.activePositions && scan.activePositions.length));
+}
+function minerProtectionUntil(scan) {
+  if (!scan) return 0;
+  return Number(scan.releaseEndAt || (scan.protectedUntil ? Date.parse(scan.protectedUntil) : 0) || 0);
+}
+function buildFstarWithdrawMins({ lpAmount, totalSupply, reserveFts, reserveFstar, slippageBps = 200 } = {}) {
+  const lp = big(lpAmount), ts = big(totalSupply);
+  if (ts <= 0n || lp <= 0n) return { minFtsOut: 1n, minFstarOut: 1n };
+  const bps = BigInt(Math.max(0, Math.min(9e3, Math.floor(num(slippageBps, 200)))));
+  const calc = (reserve) => {
+    const share = lp * big(reserve) / ts;
+    return share > 100n ? share * (10000n - bps) / 10000n : 1n;
+  };
+  return { minFtsOut: calc(reserveFts), minFstarOut: calc(reserveFstar) };
+}
+function buildV9WithdrawMins({ lpAmount, totalSupply, reserveUsdt, reserveFts, slippageBps = 500 } = {}) {
+  const lp = big(lpAmount), ts = big(totalSupply);
+  if (ts <= 0n || lp <= 0n) return { minUsdt: 1n, minFts: 1n };
+  const bps = BigInt(Math.max(0, Math.min(9e3, Math.floor(num(slippageBps, 500)))));
+  const calc = (reserve) => {
+    const share = lp * big(reserve) / ts;
+    return share > 100n ? share * (10000n - bps) / 10000n : 1n;
+  };
+  return { minUsdt: calc(reserveUsdt), minFts: calc(reserveFts) };
+}
+function planMinerWithdraw(scan) {
+  const steps = [];
+  for (const pos of scan && scan.positions || []) {
+    if (!pos.withdrawable) continue;
+    if (pos.channel === "fstar-position") {
+      steps.push({ kind: "contract", channel: pos.channel, positionId: String(pos.id), contract: "fstar-position", method: "withdrawPosition", args: [String(pos.id)], needMins: "fstar", lpAmount: pos.lpAmount });
+    } else if (pos.channel === "v9-position") {
+      steps.push({ kind: "contract", channel: pos.channel, positionId: String(pos.id), contract: "v9-position", method: "withdrawPosition", args: [String(pos.id)], needMins: "v9", lpAmount: pos.lpAmount });
+    } else if (pos.channel === "v9-gamelock") {
+      steps.push({ kind: "contract", channel: pos.channel, contract: "game-lock", contractAddr: pos.contractAddr || null, method: "withdrawGameLP", args: [], lpAmount: pos.lpAmount });
+    }
+  }
+  return steps;
+}
+
 // src/v9/entry.mjs
 var CAPTCHA_MODES = /* @__PURE__ */ new Set(["manual", "local-command", "external", "disabled"]);
 var EXTENSION_MODES = /* @__PURE__ */ new Set(["auto", "on", "off"]);
@@ -5899,7 +6611,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.13.0"),
+    version: String(raw.version || "1.14.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),
@@ -6563,7 +7275,7 @@ try {
 
 const fs = require('fs');
 const path = require('path');
-const { execFile } = require('child_process');
+const { execFile, exec } = require('child_process');
 // v1.9.0: V9/FStar 许可与受管浏览器引擎。构建产物把 src/v9.js 内嵌在同一次注入中并先执行；
 // 源码直接运行时则从同目录 require。缺失时核心仍可做只读体检，但会拒绝真实入场。
 const V9ENGINE = globalThis.__FTSV9 || (() => {
@@ -6574,8 +7286,8 @@ const MODE = process.argv[2] || 'run';
 const DRY_RUN = MODE === 'dry-run';
 const SELFTEST = MODE === 'selftest';
 // v1.7.1: 引擎日志版本与发行包版本统一，不再出现两套互不相同的版本号。
-// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.13.0。
-const APP_VERSION = process.env.FTS_APP_VERSION || '1.13.0';
+// 外壳脚本把 VERSION 文件的内容通过 FTS_APP_VERSION 注入；单独运行 core.js 时回落到 1.14.0。
+const APP_VERSION = process.env.FTS_APP_VERSION || '1.14.0';
 const VERSION = APP_VERSION;
 // 提示文案里的启动命令: Windows 上应显示 .ps1 的写法
 const LAUNCH = process.env.FTS_LAUNCHER === 'ps1'
@@ -6726,8 +7438,10 @@ const CFG = {
       'wss://bsc.drpc.org'
     ], 'WSS_POOL').map(s => String(s).trim()).filter(Boolean),
 
-  SNIPE_MIN_COUNT: cfgNum(process.env.FTS_MIN_COUNT ?? userCfg.SNIPE_MIN_COUNT, 30, 'SNIPE_MIN_COUNT'),
-  SNIPE_MAX_COUNT: cfgNum(process.env.FTS_MAX_COUNT ?? userCfg.SNIPE_MAX_COUNT, 60, 'SNIPE_MAX_COUNT'),
+  // v1.14.0 (1.txt #7): 不再人为收窄抢位区间。默认 [0, 220)：官方房间最大 200 席，
+  // 只要还没满员就尽早入场(成功率最高)；需要"卡后段"的用户仍可在 config.json/向导自行设置区间。
+  SNIPE_MIN_COUNT: cfgNum(process.env.FTS_MIN_COUNT ?? userCfg.SNIPE_MIN_COUNT, 0, 'SNIPE_MIN_COUNT'),
+  SNIPE_MAX_COUNT: cfgNum(process.env.FTS_MAX_COUNT ?? userCfg.SNIPE_MAX_COUNT, 220, 'SNIPE_MAX_COUNT'),
   SNIPE_DELAY_MS: cfgNum(process.env.FTS_DELAY_MS ?? userCfg.SNIPE_DELAY_MS, 0, 'SNIPE_DELAY_MS'),
   CLAIM_INTERVAL_MS: cfgNum(process.env.FTS_CLAIM_MS ?? userCfg.CLAIM_INTERVAL_MS, 20000, 'CLAIM_INTERVAL_MS'),
   CLAIM_LOOKBACK: cfgNum(process.env.FTS_CLAIM_LOOKBACK ?? userCfg.CLAIM_LOOKBACK, 20, 'CLAIM_LOOKBACK'),
@@ -7069,7 +7783,48 @@ const CFG = {
     try { return BigInt(v); } catch (e) { return 0n; }
   })(),
   GAS_SPIKE_FACTOR: cfgNum(process.env.FTS_GAS_SPIKE_FACTOR ?? userCfg.GAS_SPIKE_FACTOR, 5, 'GAS_SPIKE_FACTOR'),
-  GAS_STATS_FILE: cfgStr(process.env.FTS_GAS_STATS_FILE ?? userCfg.GAS_STATS_FILE, 'gas-stats.json', 'GAS_STATS_FILE')
+  GAS_STATS_FILE: cfgStr(process.env.FTS_GAS_STATS_FILE ?? userCfg.GAS_STATS_FILE, 'gas-stats.json', 'GAS_STATS_FILE'),
+
+  // ================= v1.14.0 (1.txt) =================
+  // ---- #3 官方每日限制标记(只标记当天，次日 UTC+8 00:00 自动取消) ----
+  WALLET_DAILY_LIMIT_MARK: cfgBool(process.env.FTS_WALLET_DAILY_LIMIT_MARK ?? userCfg.WALLET_DAILY_LIMIT_MARK, true, 'WALLET_DAILY_LIMIT_MARK'),
+  // >0 时用固定 TTL 代替"次日 00:00 UTC+8"(仅测试/特殊场景)；默认 0 = 次日零点取消
+  WALLET_DAILY_LIMIT_TTL_MS: cfgNum(process.env.FTS_WALLET_DAILY_LIMIT_TTL_MS ?? userCfg.WALLET_DAILY_LIMIT_TTL_MS, 0, 'WALLET_DAILY_LIMIT_TTL_MS'),
+  // ---- #3 储备 1000 个钱包账号(暂时用不到 → ENABLED=false / STATUS=reserve，不调用、不注资；仅在在岗钱包被封/删除时按需启用) ----
+  WALLET_RESERVE_COUNT: cfgNum(process.env.FTS_WALLET_RESERVE_COUNT ?? userCfg.WALLET_RESERVE_COUNT, 1000, 'WALLET_RESERVE_COUNT'),
+  WALLET_RESERVE_REFILL: cfgBool(process.env.FTS_WALLET_RESERVE_REFILL ?? userCfg.WALLET_RESERVE_REFILL, true, 'WALLET_RESERVE_REFILL'),
+  // ---- #3 安全删除: 仅当生成的钱包无任何矿机 + 所有币清零 + 已无法参加游戏 ----
+  WALLET_AUTO_DELETE: cfgBool(process.env.FTS_WALLET_AUTO_DELETE ?? userCfg.WALLET_AUTO_DELETE, true, 'WALLET_AUTO_DELETE'),
+  WALLET_CLEANUP_MS: cfgNum(process.env.FTS_WALLET_CLEANUP_MS ?? userCfg.WALLET_CLEANUP_MS, 600000, 'WALLET_CLEANUP_MS'),
+  WALLET_CLEANUP_INITIAL_DELAY_MS: cfgNum(process.env.FTS_WALLET_CLEANUP_INITIAL_DELAY_MS ?? userCfg.WALLET_CLEANUP_INITIAL_DELAY_MS, 60000, 'WALLET_CLEANUP_INITIAL_DELAY_MS'),
+  // ---- #4 归集/注资 时间记录 + 隔日空闲补转出 + 转入/转出互斥 ----
+  SWEEP_IDLE_RETRY: cfgBool(process.env.FTS_SWEEP_IDLE_RETRY ?? userCfg.SWEEP_IDLE_RETRY, true, 'SWEEP_IDLE_RETRY'),
+  SWEEP_RETRY_MS: cfgNum(process.env.FTS_SWEEP_RETRY_MS ?? userCfg.SWEEP_RETRY_MS, 60000, 'SWEEP_RETRY_MS'),
+  TRANSFER_BUSY_TIMEOUT_MS: cfgNum(process.env.FTS_TRANSFER_BUSY_TIMEOUT_MS ?? userCfg.TRANSFER_BUSY_TIMEOUT_MS, 120000, 'TRANSFER_BUSY_TIMEOUT_MS'),
+  // ---- #5 IP 被封 → 立即换 IP (同代理换 / 切换代理 / VPN 重拨) ----
+  IP_ROTATE_ENABLED: cfgBool(process.env.FTS_IP_ROTATE_ENABLED ?? userCfg.IP_ROTATE_ENABLED, true, 'IP_ROTATE_ENABLED'),
+  IP_ROTATE_MODE: String(process.env.FTS_IP_ROTATE_MODE || userCfg.IP_ROTATE_MODE || 'auto').toLowerCase(),
+  IP_ROTATE_CHECK_URL: cfgStr(process.env.FTS_IP_ROTATE_CHECK_URL ?? userCfg.IP_ROTATE_CHECK_URL, 'https://api.ipify.org?format=json', 'IP_ROTATE_CHECK_URL'),
+  IP_ROTATE_TIMEOUT_MS: cfgNum(process.env.FTS_IP_ROTATE_TIMEOUT_MS ?? userCfg.IP_ROTATE_TIMEOUT_MS, 8000, 'IP_ROTATE_TIMEOUT_MS'),
+  IP_ROTATE_DELAY_MS: cfgNum(process.env.FTS_IP_ROTATE_DELAY_MS ?? userCfg.IP_ROTATE_DELAY_MS, 1500, 'IP_ROTATE_DELAY_MS'),
+  IP_ROTATE_MIN_INTERVAL_MS: cfgNum(process.env.FTS_IP_ROTATE_MIN_INTERVAL_MS ?? userCfg.IP_ROTATE_MIN_INTERVAL_MS, 30000, 'IP_ROTATE_MIN_INTERVAL_MS'),
+  IP_ROTATE_MAX_ATTEMPTS: cfgNum(process.env.FTS_IP_ROTATE_MAX_ATTEMPTS ?? userCfg.IP_ROTATE_MAX_ATTEMPTS, 2, 'IP_ROTATE_MAX_ATTEMPTS'),
+  IP_ROTATE_VERIFY: cfgBool(process.env.FTS_IP_ROTATE_VERIFY ?? userCfg.IP_ROTATE_VERIFY, true, 'IP_ROTATE_VERIFY'),
+  VPN_ROTATE_COMMAND: cfgStr(process.env.FTS_VPN_ROTATE_COMMAND ?? userCfg.VPN_ROTATE_COMMAND, '', 'VPN_ROTATE_COMMAND'),
+  VPN_ROTATE_TIMEOUT_MS: cfgNum(process.env.FTS_VPN_ROTATE_TIMEOUT_MS ?? userCfg.VPN_ROTATE_TIMEOUT_MS, 30000, 'VPN_ROTATE_TIMEOUT_MS'),
+  // ---- #6 矿机 (V9 母币 + FStar 子币) 扫描 / 保护 / 提前撤仓 ----
+  V9_POSITION_VAULT_ADDR: process.env.FTS_V9_POSITION_VAULT || cfgStr(userCfg.V9_POSITION_VAULT_ADDR, '0x5eA94E38D6ea83AC95871990052Edb91126c50bc', 'V9_POSITION_VAULT_ADDR'),
+  V9_GAME_LOCK_V7_ADDR: process.env.FTS_V9_GAME_LOCK || cfgStr(userCfg.V9_GAME_LOCK_V7_ADDR, '0x2bb05FAD64c64d827051Cdf863E5f3cFeB8aA4d3', 'V9_GAME_LOCK_V7_ADDR'),
+  V9_LEGACY_GAME_LOCK_V7_ADDR: process.env.FTS_V9_LEGACY_GAME_LOCK || cfgStr(userCfg.V9_LEGACY_GAME_LOCK_V7_ADDR, '0x8f25C66c047E76b3567B917dA0Dad5B6a512073B', 'V9_LEGACY_GAME_LOCK_V7_ADDR'),
+  FSTAR_POSITION_VAULT_ADDR: process.env.FTS_FSTAR_POSITION_VAULT || cfgStr(userCfg.FSTAR_POSITION_VAULT_ADDR, '0x747988547359E82e1D4F4c1800625f52F1bFa999', 'FSTAR_POSITION_VAULT_ADDR'),
+  FSTAR_MINING_VAULT_ADDR: process.env.FTS_FSTAR_MINING_VAULT || cfgStr(userCfg.FSTAR_MINING_VAULT_ADDR, '0x1690449c616d6cB66dbcA558553551d020572A4b', 'FSTAR_MINING_VAULT_ADDR'),
+  V9_PAIR_ADDR: process.env.FTS_V9_PAIR || cfgStr(userCfg.V9_PAIR_ADDR, '0x8f5bEC297be70136fCfff412150e0f8ADe8e4Bf3', 'V9_PAIR_ADDR'),
+  FSTAR_PAIR_ADDR: process.env.FTS_FSTAR_PAIR || cfgStr(userCfg.FSTAR_PAIR_ADDR, '0x15aec9d0803be8205585B072E2cE5026730753D8', 'FSTAR_PAIR_ADDR'),
+  MINER_TRACK: cfgBool(process.env.FTS_MINER_TRACK ?? userCfg.MINER_TRACK, true, 'MINER_TRACK'),
+  MINER_SCAN_MS: cfgNum(process.env.FTS_MINER_SCAN_MS ?? userCfg.MINER_SCAN_MS, 900000, 'MINER_SCAN_MS'),
+  MINER_SCAN_CONCURRENCY: cfgNum(process.env.FTS_MINER_SCAN_CONCURRENCY ?? userCfg.MINER_SCAN_CONCURRENCY, 4, 'MINER_SCAN_CONCURRENCY'),
+  MINER_RELEASE_DAYS: cfgNum(process.env.FTS_MINER_RELEASE_DAYS ?? userCfg.MINER_RELEASE_DAYS, 100, 'MINER_RELEASE_DAYS'),
+  MINER_WITHDRAW_SLIPPAGE_BPS: cfgNum(process.env.FTS_MINER_WITHDRAW_SLIPPAGE_BPS ?? userCfg.MINER_WITHDRAW_SLIPPAGE_BPS, 200, 'MINER_WITHDRAW_SLIPPAGE_BPS')
 };
 
 // ---------------- 配置自检 ----------------
@@ -7282,6 +8037,29 @@ function validateCfg() {
   if (!Number.isFinite(CFG.WALLET_FUND_BNB) || CFG.WALLET_FUND_BNB < 0) CFG.WALLET_FUND_BNB = 0.005;
   if (!Number.isFinite(CFG.WALLET_FUND_USDT) || CFG.WALLET_FUND_USDT < 0) CFG.WALLET_FUND_USDT = 10;
   if (!Number.isFinite(CFG.GAS_SPIKE_FACTOR) || CFG.GAS_SPIKE_FACTOR < 1.5) CFG.GAS_SPIKE_FACTOR = 5;
+  // ---- v1.14.0 (1.txt) 边界 ----
+  if (!Number.isFinite(CFG.WALLET_RESERVE_COUNT) || CFG.WALLET_RESERVE_COUNT < 0) CFG.WALLET_RESERVE_COUNT = 0;
+  CFG.WALLET_RESERVE_COUNT = Math.min(5000, Math.floor(CFG.WALLET_RESERVE_COUNT));
+  if (!Number.isFinite(CFG.WALLET_DAILY_LIMIT_TTL_MS) || CFG.WALLET_DAILY_LIMIT_TTL_MS < 0) CFG.WALLET_DAILY_LIMIT_TTL_MS = 0;
+  if (!Number.isFinite(CFG.WALLET_CLEANUP_MS) || CFG.WALLET_CLEANUP_MS < 5000) CFG.WALLET_CLEANUP_MS = 60000;
+  if (!Number.isFinite(CFG.WALLET_CLEANUP_INITIAL_DELAY_MS) || CFG.WALLET_CLEANUP_INITIAL_DELAY_MS < 0) CFG.WALLET_CLEANUP_INITIAL_DELAY_MS = 60000;
+  if (!Number.isFinite(CFG.SWEEP_RETRY_MS) || CFG.SWEEP_RETRY_MS < 1000) CFG.SWEEP_RETRY_MS = 60000;
+  if (!Number.isFinite(CFG.TRANSFER_BUSY_TIMEOUT_MS) || CFG.TRANSFER_BUSY_TIMEOUT_MS < 5000) CFG.TRANSFER_BUSY_TIMEOUT_MS = 120000;
+  if (!['auto', 'same', 'switch', 'vpn'].includes(CFG.IP_ROTATE_MODE)) { p.push(`IP_ROTATE_MODE 只能是 auto/same/switch/vpn，当前 "${CFG.IP_ROTATE_MODE}"，已改为 auto`); CFG.IP_ROTATE_MODE = 'auto'; }
+  if (!Number.isFinite(CFG.IP_ROTATE_TIMEOUT_MS) || CFG.IP_ROTATE_TIMEOUT_MS < 500) CFG.IP_ROTATE_TIMEOUT_MS = 8000;
+  if (!Number.isFinite(CFG.IP_ROTATE_DELAY_MS) || CFG.IP_ROTATE_DELAY_MS < 0) CFG.IP_ROTATE_DELAY_MS = 1500;
+  if (!Number.isFinite(CFG.IP_ROTATE_MIN_INTERVAL_MS) || CFG.IP_ROTATE_MIN_INTERVAL_MS < 0) CFG.IP_ROTATE_MIN_INTERVAL_MS = 30000;
+  if (!Number.isFinite(CFG.IP_ROTATE_MAX_ATTEMPTS) || CFG.IP_ROTATE_MAX_ATTEMPTS < 1) CFG.IP_ROTATE_MAX_ATTEMPTS = 2;
+  CFG.IP_ROTATE_MAX_ATTEMPTS = Math.min(10, Math.floor(CFG.IP_ROTATE_MAX_ATTEMPTS));
+  if (!Number.isFinite(CFG.VPN_ROTATE_TIMEOUT_MS) || CFG.VPN_ROTATE_TIMEOUT_MS < 1000) CFG.VPN_ROTATE_TIMEOUT_MS = 30000;
+  if (!Number.isFinite(CFG.MINER_SCAN_MS) || CFG.MINER_SCAN_MS < 10000) CFG.MINER_SCAN_MS = 900000;
+  if (!Number.isFinite(CFG.MINER_SCAN_CONCURRENCY) || CFG.MINER_SCAN_CONCURRENCY < 1) CFG.MINER_SCAN_CONCURRENCY = 4;
+  CFG.MINER_SCAN_CONCURRENCY = Math.min(32, Math.floor(CFG.MINER_SCAN_CONCURRENCY));
+  if (!Number.isFinite(CFG.MINER_RELEASE_DAYS) || CFG.MINER_RELEASE_DAYS < 1) CFG.MINER_RELEASE_DAYS = 100;
+  if (!Number.isFinite(CFG.MINER_WITHDRAW_SLIPPAGE_BPS) || CFG.MINER_WITHDRAW_SLIPPAGE_BPS < 0 || CFG.MINER_WITHDRAW_SLIPPAGE_BPS > 5000) CFG.MINER_WITHDRAW_SLIPPAGE_BPS = 200;
+  for (const k of ['V9_POSITION_VAULT_ADDR', 'V9_GAME_LOCK_V7_ADDR', 'V9_LEGACY_GAME_LOCK_V7_ADDR', 'FSTAR_POSITION_VAULT_ADDR', 'FSTAR_MINING_VAULT_ADDR', 'V9_PAIR_ADDR', 'FSTAR_PAIR_ADDR']) {
+    if (!/^0x[a-fA-F0-9]{40}$/.test(String(CFG[k] || ''))) { p.push(`${k} 地址格式无效，已忽略该矿机/交易对数据源`); }
+  }
   return p.concat(cfgProblems);
 }
 
@@ -7546,6 +8324,48 @@ const USDT_ABI = [
   'function balanceOf(address account) view returns (uint256)',
   'function decimals() view returns (uint8)',
   'function symbol() view returns (string)'
+];
+// ---- v1.14.0 (1.txt #6): 矿机仓位/撤仓 ABI (2026-12-26 官网 bundle 核对) ----
+// V9 新版仓位金库: 矿机以 LP 仓位表示，withdrawPosition 可提前撤仓(带滑点保护 minUsdt/minFts)
+const V9_POSITION_VAULT_ABI = [
+  'function activePositionCount(address) view returns (uint256)',
+  'function activePositionIdsOf(address, uint256) view returns (uint256)',
+  'function positionIdsOf(address, uint256) view returns (uint256)',
+  'function positions(uint256) view returns (address account, uint256 lpAmount, uint256 initialUsdtLeg, uint256 initialFtsLeg, uint256 quotaUsd, uint256 releasedUsd, uint256 startDay, uint256 claimedDays, bool machineDone, bool lockActive, uint8 source, address offeredTo, uint256 transferCount)',
+  'function pendingPosition(uint256) view returns (uint256)',
+  'function claimPosition(uint256)',
+  'function claimAllPositions()',
+  'function withdrawPosition(uint256 id, uint256 minUsdt, uint256 minFts)'
+];
+// FStar 子币仓位金库: 同样用 LP 仓位表示矿机，withdrawPosition 提前撤仓(minFtsOut/minFstarOut)
+const FSTAR_POSITION_VAULT_ABI = [
+  'function activePositionCount(address) view returns (uint256)',
+  'function userPositionIds(address, uint256) view returns (uint256)',
+  'function positions(uint256) view returns (uint256 id, address owner, uint256 room, uint256 lpAmount, uint256 initialFtsLeg, uint256 initialFstarLeg, uint256 totalQuotaUsd, uint256 releasedUsd, uint256 totalClaimedFstar, uint256 startDay, uint256 claimedDays, bool machineDone, bool lockActive)',
+  'function pendingPositionReward(uint256) view returns (uint256 pendingUsd, uint256 estimatedFstar, uint256 claimableDaysCount)',
+  'function claimPosition(uint256)',
+  'function claimAllPositions()',
+  'function withdrawPosition(uint256 id, uint256 minFtsOut, uint256 minFstarOut)'
+];
+// V9 老版游戏锁仓(母币矿机的旧形态)
+const GAME_LOCK_V7_ABI = [
+  'function gameLockOf(address) view returns (uint256 lpAmount, uint256 usdtLeg, uint256 ftsLeg, bool active)',
+  'function withdrawGameLP()'
+];
+// FStar 矿机金库(可选数据源: 若地址有合约代码则尝试读取 active 机器)
+const FSTAR_MINING_VAULT_ABI = [
+  'function machineOf(address) view returns (uint256 quotaUsd, uint256 releasedUsd, uint256 startDay, uint256 claimedDays, bool active)',
+  'function pendingOf(address) view returns (uint256)'
+];
+// DEX Pair (撤仓 minOut 计算需要 totalSupply/reserves/token0/token1)
+const MINER_PAIR_ABI = [
+  'function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)',
+  'function token0() view returns (address)',
+  'function token1() view returns (address)',
+  'function totalSupply() view returns (uint256)'
+];
+const MINING_V8_MACHINE_ABI = [
+  'function machineOf(address) view returns ((uint256 quotaUsd, uint256 releasedUsd, uint256 startDay, uint256 claimedDays, bool done)[] list, bool isActive)'
 ];
 
 // ---------------- 并发闸门 ----------------
@@ -7922,6 +8742,13 @@ const OPS = {
   alertLastMsg: '',
   rr: 0,
   pkByAddr: new Map(), // address(lower) -> privateKey（归集/新钱包用，绝不落日志）
+  transferBusy: new Map(), // address(lower) -> {kind:'fund'|'sweep', at} 转入/转出互斥锁(v1.14.0)
+  ipRotating: new Set(),   // 正在换 IP 的代理 id(v1.14.0)
+  ipTracker: null,         // IpRotationTracker(v1.14.0)
+  lastRotation: null,      // 最近一次换 IP 结果(审计/告警)
+  cleanupRunning: false,
+  minerScanRunning: false,
+  reserveEnsuring: false,
   inited: false,
 };
 
@@ -7947,6 +8774,9 @@ function opsInit() {
   OPS.inited = true;
   OPS.silent = new V9OPS.SilentFailureTracker({ threshold: CFG.SILENT_FAIL_THRESHOLD, cooldownMs: CFG.SILENT_FAIL_COOLDOWN_MS });
   OPS.gas = new V9OPS.GasLedger();
+  if (typeof V9OPS.IpRotationTracker === 'function') {
+    OPS.ipTracker = new V9OPS.IpRotationTracker({ minIntervalMs: CFG.IP_ROTATE_MIN_INTERVAL_MS, maxAttempts: CFG.IP_ROTATE_MAX_ATTEMPTS });
+  }
   loadGasStats();
   if (Array.isArray(CFG.PROXY_POOL) && CFG.PROXY_POOL.length) {
     OPS.pool = new V9OPS.ProxyPool({
@@ -7975,12 +8805,1094 @@ function opsInit() {
       windowMs: CFG.PROXY_ATTRIBUTION_WINDOW_MS, minWalletsForIpBan: CFG.PROXY_BAN_MIN_WALLETS,
       minProxiesForWalletBan: CFG.PROXY_WALLET_BAN_PROXIES,
     });
+    info('SYS', `[代理调度] 速度优化: 体检延迟写入代理池 + 亲和调度按最低延迟优先(同延迟再均衡钱包数) + 同区最快 RPC 节点(rpcFor) + 钱包→代理粘性绑定`);
   }
 }
 
 function proxyLabelOf(proxyId) {
   const p = OPS.pool && OPS.pool.get(proxyId);
   return p ? p.label : String(proxyId || '-');
+}
+
+// ================= v1.14.0 (1.txt): 每日限制标记 / 储备钱包 / 安全删除 / 转入转出互斥 / 换 IP / 矿机扫描与撤仓 =================
+const V14_CST_MS = 8 * 3600 * 1000;
+function nextCstMidnightMs(ms = Date.now()) {
+  const n = Number(ms) || Date.now();
+  const dayStart = Math.floor((n + V14_CST_MS) / 86400000) * 86400000 - V14_CST_MS;
+  return dayStart + 86400000;
+}
+function isReserveWalletRecord(w) {
+  if (V9OPS && typeof V9OPS.isReserveRecord === 'function') return V9OPS.isReserveRecord(w);
+  const st = String((w && w.STATUS) || '').toLowerCase();
+  if (!(w && (w.ROLE === 'game' || w.MANAGED === true || w.ORIGIN === 'auto-created' || w.ORIGIN === 'reserve'))) return false;
+  return w.RESERVE === true || st === 'reserve' || (w.ENABLED === false && w.ORIGIN === 'reserve');
+}
+function parseDailyLimitedScopes(rec) {
+  const out = new Set();
+  for (const s of String((rec && rec.DAILY_LIMITED_SCOPE) || '').split(',')) {
+    const v = s.trim().toLowerCase();
+    if (v === 'v9' || v === 'fstar' || v === 'all') out.add(v);
+  }
+  return out;
+}
+/** 钱包当前是否处于"官方每日限制"标记中(只标记当天, 次日 UTC+8 00:00 自动取消)。 */
+function isWalletDailyLimited(inst, scope = 'v9') {
+  if (!inst || !inst.dailyLimited) return false;
+  const dl = inst.dailyLimited;
+  if (dl.until && Date.now() >= dl.until) return false;
+  if (!dl.scopes || typeof dl.scopes.has !== 'function') return true;
+  return dl.scopes.has('all') || dl.scopes.has(scope);
+}
+/**
+ * 达到官方每日限制 → 把钱包标记为不可用(daily_limited)，只标记一天：
+ * 记录 DAILY_LIMITED_DAY(UTC+8)/DAILY_LIMITED_UNTIL(次日 00:00 UTC+8)/原因/时间；
+ * 不删除记录/私钥，次日由 clearExpiredDailyLimits 自动取消。
+ */
+function markWalletDailyLimited(inst, { scope = 'v9', reason = '', nowMs = Date.now() } = {}) {
+  if (!CFG.WALLET_DAILY_LIMIT_MARK) return false;
+  if (!inst || !inst.conf) return false;
+  const now = Number(nowMs) || Date.now();
+  const curStatus = String(inst.conf.STATUS || 'active').toLowerCase();
+  if (curStatus === 'quarantined' || curStatus === 'reserve' || curStatus === 'deleted' || inst.quarantined || inst.retired) return false;
+  if (isReserveWalletRecord(inst.conf)) return false;
+  const keepScopes = inst.dailyLimited && inst.dailyLimited.until > now ? Array.from(inst.dailyLimited.scopes || []) : [];
+  if (keepScopes.length && (keepScopes.includes('all') || keepScopes.includes(String(scope).toLowerCase()))) return false; // 已标记，不重复刷日志/写盘
+  const ttlMs = Math.max(0, Number(CFG.WALLET_DAILY_LIMIT_TTL_MS) || 0);
+  const prevStatus = (inst.conf.DAILY_LIMITED_PREV_STATUS && String(inst.conf.STATUS || '').toLowerCase() === 'daily_limited') ? inst.conf.DAILY_LIMITED_PREV_STATUS : (curStatus === 'daily_limited' ? 'active' : (inst.conf.STATUS || 'active'));
+  const untilMs = ttlMs > 0 ? now + ttlMs : nextCstMidnightMs(now);
+  const newScopes = new Set(keepScopes);
+  const sc = String(scope || 'all').toLowerCase();
+  if (sc === 'all') { newScopes.clear(); newScopes.add('all'); } else if (!newScopes.has('all')) newScopes.add(sc);
+  const day = cstDayKey(now);
+  const patch = {
+    STATUS: 'daily_limited', DAILY_LIMITED: true,
+    DAILY_LIMITED_SCOPE: Array.from(newScopes).join(','),
+    DAILY_LIMITED_DAY: day,
+    DAILY_LIMITED_UNTIL: new Date(untilMs).toISOString(),
+    DAILY_LIMITED_REASON: String(reason || 'official-daily-limit').slice(0, 200),
+    DAILY_LIMITED_AT: new Date(now).toISOString(),
+    DAILY_LIMITED_PREV_STATUS: prevStatus || 'active',
+  };
+  Object.assign(inst.conf, patch);
+  inst.dailyLimited = { scopes: newScopes, until: untilMs, day, reason: patch.DAILY_LIMITED_REASON };
+  markWalletRecord(inst.address, patch);
+  info(inst.address, `[每日限制] 达到官方每日限制(${patch.DAILY_LIMITED_SCOPE}) → 钱包标记为不可用 STATUS=daily_limited，仅标记一天(至 ${patch.DAILY_LIMITED_UNTIL} UTC+8 次日自动取消): ${patch.DAILY_LIMITED_REASON}`);
+  return true;
+}
+/** 次日(UTC+8 00:00 后)自动取消到期的每日限制标记，恢复钱包可用。 */
+function clearExpiredDailyLimits({ trigger = 'schedule', nowMs = Date.now() } = {}) {
+  let r;
+  try { r = readWalletsPlain(); } catch (e) { return { cleared: 0 }; }
+  if (!r.exists) return { cleared: 0 };
+  const all = r.plain.wallets || [];
+  let cleared = 0;
+  for (const rec of all) {
+    if (!rec) continue;
+    const st = String(rec.STATUS || '').toLowerCase();
+    const marked = rec.DAILY_LIMITED === true || st === 'daily_limited' || !!rec.DAILY_LIMITED_UNTIL || !!rec.DAILY_LIMITED_DAY;
+    if (!marked) continue;
+    const untilMs = Date.parse(String(rec.DAILY_LIMITED_UNTIL || ''));
+    let expired;
+    if (Number.isFinite(untilMs)) expired = nowMs >= untilMs;
+    else if (rec.DAILY_LIMITED_DAY) expired = String(rec.DAILY_LIMITED_DAY) !== cstDayKey(nowMs);
+    else expired = false;
+    if (!expired) continue;
+    const prev = String(rec.DAILY_LIMITED_PREV_STATUS || '').toLowerCase();
+    let restored = (prev && !['daily_limited', 'quarantined', 'reserve', 'deleted', 'retired'].includes(prev)) ? rec.DAILY_LIMITED_PREV_STATUS : 'active';
+    if (st === 'swept' || st === 'empty') restored = rec.STATUS;
+    if (st === 'quarantined') restored = 'quarantined';
+    const oldAt = rec.DAILY_LIMITED_AT || null;
+    const oldReason = rec.DAILY_LIMITED_REASON || null;
+    rec.STATUS = restored;
+    delete rec.DAILY_LIMITED; delete rec.DAILY_LIMITED_SCOPE; delete rec.DAILY_LIMITED_DAY;
+    delete rec.DAILY_LIMITED_UNTIL; delete rec.DAILY_LIMITED_REASON; delete rec.DAILY_LIMITED_AT; delete rec.DAILY_LIMITED_PREV_STATUS;
+    rec.DAILY_LIMIT_LAST_MARK_AT = oldAt;
+    rec.DAILY_LIMIT_LAST_REASON = oldReason;
+    rec.DAILY_LIMIT_CLEARED_AT = new Date(nowMs).toISOString();
+    cleared++;
+    const inst = instances.find(i => i && i.address && i.address.toLowerCase() === String(rec.ADDRESS || '').toLowerCase());
+    if (inst) { inst.dailyLimited = null; if (inst.conf) { Object.assign(inst.conf, rec); } }
+    const addrOut = /^0x[a-fA-F0-9]{40}$/.test(String(rec.ADDRESS || '')) ? rec.ADDRESS : String(rec.ADDRESS || '');
+    info(addrOut, `[每日限制] 每日限制标记已到期(次日 UTC+8) → 自动取消，钱包恢复可用(STATUS=${restored}; 原因=${oldReason || '-'})`);
+  }
+  if (cleared) { try { writeWalletsPlain({ wallets: all }, { quiet: true }); } catch (e) { warnOnce('SYS', '[每日限制] 写回 wallets.json 失败: ' + formatError(e).slice(0, 100), 60000); } }
+  if (cleared) ok('SYS', `[每日限制] 触发=${trigger}: 已自动取消 ${cleared} 个到期钱包的每日限制标记(只标记一天，次日恢复)`);
+  return { cleared };
+}
+
+// ---- v1.14.0 #4: 转入/转出互斥锁 + 记录时间 ----
+function transferLockHeld(address) {
+  const k = String(address || '').toLowerCase();
+  const e = OPS.transferBusy.get(k);
+  if (!e) return null;
+  if (Date.now() - e.at > Math.max(5000, Number(CFG.TRANSFER_BUSY_TIMEOUT_MS) || 120000)) { OPS.transferBusy.delete(k); return null; }
+  return e;
+}
+async function withTransferLock(address, kind, fn) {
+  const k = String(address || '').toLowerCase();
+  const cur = transferLockHeld(k);
+  if (cur) return { busy: true, heldBy: cur.kind };
+  const entry = { kind, at: Date.now() };
+  OPS.transferBusy.set(k, entry);
+  try { return await fn(); }
+  finally { if (OPS.transferBusy.get(k) === entry) OPS.transferBusy.delete(k); }
+}
+/** 空闲窗口: 没有正在抢单/在途交易/后台确认，且不在抢位窗口内 → 适合补做隔日转出(不与转入冲突)。 */
+function isIdleForTransfer() {
+  if (instances.some(i => i && (i.busy || (i.inflight || 0) > 0 || (i.unconfirmed || 0) > 0))) return false;
+  const rooms = sharedCache && sharedCache.rooms;
+  if (rooms) {
+    const need = Math.max(1, Number(CFG.SNIPE_MIN_COUNT) - Number(CFG.UPDATE_IDLE_MARGIN));
+    for (const k of Object.keys(rooms)) {
+      const st = rooms[k];
+      if (st && st.enabled && st.state === 0 && st.count >= need) return false;
+    }
+  }
+  return true;
+}
+/** 找出"第一天没有转出 / 上次转出失败"的游戏钱包 → 第二天空闲时补转出。 */
+function findOverdueSweepRecord(w, nowMs = Date.now()) {
+  if (!w || !isGameWalletRecord(w) || isReserveWalletRecord(w) || w.PROTECTED === true) return false;
+  if (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main') return false;
+  const st = String(w.STATUS || '').toLowerCase();
+  if (st === 'quarantined' || st === 'reserve') return false;
+  const today = cstDayKey(nowMs);
+  if (w.PENDING_SWEEP === true || st === 'pending_sweep') {
+    const failAt = Date.parse(w.SWEEP_FAILED_AT || w.PENDING_SWEEP_SINCE || '') || 0;
+    if (failAt && cstDayKey(failAt) >= today && (nowMs - failAt) < Math.max(1000, Number(CFG.SWEEP_RETRY_MS) || 60000)) return false;
+    return true;
+  }
+  if (st === 'swept' || st === 'empty') return false;
+  const fundedAt = Date.parse(w.LAST_FUNDED_AT || w.REACTIVATED_AT || w.CREATED_AT || '') || 0;
+  if (!fundedAt) return false;
+  const fundedDay = cstDayKey(fundedAt);
+  if (!fundedDay || fundedDay >= today) return false;
+  const sweptAt = Date.parse(w.SWEPT_AT || '') || 0;
+  if (sweptAt && sweptAt >= fundedAt) return false;
+  return true;
+}
+function findOverdueSweepWallets(all, nowMs = Date.now()) {
+  const out = [];
+  for (const w of all || []) if (findOverdueSweepRecord(w, nowMs)) out.push(ethers.getAddress(String(w.ADDRESS).toLowerCase()));
+  return out;
+}
+async function retryOverdueSweeps({ trigger = 'idle' } = {}) {
+  if (!CFG.SWEEP_ENABLED || !CFG.SWEEP_IDLE_RETRY || DRY_RUN) return { swept: 0, skipped: 'disabled' };
+  if (OPS.overdueSweepRunning) return { swept: 0, skipped: 'running' };
+  let plain;
+  try { plain = readWalletsPlain().plain; } catch (e) { return { swept: 0, error: 'wallets-unreadable' }; }
+  const addrs = findOverdueSweepWallets(plain.wallets || [], Date.now());
+  if (!addrs.length) return { swept: 0 };
+  if (!isIdleForTransfer()) return { swept: 0, pending: addrs.length, skipped: 'busy' };
+  OPS.overdueSweepRunning = true;
+  try {
+    info('SYS', `[归集] 触发=${trigger}: 发现未按时转出的游戏钱包 ${addrs.length} 个(第一天未转出/上次失败待重试) → 当前空闲，立即补做转出(先转出、后注资，转入/转出互斥不冲突): ${addrs.slice(0, 6).join(', ')}${addrs.length > 6 ? ' …' : ''}`);
+    const out = await sweepAllWallets({ trigger: 'overdue-idle', only: addrs });
+    return { swept: (out.results || []).filter(r => r.ok).length, pending: addrs.length, ok: !!out.ok };
+  } finally { OPS.overdueSweepRunning = false; }
+}
+
+// ---- v1.14.0 #5: IP 被封 → 立即换 IP (同代理换 / 切换代理 / VPN) ----
+const V14_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+async function httpFetchText(url, { method = 'GET', timeoutMs = 8000, headers = {} } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) { } }, Math.max(200, Number(timeoutMs) || 8000));
+  try {
+    const res = await fetch(url, { method, signal: ctrl.signal, headers: Object.assign({ 'user-agent': V14_UA, accept: '*/*' }, headers) });
+    const text = await res.text().catch(() => '');
+    return { ok: res.ok, status: res.status, text };
+  } finally { clearTimeout(timer); }
+}
+async function probeExitIpViaProxy(proxy) {
+  if (!proxy || !V9OPS || typeof V9OPS.requestViaProxy !== 'function' || typeof V9OPS.parseExitIpResponse !== 'function') return { ok: false, error: 'ops-missing' };
+  try {
+    const r = await V9OPS.requestViaProxy({
+      proxyUrl: proxy.url, url: CFG.IP_ROTATE_CHECK_URL, method: 'GET',
+      timeoutMs: CFG.IP_ROTATE_TIMEOUT_MS, headers: { 'user-agent': V14_UA, accept: 'application/json,text/plain,*/*' }
+    });
+    if (!r || (r.status && r.status >= 400)) return { ok: false, error: 'http-' + (r && r.status) };
+    const ip = V9OPS.parseExitIpResponse(r.text);
+    return ip ? { ok: true, ip } : { ok: false, error: 'exit-ip-unparsed' };
+  } catch (e) { return { ok: false, error: formatError(e).slice(0, 120) }; }
+}
+async function probeDirectExitIp() {
+  if (!V9OPS || typeof V9OPS.parseExitIpResponse !== 'function') return { ok: false, error: 'ops-missing' };
+  try {
+    const r = await httpFetchText(CFG.IP_ROTATE_CHECK_URL, { timeoutMs: CFG.IP_ROTATE_TIMEOUT_MS, headers: { accept: 'application/json,text/plain,*/*' } });
+    if (!r.ok) return { ok: false, error: 'http-' + r.status };
+    const ip = V9OPS.parseExitIpResponse(r.text);
+    return ip ? { ok: true, ip } : { ok: false, error: 'exit-ip-unparsed' };
+  } catch (e) { return { ok: false, error: formatError(e).slice(0, 120) }; }
+}
+/** 同代理换 IP: 调供应商 rotateUrl(不打印该 URL，防泄漏 token) → 等生效 → 经该代理探测出口 IP 变化 → 解除封禁恢复使用。 */
+async function rotateProxyExitIp(p, { reason = 'ip-ban' } = {}) {
+  if (!p || !p.rotateUrl) return { ok: false, error: 'no-rotate-url' };
+  const key = 'proxy:' + p.id;
+  const tracker = OPS.ipTracker;
+  let prev = p.exitIp || null;
+  if (!prev) { const pr = await probeExitIpViaProxy(p); if (pr.ok) { prev = pr.ip; OPS.pool.setExitIp(p.id, prev); } }
+  if (tracker) tracker.begin(key, { action: 'same-proxy', reason, prevIp: prev });
+  let rot;
+  try { rot = await httpFetchText(p.rotateUrl, { method: 'GET', timeoutMs: CFG.IP_ROTATE_TIMEOUT_MS }); }
+  catch (e) { rot = { ok: false, error: formatError(e).slice(0, 120) }; }
+  if (!rot.ok) {
+    if (tracker) tracker.finish(key, { ok: false, detail: rot.error || 'rotate-request-failed' });
+    return { ok: false, error: rot.error || 'rotate-request-failed' };
+  }
+  await sleep(Math.max(0, Number(p.rotateDelayMs !== null && p.rotateDelayMs !== undefined ? p.rotateDelayMs : CFG.IP_ROTATE_DELAY_MS) || 0));
+  let next = null, lastErr = 'exit-ip-unknown';
+  for (let i = 0; i < 3; i++) {
+    const pr = await probeExitIpViaProxy(p);
+    if (pr.ok) { next = pr.ip; break; }
+    lastErr = pr.error || 'probe-failed';
+    await sleep(600 + i * 600);
+  }
+  if (!next) {
+    if (CFG.IP_ROTATE_VERIFY === false) {
+      OPS.pool.markRotated(p.id, { exitIp: null });
+      if (tracker) tracker.finish(key, { ok: true, detail: 'rotated-unverified' });
+      ok('SYS', `[换IP] 同代理换 IP: 代理 ${p.label} 已调用换 IP 接口并解除封禁(未校验出口 IP；原因=${reason})`);
+      return { ok: true, exitIp: null, prevIp: prev, verified: false };
+    }
+    if (tracker) tracker.finish(key, { ok: false, detail: lastErr });
+    return { ok: false, error: lastErr };
+  }
+  if (CFG.IP_ROTATE_VERIFY !== false && prev && next === prev) {
+    if (tracker) tracker.finish(key, { ok: false, detail: 'exit-ip-unchanged' });
+    return { ok: false, error: 'exit-ip-unchanged', exitIp: next, prevIp: prev };
+  }
+  OPS.pool.markRotated(p.id, { exitIp: next });
+  if (tracker) tracker.finish(key, { ok: true, newIp: next });
+  OPS.lastRotation = { at: Date.now(), action: 'same-proxy', proxyId: p.id, label: p.label, prevIp: prev, exitIp: next, reason };
+  ok('SYS', `[换IP] 同代理换 IP 成功: 代理 ${p.label} 出口 IP ${prev || '?'} → ${next}；已解除封禁并立即恢复使用 (原因=${reason})`);
+  return { ok: true, exitIp: next, prevIp: prev, verified: true };
+}
+function runVpnRotateCommand() {
+  const cmd = String(CFG.VPN_ROTATE_COMMAND || '').trim();
+  if (!cmd) return Promise.resolve({ ok: false, error: 'no-vpn-command' });
+  return new Promise(resolve => {
+    try {
+      exec(cmd, { timeout: Math.max(1000, Number(CFG.VPN_ROTATE_TIMEOUT_MS) || 30000), windowsHide: true, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
+        if (err) resolve({ ok: false, error: String(err.message || err).slice(0, 160) });
+        else resolve({ ok: true, output: String(stdout || '').slice(0, 160), stderr: String(stderr || '').slice(0, 160) });
+      });
+    } catch (e) { resolve({ ok: false, error: formatError(e).slice(0, 160) }); }
+  });
+}
+/** VPN/本机换 IP: 执行 VPN_ROTATE_COMMAND 重拨 → 校验本机出口 IP 变化 → 恢复使用。 */
+async function rotateLocalVpnIp({ reason = 'ip-ban' } = {}) {
+  if (!String(CFG.VPN_ROTATE_COMMAND || '').trim()) return { ok: false, error: 'no-vpn-command' };
+  const key = 'vpn:local';
+  const tracker = OPS.ipTracker;
+  let prev = null;
+  const p0 = await probeDirectExitIp();
+  if (p0.ok) prev = p0.ip;
+  if (tracker) tracker.begin(key, { action: 'vpn', reason, prevIp: prev });
+  warn('SYS', `[换IP] 执行 VPN/本机重拨换 IP 命令 (原因=${reason}; 命令仅本地执行，不落日志)...`);
+  const r = await runVpnRotateCommand();
+  if (!r.ok) {
+    if (tracker) tracker.finish(key, { ok: false, detail: r.error || 'vpn-command-failed' });
+    return { ok: false, error: r.error || 'vpn-command-failed' };
+  }
+  await sleep(Math.max(0, Number(CFG.IP_ROTATE_DELAY_MS) || 0));
+  let next = null, lastErr = 'exit-ip-unknown';
+  for (let i = 0; i < 3; i++) {
+    const pr = await probeDirectExitIp();
+    if (pr.ok) { next = pr.ip; break; }
+    lastErr = pr.error || 'probe-failed';
+    await sleep(700 + i * 600);
+  }
+  if (!next) {
+    if (CFG.IP_ROTATE_VERIFY === false) {
+      if (tracker) tracker.finish(key, { ok: true, detail: 'rotated-unverified' });
+      info('SYS', `[换IP] VPN 换 IP 命令已执行(未校验出口 IP；原因=${reason})`);
+      return { ok: true, exitIp: null, prevIp: prev, verified: false };
+    }
+    if (tracker) tracker.finish(key, { ok: false, detail: lastErr });
+    return { ok: false, error: lastErr };
+  }
+  if (CFG.IP_ROTATE_VERIFY !== false && prev && next === prev) {
+    if (tracker) tracker.finish(key, { ok: false, detail: 'exit-ip-unchanged' });
+    return { ok: false, error: 'exit-ip-unchanged', exitIp: next, prevIp: prev };
+  }
+  if (tracker) tracker.finish(key, { ok: true, newIp: next });
+  OPS.lastRotation = { at: Date.now(), action: 'vpn', prevIp: prev, exitIp: next, reason };
+  ok('SYS', `[换IP] VPN 换 IP 成功: 本机出口 IP ${prev || '?'} → ${next}；立即恢复使用 (原因=${reason})`);
+  return { ok: true, exitIp: next, prevIp: prev, verified: true };
+}
+/**
+ * IP 被封处理入口: 立即按 IP_ROTATE_MODE 换 IP (auto: 同代理换 IP → 切换代理 → VPN 重拨 → 放弃并保持停用)。
+ * 代理在调用前已 markBanned(绝不再用被封 IP)；同代理/VPN 成功后立即 unban 恢复使用。
+ */
+async function handleIpBan(proxyId, { reason = 'ip-ban' } = {}) {
+  if (!CFG.IP_ROTATE_ENABLED || !OPS.pool || !V9OPS || typeof V9OPS.planIpRotation !== 'function') return { ok: false, skipped: 'disabled' };
+  const p = OPS.pool.get(proxyId);
+  if (!p) return { ok: false, skipped: 'no-proxy' };
+  if (OPS.ipRotating.has(proxyId)) return { ok: false, skipped: 'in-progress' };
+  OPS.ipRotating.add(proxyId);
+  try {
+    info('SYS', `[换IP] 检测到 IP 被封(代理 ${p.label}; 原因=${reason}) → 立即按策略换 IP(模式=${CFG.IP_ROTATE_MODE})`);
+    const maxAttempts = Math.max(1, Number(CFG.IP_ROTATE_MAX_ATTEMPTS) || 2);
+    const hasVpn = !!String(CFG.VPN_ROTATE_COMMAND || '').trim();
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const others = OPS.pool.usableIds().filter(id => id !== proxyId);
+      const plan = V9OPS.planIpRotation({
+        proxy: p, mode: CFG.IP_ROTATE_MODE, hasVpnCommand: hasVpn, hasOtherProxy: others.length > 0,
+        attempt, maxAttempts, now: Date.now(),
+        lastSameRotateAt: OPS.ipTracker ? OPS.ipTracker.lastSameRotateAt('proxy:' + p.id) : 0,
+        minIntervalMs: CFG.IP_ROTATE_MIN_INTERVAL_MS,
+      });
+      if (!plan || plan.action === 'give-up') { lastErr = plan ? plan.reason : 'no-plan'; break; }
+      if (plan.action === 'same-proxy') {
+        const r = await rotateProxyExitIp(p, { reason });
+        if (r.ok) return { ok: true, action: 'same-proxy', exitIp: r.exitIp, prevIp: r.prevIp };
+        lastErr = r.error || 'same-proxy-failed';
+        warn('SYS', `[换IP] 同代理换 IP 未成功(${lastErr}) → 按策略尝试切换代理/VPN (第 ${attempt}/${maxAttempts} 次)`);
+        continue;
+      }
+      if (plan.action === 'switch-proxy') {
+        info('SYS', `[换IP] 切换代理: 代理 ${p.label} 保持停用(不再使用被封 IP)；受影响钱包切换到其它可用代理(${others.length} 个可用) → ${others.slice(0, 3).map(id => proxyLabelOf(id)).join(', ')}`);
+        OPS.lastRotation = { at: Date.now(), action: 'switch-proxy', proxyId: p.id, label: p.label, reason };
+        return { ok: true, action: 'switch-proxy' };
+      }
+      if (plan.action === 'vpn') {
+        const r = await rotateLocalVpnIp({ reason });
+        if (r.ok) { OPS.pool.unban(proxyId); return { ok: true, action: 'vpn', exitIp: r.exitIp }; }
+        lastErr = r.error || 'vpn-failed';
+        warn('SYS', `[换IP] VPN 换 IP 未成功(${lastErr}) → 继续尝试 (第 ${attempt}/${maxAttempts} 次)`);
+        continue;
+      }
+    }
+    warn('SYS', `[换IP] 未能换 IP(${lastErr || 'no-alternative'}): 代理 ${p.label} 保持停用，受影响钱包排队等待其它可用代理/冷却自动解封`);
+    return { ok: false, error: lastErr };
+  } catch (e) {
+    warn('SYS', `[换IP] 换 IP 异常: ${formatError(e).slice(0, 160)}`);
+    return { ok: false, error: String(e && e.message || e) };
+  } finally { OPS.ipRotating.delete(proxyId); }
+}
+/** 直连(未配置代理池)时检测到 IP 被封: 只能通过本机 VPN/重拨命令换 IP。 */
+async function handleDirectIpBan({ reason = 'nginx403' } = {}) {
+  if (!CFG.IP_ROTATE_ENABLED) return { ok: false, skipped: 'disabled' };
+  if (!String(CFG.VPN_ROTATE_COMMAND || '').trim()) {
+    warnOnce('SYS', `[换IP] 直连 IP 疑似被封(原因=${reason})，但未配置代理池换 IP 接口或 VPN_ROTATE_COMMAND → 无法换 IP；请配置代理(可带 rotateUrl 同代理换 IP)或 VPN 重拨命令`, 120000);
+    return { ok: false, error: 'no-alternative' };
+  }
+  info('SYS', `[换IP] 直连 IP 被封(原因=${reason}) → 立即执行 VPN/本机换 IP`);
+  return await rotateLocalVpnIp({ reason });
+}
+
+// ---- v1.14.0 #3: 储备 1000 个钱包账号(ENABLED=false / STATUS=reserve，暂不调用、不注资；按需启用并保持储备稳定) ----
+let reserveLastLogAt = 0;
+async function ensureReserveWallets(reason = 'startup', { quiet = false } = {}) {
+  const target = Math.max(0, Math.floor(Number(CFG.WALLET_RESERVE_COUNT) || 0));
+  if (DRY_RUN || target <= 0) return { target, created: 0, existing: 0 };
+  if (OPS.reserveEnsuring) return { busy: true, target };
+  OPS.reserveEnsuring = true;
+  try {
+    const r = readWalletsPlain();
+    const all = r.plain.wallets || [];
+    const existing = all.filter(isReserveWalletRecord).length;
+    if (existing >= target) {
+      if (reason === 'startup' || (!quiet && Date.now() - reserveLastLogAt > 300000)) {
+        reserveLastLogAt = Date.now();
+        info('SYS', `[储备钱包] 储备稳定: 现有 ${existing}/${target} 个储备账号(ENABLED=false, STATUS=reserve；暂不调用、不注资；仅在在岗钱包被封/删除时按需启用并补充储备)`);
+      }
+      return { target, existing, created: 0 };
+    }
+    let funderAddr = '', ref = ZERO_ADDR;
+    try { const f = await pickFunderInstance(); if (f) { funderAddr = f.address; ref = f.referrer || ZERO_ADDR; } } catch (e) { }
+    const need = target - existing;
+    const have = new Set(all.map(x => String(x.ADDRESS || '').toLowerCase()));
+    const created = [];
+    for (let i = 0; i < need; i++) {
+      const wl = ethers.Wallet.createRandom();
+      if (have.has(wl.address.toLowerCase())) { i--; continue; }
+      have.add(wl.address.toLowerCase());
+      created.push({
+        PRIVATE_KEY: wl.privateKey.replace(/^0x/i, ''), ADDRESS: wl.address, REFERRER: ref,
+        ROLE: 'game', ORIGIN: 'reserve', MANAGED: true, ENABLED: false, STATUS: 'reserve', RESERVE: true,
+        FUNDED_BY: funderAddr || '', SOURCE: funderAddr || '',
+        CREATED_AT: new Date().toISOString(), REASON: 'reserve-' + String(reason).slice(0, 40),
+      });
+    }
+    for (const rec of created) all.push(rec);
+    writeWalletsPlain({ wallets: all }, { quiet: true });
+    reserveLastLogAt = Date.now();
+    info('SYS', `[储备钱包] 目标储备 ${target} 个；现有 ${existing} 个 → 新生成并登记 ${need} 个储备账号(ENABLED=false, STATUS=reserve，暂不调用、不注资；仅在在岗钱包被封/删除时按需启用并补充储备)；资金账户=${funderAddr || '(未找到, 启用时再确定)'}`);
+    return { target, existing, created: created.length };
+  } catch (e) {
+    warnOnce('SYS', '[储备钱包] 维持储备失败: ' + formatError(e).slice(0, 160), 60000);
+    return { target, created: 0, error: String(e && e.message || e) };
+  } finally { OPS.reserveEnsuring = false; }
+}
+/** 统一下发游戏钱包最小运营资金(BNB gas + USDT 门票 [+ FTS])，日志与旧版完全一致。 */
+async function sendInitialFunds(funderInst, addr, { reason = 'auto' } = {}) {
+  if (!CFG.WALLET_AUTO_FUND) return { ok: true, skipped: 'auto-fund-off' };
+  let okAll = true;
+  try {
+    const bnb = ethers.parseEther(String(CFG.WALLET_FUND_BNB));
+    if (bnb > 0n) {
+      const r1 = await sendTxResult(funderInst, { label: `[新钱包] 下发 gas ${CFG.WALLET_FUND_BNB} BNB → ${addr.slice(0, 10)}…`, native: true, to: addr, value: bnb });
+      if (r1.ok) ok('SYS', `[新钱包] 已下发最小运营 BNB gas: ${CFG.WALLET_FUND_BNB} BNB`); else { okAll = false; warn('SYS', `[新钱包] 下发 gas 失败: ${r1.failure || 'unknown'}`); }
+    }
+    const usdt = ethers.parseUnits(String(CFG.WALLET_FUND_USDT), 18);
+    if (usdt > 0n) {
+      const r2 = await sendTxResult(funderInst, { label: `[新钱包] 下发门票额度 ${CFG.WALLET_FUND_USDT} USDT → ${addr.slice(0, 10)}…`, contract: funderInst.usdt, method: 'transfer', args: [addr, usdt] });
+      if (r2.ok) ok('SYS', `[新钱包] 已下发必要门票资金: ${CFG.WALLET_FUND_USDT} USDT`); else { okAll = false; warn('SYS', `[新钱包] 下发 USDT 失败: ${r2.failure || 'unknown'}`); }
+    }
+    const ftsFund = Number(CFG.WALLET_FUND_FTS) > 0 ? ethers.parseUnits(String(CFG.WALLET_FUND_FTS), 18) : 0n;
+    if (ftsFund > 0n) {
+      const r3 = await sendTxResult(funderInst, { label: `[新钱包] 下发 FTS 门票额度 ${CFG.WALLET_FUND_FTS} FTS → ${addr.slice(0, 10)}…`, contract: funderInst.ftsToken, method: 'transfer', args: [addr, ftsFund] });
+      if (r3.ok) ok('SYS', `[新钱包] 已下发 FTS 门票资金: ${CFG.WALLET_FUND_FTS} FTS`); else { okAll = false; warn('SYS', `[新钱包] 下发 FTS 失败: ${r3.failure || 'unknown'}`); }
+    }
+  } catch (e) { okAll = false; warn('SYS', '[新钱包] 下发运营资金异常: ' + formatError(e)); }
+  return { ok: okAll, reason };
+}
+/** 启用一个储备账号替代被封/删除的在岗钱包(实际调用数量保持不变)，启用后立即补充储备保持稳定。 */
+async function promoteReserveWallet({ reason = 'replace', replaced = null } = {}) {
+  if (DRY_RUN) return null;
+  let r;
+  try { r = readWalletsPlain(); } catch (e) { warn('SYS', '[储备钱包] 读取 wallets.json 失败: ' + formatError(e)); return null; }
+  const all = r.plain.wallets || [];
+  const rec = all.find(w => w && isReserveWalletRecord(w) && /^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || '')) && /^(0x)?[0-9a-fA-F]{64}$/.test(String(w.PRIVATE_KEY || '')));
+  if (!rec) {
+    warn('SYS', `[储备钱包] 需要启用储备账号(${reason})，但储备为空 → 尝试直接新建游戏钱包`);
+    return null;
+  }
+  let funder = null;
+  try {
+    const rep = replaced ? instances.find(i => i && i.address.toLowerCase() === String(replaced).toLowerCase()) : null;
+    if (rep) funder = await resolveFunderFor(rep);
+    if (!funder) funder = await pickFunderInstance();
+  } catch (e) { funder = null; }
+  if (!funder) { warn('SYS', `[储备钱包] 没有可用资金账户(列表账号)给储备账号 ${rec.ADDRESS} 注资，暂不启用(保持储备 ENABLED=false)`); return null; }
+  const nowIso = new Date().toISOString();
+  Object.assign(rec, {
+    ENABLED: true, STATUS: 'active', RESERVE: false, ORIGIN: 'reserve-promoted',
+    PROMOTED_AT: nowIso, PROMOTED_REASON: String(reason).slice(0, 80),
+    FUNDED_BY: funder.address, SOURCE: funder.address, LAST_FUNDED_AT: nowIso, FUND_DAY: cstDayKey(Date.now()), LAST_FUNDED_BY: funder.address,
+  });
+  if (replaced) rec.REPLACED = replaced;
+  try { writeWalletsPlain({ wallets: all }, { quiet: true }); } catch (e) { warn('SYS', '[储备钱包] 启用写盘失败: ' + formatError(e)); return null; }
+  const remainingReserve = all.filter(isReserveWalletRecord).length;
+  ok('SYS', `[储备钱包] 启用储备账号 ${rec.ADDRESS} (ENABLED=true, STATUS=active；原因=${reason}${replaced ? '，替代=' + replaced : ''})；储备剩余 ${remainingReserve} 个`);
+  let fundRes = { ok: true };
+  try {
+    fundRes = await withTransferLock(rec.ADDRESS, 'fund', async () => await sendInitialFunds(funder, rec.ADDRESS, { reason: `reserve-${reason}` }));
+    if (fundRes && fundRes.busy) warn('SYS', `[储备钱包] ${rec.ADDRESS} 正在其它资金操作中，暂未下发资金`);
+  } catch (e) { warn('SYS', '[储备钱包] 启用后注资异常: ' + formatError(e)); }
+  const pk = /^0x/i.test(rec.PRIVATE_KEY) ? rec.PRIVATE_KEY : '0x' + rec.PRIVATE_KEY;
+  let wallet; try { wallet = new ethers.Wallet(pk); } catch (e) { wallet = null; }
+  if (!wallet) { warn('SYS', `[储备钱包] 启用账号 ${rec.ADDRESS} 私钥无效，已跳过调度`); return null; }
+  const w = Object.assign({}, rec, { pk, wallet });
+  const inst = buildInstance(w);
+  instances.push(inst);
+  OPS.pkByAddr.set(rec.ADDRESS.toLowerCase(), pk);
+  const np = OPS.affinity ? OPS.affinity.bindWallet(rec.ADDRESS) : null;
+  inst.proxyId = np;
+  applyProxyAffinity(inst);
+  startGapFixer(inst);
+  claimLoop(inst); if (CFG.FSTAR_ENABLED) fstarClaimLoop(inst); if (CFG.MINER_ENABLED) minerLoop(inst); if (CFG.MINING_CLAIM) miningClaimLoop(inst);
+  ok(inst.address, `[储备钱包] 已进入调度${np ? ' → 代理 ' + proxyLabelOf(np) : ''} (实际调用钱包数量保持不变)`);
+  reassessCapacity('reserve-promoted');
+  if (CFG.WALLET_RESERVE_REFILL) { try { await ensureReserveWallets('replenish'); } catch (e) { } }
+  return inst;
+}
+
+// ---- v1.14.0 #3/#6: 链上余额/矿机扫描 + 安全删除 + 矿机保护 ----
+function v14DustWeiMap() {
+  const out = {};
+  const src = sweepDustWeiMap();
+  for (const [k, v] of Object.entries(src)) out[k] = v;
+  if (out.BNB === undefined) out.BNB = ethers.parseUnits('0.0001', 18);
+  // 代币默认必须清零(0)，只有用户显式配置 SWEEP_DUST 才放宽；BNB 保留 sweep 后常见 gas 零头(<0.0001)
+  for (const t of CFG.SWEEP_TOKENS || []) { const k = String(t).toUpperCase(); if (out[k] === undefined) out[k] = 0n; }
+  out.USDT = out.USDT === undefined ? 0n : out.USDT;
+  return out;
+}
+async function inspectWalletBalances(address) {
+  const addr = ethers.getAddress(String(address).toLowerCase());
+  const out = { ok: true, nativeWei: 0n, tokens: {}, balancesOk: true, balanceError: null, errors: [] };
+  try { out.nativeWei = BigInt(await mgr.rpc(p => p.getBalance(addr))); }
+  catch (e) { out.ok = false; out.balancesOk = false; out.errors.push('BNB: ' + formatError(e).slice(0, 80)); }
+  const syms = ['USDT', ...(CFG.SWEEP_TOKENS || []).map(s => String(s).trim().toUpperCase())].filter((v, i, a) => v && a.indexOf(v) === i);
+  const iface = new ethers.Interface(FSTAR_ERC20_ABI);
+  for (const sym of syms) {
+    const ta = sweepTokenAddress(sym);
+    if (!ta) { out.tokens[sym] = 0n; continue; }
+    try {
+      const res = await mgr.rpc(p => p.send('eth_call', [{ to: ta, data: iface.encodeFunctionData('balanceOf', [addr]) }, 'latest']));
+      out.tokens[sym] = BigInt(iface.decodeFunctionResult('balanceOf', res)[0]);
+    } catch (e) {
+      out.tokens[sym] = 0n; out.ok = false; out.balancesOk = false; out.errors.push(sym + ': ' + formatError(e).slice(0, 80));
+    }
+  }
+  if (out.errors.length) out.balanceError = out.errors.join('; ');
+  return out;
+}
+/**
+ * v1.14.0 #6: 扫描一个钱包在 V9 母币与 FStar 子币下的全部矿机仓位:
+ *   V9 PositionVault / gameLockV7 / legacyGameLockV7 / legacyMining / miningVault(v8)
+ *   FStar PositionVault / FStar miningVault(可选)
+ * 返回 V9OPS.summarizeMinerScan 结构(hasMiner / activePositions / protectedUntil / channels)。
+ * 任意已部署合约读取失败 → ok=false(删除保护按 fail-safe 处理: 不确定就不删)。
+ */
+async function scanWalletMiners(address, { nowMs = Date.now() } = {}) {
+  const addr = ethers.getAddress(String(address).toLowerCase());
+  const errors = [], v9Positions = [], fstarPositions = [], gameLocks = [], machines = [];
+  const call = async (to, iface, fn, args = []) => {
+    const data = iface.encodeFunctionData(fn, args);
+    const res = await mgr.rpc(p => p.send('eth_call', [{ to, data }, 'latest']));
+    return iface.decodeFunctionResult(fn, res);
+  };
+  const hasCode = async (to) => {
+    try { const c = await mgr.rpc(p => p.getCode(to)); return !!(c && c !== '0x'); } catch (e) { return null; }
+  };
+  // --- V9 新版仓位金库 ---
+  try {
+    const code = await hasCode(CFG.V9_POSITION_VAULT_ADDR);
+    if (code === null) throw new Error('getCode 失败');
+    if (code) {
+      const iface = new ethers.Interface(V9_POSITION_VAULT_ABI);
+      const cnt = Number((await call(CFG.V9_POSITION_VAULT_ADDR, iface, 'activePositionCount', [addr]))[0]);
+      if (cnt > 50) errors.push('V9 仓位数量过多(' + cnt + ')，为安全起见不自动清理');
+      for (let i = 0; i < Math.min(cnt, 50); i++) {
+        try {
+          const id = String((await call(CFG.V9_POSITION_VAULT_ADDR, iface, 'activePositionIdsOf', [addr, i]))[0]);
+          const raw = await call(CFG.V9_POSITION_VAULT_ADDR, iface, 'positions', [id]);
+          v9Positions.push(V9OPS.normalizeV9Position(id, raw));
+        } catch (e) { errors.push('V9 positions(' + i + '): ' + formatError(e).slice(0, 80)); }
+      }
+      // 已激活但处于 activePositionIdsOf 之外的仓位(如已结束释放): 保守起见也扫描 positionIdsOf 前若干项
+      for (let i = 0; i < 20; i++) {
+        try {
+          const id = String((await call(CFG.V9_POSITION_VAULT_ADDR, iface, 'positionIdsOf', [addr, i]))[0]);
+          if (!id || id === '0') break;
+          if (v9Positions.some(p => String(p.id) === id)) continue;
+          const raw = await call(CFG.V9_POSITION_VAULT_ADDR, iface, 'positions', [id]);
+          v9Positions.push(V9OPS.normalizeV9Position(id, raw));
+        } catch (e) { break; } // 索引越界/该仓位不存在: 停止枚举
+      }
+    }
+  } catch (e) { errors.push('V9 PositionVault: ' + formatError(e).slice(0, 100)); }
+  // --- V9 老版游戏锁仓 + 老金库 + v8 金库 ---
+  for (const lockAddr of [CFG.V9_GAME_LOCK_V7_ADDR, CFG.V9_LEGACY_GAME_LOCK_V7_ADDR]) {
+    try {
+      const code = await hasCode(lockAddr);
+      if (code === null) throw new Error('getCode 失败');
+      if (!code) continue;
+      const iface = new ethers.Interface(GAME_LOCK_V7_ABI);
+      const raw = await call(lockAddr, iface, 'gameLockOf', [addr]);
+      const g = V9OPS.normalizeLegacyLock(raw);
+      if (g.active || g.lpAmount > 0n) gameLocks.push(Object.assign({ channel: 'v9-gamelock', contractAddr: lockAddr, id: 'gamelock:' + lockAddr.slice(0, 8) }, g));
+    } catch (e) { errors.push('gameLock(' + String(lockAddr).slice(0, 8) + '): ' + formatError(e).slice(0, 80)); }
+  }
+  try {
+    const code = await hasCode(CFG.LEGACY_MINING_ADDR);
+    if (code === null) throw new Error('getCode 失败');
+    if (code) {
+      const iface = new ethers.Interface(MINING_LEGACY_ABI);
+      try {
+        const raw = await call(CFG.LEGACY_MINING_ADDR, iface, 'machineOf', [addr]);
+        const m = V9OPS.normalizeLegacyMachine({ quotaUsd: raw[0], releasedUsd: raw[1], startDay: raw[2], claimedDays: raw[3], active: raw[4] }, { channel: 'v9-legacy-machine' });
+        if (m.active || (m.quotaUsd > 0n && m.claimedDays < 1)) machines.push(m);
+      } catch (e) { /* 老金库对无矿机地址可能直接 revert(no machine) → 视为无矿机 */ }
+    }
+  } catch (e) { errors.push('legacyMining: ' + formatError(e).slice(0, 100)); }
+  try {
+    const code = await hasCode(CFG.MINING_VAULT_ADDR);
+    if (code === null) throw new Error('getCode 失败');
+    if (code) {
+      const iface = new ethers.Interface(MINING_V8_MACHINE_ABI);
+      try {
+        const raw = await call(CFG.MINING_VAULT_ADDR, iface, 'machineOf', [addr]);
+        const list = raw[0] || []; const isActive = Boolean(raw[1]);
+        for (const m of list) {
+          const done = Boolean(m.done !== undefined ? m.done : m[4]);
+          machines.push(Object.assign(V9OPS.normalizeLegacyMachine({ quotaUsd: m.quotaUsd !== undefined ? m.quotaUsd : m[0], releasedUsd: m.releasedUsd !== undefined ? m.releasedUsd : m[1], startDay: m.startDay !== undefined ? m.startDay : m[2], claimedDays: m.claimedDays !== undefined ? m.claimedDays : m[3], active: isActive && !done }, { channel: 'v9-v8-machine' })));
+        }
+        if (!list.length && isActive) machines.push({ channel: 'v9-v8-machine', active: true, quotaUsd: 1n, releasedUsd: 0n, startDay: 0, claimedDays: 0 });
+      } catch (e) { /* 无机器/ABI 差异: 不阻断 */ }
+    }
+  } catch (e) { errors.push('miningVault: ' + formatError(e).slice(0, 100)); }
+  // --- FStar 子币仓位金库 ---
+  try {
+    const code = await hasCode(CFG.FSTAR_POSITION_VAULT_ADDR);
+    if (code === null) throw new Error('getCode 失败');
+    if (code) {
+      const iface = new ethers.Interface(FSTAR_POSITION_VAULT_ABI);
+      let cnt = 0;
+      try { cnt = Number((await call(CFG.FSTAR_POSITION_VAULT_ADDR, iface, 'activePositionCount', [addr]))[0]); }
+      catch (e) { errors.push('FStar activePositionCount: ' + formatError(e).slice(0, 80)); }
+      const seen = new Set();
+      for (let i = 0; i < Math.min(Math.max(cnt, 0) + 5, 50); i++) {
+        let id = null;
+        try { id = String((await call(CFG.FSTAR_POSITION_VAULT_ADDR, iface, 'userPositionIds', [addr, i]))[0]); }
+        catch (e) { break; } // 索引越界 → 枚举结束
+        if (!id || id === '0' || seen.has(id)) continue;
+        seen.add(id);
+        try {
+          const raw = await call(CFG.FSTAR_POSITION_VAULT_ADDR, iface, 'positions', [id]);
+          fstarPositions.push(V9OPS.normalizeFstarPosition(id, raw));
+        } catch (e) { errors.push('FStar positions(' + id + '): ' + formatError(e).slice(0, 80)); }
+      }
+    }
+  } catch (e) { errors.push('FStar PositionVault: ' + formatError(e).slice(0, 100)); }
+  // --- FStar 矿机金库(可选数据源) ---
+  try {
+    const code = await hasCode(CFG.FSTAR_MINING_VAULT_ADDR);
+    if (code) {
+      const iface = new ethers.Interface(FSTAR_MINING_VAULT_ABI);
+      try {
+        const raw = await call(CFG.FSTAR_MINING_VAULT_ADDR, iface, 'machineOf', [addr]);
+        const m = V9OPS.normalizeLegacyMachine({ quotaUsd: raw[0], releasedUsd: raw[1], startDay: raw[2], claimedDays: raw[3], active: raw[4] }, { channel: 'fstar-machine' });
+        if (m.active) machines.push(m);
+      } catch (e) { /* 无机器/ABI 差异: 不阻断 */ }
+    }
+  } catch (e) { /* getCode 失败: 不阻断(V9/FStar PositionVault 为主数据源) */ }
+  const scan = V9OPS.summarizeMinerScan({
+    address: addr, v9Positions, fstarPositions, gameLocks, machines, errors,
+    releaseDays: CFG.MINER_RELEASE_DAYS, nowMs,
+  });
+  return scan;
+}
+function minerDeletionBlockReason(rec) {
+  if (!rec) return null;
+  if (rec.MINER_UNTIL) {
+    const t = Date.parse(String(rec.MINER_UNTIL));
+    if (Number.isFinite(t) && t > Date.now()) return `矿机释放期未结束(保护至 ${rec.MINER_UNTIL})`;
+  }
+  if (rec.MINER_ACTIVE === true) return '记录显示该钱包仍有在产矿机(请先撤仓)';
+  return null;
+}
+function applyMinerScanToRecord(address, scan, extra = {}) {
+  try {
+    const r = readWalletsPlain();
+    if (!r.exists) return false;
+    let hit = false;
+    const nowIso = new Date().toISOString();
+    for (const w of r.plain.wallets || []) {
+      if (String(w.ADDRESS || '').toLowerCase() !== String(address || '').toLowerCase()) continue;
+      hit = true;
+      w.MINER_LAST_SCAN_AT = nowIso;
+      if (scan && scan.ok !== false) {
+        w.MINER_LAST_SCAN_OK = true;
+        w.MINER_ACTIVE = !!scan.hasMiner;
+        w.MINER_POSITIONS = scan.activePositions ? scan.activePositions.length : 0;
+        w.MINER_CHANNELS = scan.channels || { v9: false, fstar: false };
+        if (scan.hasMiner) {
+          const prev = Date.parse(String(w.MINER_UNTIL || '')) || 0;
+          const until = Math.max(prev, Number(V9OPS.minerProtectionUntil(scan)) || 0);
+          w.MINER_UNTIL = until > 0 ? new Date(until).toISOString() : null;
+          w.MINER_POSITION_IDS = (scan.activePositions || []).map(p => String(p.id));
+          w.MINER_PROTECTED = true;
+        } else {
+          w.MINER_UNTIL = null; w.MINER_PROTECTED = false; delete w.MINER_POSITION_IDS;
+        }
+      } else {
+        w.MINER_LAST_SCAN_OK = false;
+        if (scan && scan.error) w.MINER_LAST_SCAN_ERROR = String(scan.error).slice(0, 200);
+        // 扫描失败: 保留原有矿机保护信息(fail-safe)
+      }
+      if (extra && extra.statusPatch) Object.assign(w, extra.statusPatch);
+      const inst = instances.find(i => i && i.address && i.address.toLowerCase() === String(w.ADDRESS || '').toLowerCase());
+      if (inst && inst.conf) Object.assign(inst.conf, w);
+    }
+    if (hit) writeWalletsPlain(r.plain, { quiet: true });
+    return hit;
+  } catch (e) { warnOnce('SYS', '[矿机扫描] 写回保护信息失败: ' + formatError(e).slice(0, 140), 60000); return false; }
+}
+function appendAlertJsonl(type, payload) {
+  try {
+    if (!fs.existsSync(LOG_DIR)) fs.mkdirSync(LOG_DIR, { recursive: true });
+    fs.appendFileSync(path.join(LOG_DIR, 'alerts.jsonl'), JSON.stringify(Object.assign({ ts: new Date().toISOString(), type }, payload || {})) + '\n');
+  } catch (e) { /* 告警文件写失败不影响主流程 */ }
+}
+/**
+ * v1.14.0 #3: 安全删除生成的钱包 — 仅当: 已无法参加游戏(quarantined/disabled/retired) +
+ * 链上没有任何矿机(V9 母币 & FStar 子币全部扫描成功) + 所有币余额已清零/灰尘。列表/资金账户永不删除。
+ */
+async function cleanupSafeWallets({ trigger = 'manual', dryRun = false, only = null, includeAll = false } = {}) {
+  if (DRY_RUN || dryRun) dryRun = true;
+  if (OPS.cleanupRunning) return { ok: false, checked: 0, deleted: 0, skipped: 'running' };
+  OPS.cleanupRunning = true;
+  try {
+    if (!V9OPS || typeof V9OPS.canDeleteWallet !== 'function') { warn('SYS', '[钱包清理] ops 模块未加载，跳过'); return { ok: false, checked: 0, deleted: 0 }; }
+    let plain;
+    try { plain = readWalletsPlain().plain; } catch (e) { return { ok: false, error: 'wallets-unreadable' }; }
+    const all = plain.wallets || [];
+    const onlySet = Array.isArray(only) && only.length ? new Set(only.map(a => String(a || '').toLowerCase())) : null;
+    const dustWei = v14DustWeiMap();
+    const candidates = all.filter(w => {
+      if (!w || !/^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || ''))) return false;
+      if (onlySet && !onlySet.has(String(w.ADDRESS).toLowerCase())) return false;
+      if (!isGameWalletRecord(w) || w.PROTECTED === true) return false;
+      if (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main') return false;
+      if (isReserveWalletRecord(w)) return false;
+      const st = String(w.STATUS || '').toLowerCase();
+      const cannot = st === 'quarantined' || w.QUARANTINED === true || st === 'disabled' || st === 'retired' || w.RETIRED === true;
+      if (!cannot) return false;
+      return true;
+    });
+    if (!candidates.length) return { ok: true, checked: 0, deleted: 0 };
+    info('SYS', `[钱包清理] 触发=${trigger}: 检查 ${candidates.length} 个已无法参加游戏的生成钱包(安全删除条件: 无任何矿机 + 所有币清零 + 不可参加游戏；列表/资金账户永不删除)`);
+    let deleted = 0, checked = 0, refused = 0;
+    const results = [];
+    for (const rec of candidates) {
+      const addr = ethers.getAddress(String(rec.ADDRESS).toLowerCase());
+      checked++;
+      const block = minerDeletionBlockReason(rec);
+      let balances = null, miners = null;
+      try { balances = await inspectWalletBalances(addr); } catch (e) { balances = { ok: false, balanceError: formatError(e).slice(0, 120) }; }
+      try { miners = await scanWalletMiners(addr); } catch (e) { miners = { ok: false, error: formatError(e).slice(0, 120), hasMiner: true }; }
+      // 写回矿机扫描保护信息(即便删除失败也记录; 若有矿机 → MINER_UNTIL 保护，后续严禁删除)
+      if (!dryRun) {
+        try { applyMinerScanToRecord(addr, miners); } catch (e) { }
+        // 本地记录同步本次链上扫描事实(以链上为准; 扫描异常时保留旧保护, fail-safe)
+        Object.assign(rec, { MINER_LAST_SCAN_AT: new Date().toISOString(), MINER_ACTIVE: miners && miners.ok !== false ? !!miners.hasMiner : rec.MINER_ACTIVE });
+        if (miners && miners.ok !== false) {
+          if (miners.hasMiner) {
+            const until = V9OPS.minerProtectionUntil(miners);
+            rec.MINER_UNTIL = until > 0 ? new Date(until).toISOString() : rec.MINER_UNTIL || null;
+            rec.MINER_PROTECTED = true;
+          } else { rec.MINER_UNTIL = null; rec.MINER_PROTECTED = false; }
+        }
+      }
+      const verdict = V9OPS.canDeleteWallet({ record: rec, balances, dustWei, miners, nowMs: Date.now() });
+      if (!verdict.ok) {
+        refused++;
+        results.push({ address: addr, deleted: false, reasons: verdict.reasons });
+        warnOnce(addr, `[钱包清理] 暂不删除 ${addr}: ${(verdict.reasons || []).join('; ').slice(0, 220)}`, 600000);
+        if (!dryRun && miners && miners.ok !== false && miners.hasMiner) {
+          // 持久化矿机保护(即使竞态下已从文件写回, 再兜底一次)
+          const until = V9OPS.minerProtectionUntil(miners);
+          if (until > 0) markWalletRecord(addr, { MINER_UNTIL: new Date(until).toISOString(), MINER_ACTIVE: true, MINER_LAST_SCAN_AT: new Date().toISOString() });
+        }
+        continue;
+      }
+      if (dryRun) { results.push({ address: addr, deleted: false, dryRun: true, safe: true }); info('SYS', `[钱包清理] (演练) 可安全删除 ${addr}: 已确认无任何矿机、所有币已清零、无法参加游戏`); continue; }
+      // 执行删除(只删除记录, 重新读取文件确保最新)
+      try {
+        const fresh = readWalletsPlain();
+        const arr = fresh.plain.wallets || [];
+        const idx = arr.findIndex(x => String(x.ADDRESS || '').toLowerCase() === addr.toLowerCase());
+        if (idx < 0) { results.push({ address: addr, deleted: false, reasons: ['记录已不存在'] }); continue; }
+        const removed = arr.splice(idx, 1)[0];
+        writeWalletsPlain({ wallets: arr }, { quiet: true });
+        deleted++;
+        results.push({ address: addr, deleted: true, status: removed.STATUS || null, reason: removed.QUARANTINE_REASON || removed.PROMOTED_REASON || null });
+        if (OPS.affinity) { OPS.affinity.releaseWallet(addr); scheduleSaveBindings(); }
+        OPS.pkByAddr.delete(addr.toLowerCase());
+        const inst = instances.find(i => i && i.address && i.address.toLowerCase() === addr.toLowerCase());
+        if (inst) { inst.retired = true; inst.removedAt = Date.now(); const ii = instances.indexOf(inst); if (ii >= 0) instances.splice(ii, 1); }
+        ok('SYS', `[钱包清理] 已安全删除生成的钱包 ${addr} (原因=${removed.QUARANTINE_REASON || removed.STATUS || 'unusable'}; 已确认: 链上无任何矿机(V9+FStar 全部扫描成功)、所有币余额已清零、已无法参加游戏；私钥记录已从 wallets.json 移除)`);
+        appendAlertJsonl('wallet-deleted', { address: addr, reason: removed.QUARANTINE_REASON || removed.STATUS || null, trigger });
+      } catch (e) {
+        results.push({ address: addr, deleted: false, reasons: ['删除失败: ' + formatError(e).slice(0, 120)] });
+        warn('SYS', `[钱包清理] 删除 ${addr} 失败: ${formatError(e).slice(0, 140)}`);
+      }
+      // 删除后维持储备稳定/在岗数量(仅当配置自动创建且删除的是名单内钱包; quarantined 已在归因时启用替代)
+      if (deleted && CFG.WALLET_AUTO_CREATE && CFG.WALLET_RESERVE_COUNT > 0) { try { await ensureReserveWallets('replenish', { quiet: true }); } catch (e) { } }
+    }
+    if (deleted) ok('SYS', `[钱包清理] 结束(触发=${trigger}): 检查 ${checked} 个，安全删除 ${deleted} 个，保留 ${refused} 个(仍有矿机/余额/无法确认)`);
+    else info('SYS', `[钱包清理] 结束(触发=${trigger}): 检查 ${checked} 个，本次没有可安全删除的钱包(保留 ${refused} 个)`);
+    return { ok: true, checked, deleted, refused, results };
+  } finally { OPS.cleanupRunning = false; }
+}
+async function cmdCleanup() {
+  const cfgIssues = validateCfg();
+  if (cfgIssues.length) cfgIssues.forEach(s => warn('SYS', '[钱包清理] 配置: ' + s));
+  autoEncryptWallets();
+  try {
+    const r = readWalletsPlain();
+    for (const w of r.plain.wallets || []) {
+      if (w && /^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || '')) && /^(0x)?[0-9a-fA-F]{64}$/.test(String(w.PRIVATE_KEY || ''))) {
+        OPS.pkByAddr.set(String(w.ADDRESS).toLowerCase(), String(w.PRIVATE_KEY).startsWith('0x') ? w.PRIVATE_KEY : '0x' + w.PRIVATE_KEY);
+      }
+    }
+  } catch (e) { fatal('SYS', '[钱包清理] 读取 wallets.json 失败: ' + e.message); exitFlush(21); return; }
+  try { await mgr.pickBest(); } catch (e) { fatal('SYS', '[钱包清理] RPC 初始化失败: ' + formatError(e)); exitFlush(22); return; }
+  opsInit();
+  await detectEip1559();
+  const dry = process.argv.includes('--dry-run');
+  const out = await cleanupSafeWallets({ trigger: dry ? 'manual-dry-run' : 'manual', dryRun: dry });
+  try { logStream && logStream.end(); } catch (e) { }
+  exitFlush(out.ok === false ? 1 : 0);
+}
+
+// ---- v1.14.0 #6: 矿机扫描列表 / 选择 / 提前撤仓 / 选择账号转出 ----
+/** 可参与矿机扫描/撤仓/转出的游戏钱包(列表/资金账户、储备账号、已隔离/已删除不在内)；顺序即 --select 的 1..N 编号 */
+function minerTargetList() {
+  let plain;
+  try { plain = readWalletsPlain().plain; } catch (e) { return []; }
+  const out = [];
+  for (const w of plain.wallets || []) {
+    if (!w || !/^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || ''))) continue;
+    if (!isGameWalletRecord(w) || isReserveWalletRecord(w) || w.PROTECTED === true) continue;
+    if (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main') continue;
+    const st = String(w.STATUS || '').toLowerCase();
+    if (st === 'deleted' || st === 'retired' || w.RETIRED === true) continue;
+    // 已隔离(quarantined)的游戏钱包也可能仍有矿机仓位 → 允许扫描/选择/提前撤仓回收资产
+    out.push(w);
+  }
+  return out;
+}
+function parseMinerSelection(selArg, targets) {
+  const s = String(selArg || '').trim().toLowerCase();
+  if (!s) return { error: '请选择账号(如 --select 1,3 或 --select all；可多选/全选)' };
+  if (s === 'all' || s === '*') return { indexes: (targets || []).map((_, i) => i) };
+  const idxs = [];
+  for (const part of s.split(',')) {
+    const p = part.trim(); if (!p) continue;
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 1 || n > (targets || []).length) return { error: `账号序号无效: ${p}(可选 1~${(targets || []).length} 或 all)` };
+    if (!idxs.includes(n - 1)) idxs.push(n - 1);
+  }
+  if (!idxs.length) return { error: '未选择任何账号' };
+  return { indexes: idxs };
+}
+function fmtMinerScanLine(scan) {
+  const v9 = (scan.positions || []).filter(p => String(p.channel).startsWith('v9'));
+  const fs = (scan.positions || []).filter(p => String(p.channel).startsWith('fstar'));
+  const desc = (arr) => {
+    if (!arr.length) return '无矿机';
+    const active = arr.filter(p => p.hasMiner);
+    if (!active.length) return '无矿机';
+    return `有矿机 ${active.length} 个(${active.map(p => `${p.channel}#${p.id || '-'}${p.withdrawable ? ' 可提前撤仓' : ''}${p.releaseEndAt ? ' 释放至 ' + new Date(p.releaseEndAt).toISOString().slice(0, 10) : ''}`).join('; ')})`;
+  };
+  return `母币V9: ${desc(v9)} | 子币FStar: ${desc(fs)} | ${scan.hasMiner ? '释放保护至 ' + (scan.protectedUntil || '-') + ' (矿机释放结束前严禁删除)' : '无矿机保护'}${scan.ok === false ? ' | ⚠️ 扫描异常: ' + (scan.error || '') : ''}`;
+}
+async function runMinerScanAll({ trigger = 'manual', only = null, verbose = false } = {}) {
+  if (OPS.minerScanRunning) return { ok: false, busy: true, results: [], withMiner: 0 };
+  if (!V9OPS || typeof V9OPS.summarizeMinerScan !== 'function') return { ok: false, error: 'ops-missing', results: [], withMiner: 0 };
+  OPS.minerScanRunning = true;
+  try {
+    const all = minerTargetList();
+    const onlySet = Array.isArray(only) && only.length ? new Set(only.map(a => String(a || '').toLowerCase())) : null;
+    const targets = onlySet ? all.filter(w => onlySet.has(String(w.ADDRESS || '').toLowerCase())) : all;
+    if (!targets.length) { if (trigger === 'manual') info('SYS', '[矿机扫描] 暂无可扫描的游戏钱包(列表/资金账户不参与，储备账号不调用)'); return { ok: true, results: [], withMiner: 0 }; }
+    const conc = Math.max(1, Math.min(Number(CFG.MINER_SCAN_CONCURRENCY) || 4, targets.length));
+    const results = new Array(targets.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (true) {
+        const i = cursor++; if (i >= targets.length) return;
+        const rec = targets[i];
+        const addr = ethers.getAddress(String(rec.ADDRESS).toLowerCase());
+        let scan;
+        try { scan = await scanWalletMiners(addr); }
+        catch (e) { scan = { address: addr, ok: false, error: formatError(e).slice(0, 160), hasMiner: true, positions: [], activePositions: [], protectedUntil: null, channels: { v9: false, fstar: false } }; }
+        results[i] = { index: i + 1, record: rec, address: addr, scan };
+        try { applyMinerScanToRecord(addr, scan); } catch (e) { }
+        const inst = instances.find(x => x && x.address && x.address.toLowerCase() === addr.toLowerCase());
+        if (inst) { inst.minerActive = scan.ok !== false && !!scan.hasMiner; inst.minerProtectedUntil = scan.ok !== false ? (Number(V9OPS.minerProtectionUntil(scan)) || 0) : inst.minerProtectedUntil; }
+      }
+    };
+    await Promise.all(Array.from({ length: conc }, () => worker()));
+    const withMiner = results.filter(r => r.scan && r.scan.hasMiner);
+    const errCount = results.filter(r => r.scan && r.scan.ok === false).length;
+    if (trigger === 'manual' || withMiner.length || errCount || verbose) {
+      info('SYS', `[矿机扫描] 触发=${trigger}: 扫描 ${results.length} 个游戏钱包(母币 V9 PositionVault/gameLock/老矿机 + 子币 FStar PositionVault) → 有矿机 ${withMiner.length} 个${errCount ? `，扫描异常 ${errCount} 个(异常钱包按有矿机保护，不自动删除)` : ''}`);
+      if (trigger === 'manual' || withMiner.length) for (const r of withMiner) info(r.address, `[矿机扫描] [${r.index}] ${r.address} ${fmtMinerScanLine(r.scan)}；已写入保护 MINER_UNTIL=${r.scan.protectedUntil || '-'} MINER_ACTIVE=true`);
+      for (const r of results.filter(x => x.scan && x.scan.ok === false)) warnOnce(r.address, `[矿机扫描] [${r.index}] ${r.address} 链上矿机扫描异常 → 按"有矿机"保护(不自动删除): ${r.scan.error || ''}`, 300000);
+    }
+    return { ok: true, results, targets: results, withMiner: withMiner.length, total: results.length };
+  } finally { OPS.minerScanRunning = false; }
+}
+async function readPairMinsInfo(pairAddr, tokenA, tokenB) {
+  const iface = new ethers.Interface(MINER_PAIR_ABI);
+  const call = async (fn, args = []) => {
+    const data = iface.encodeFunctionData(fn, args);
+    const res = await mgr.rpc(p => p.send('eth_call', [{ to: pairAddr, data }, 'latest']));
+    return iface.decodeFunctionResult(fn, res);
+  };
+  const [r0, r1] = await call('getReserves');
+  const t0 = String((await call('token0'))[0]).toLowerCase();
+  const ts = BigInt((await call('totalSupply'))[0]);
+  const a = String(tokenA).toLowerCase(), b = String(tokenB).toLowerCase();
+  const resA = t0 === a ? BigInt(r0) : (t0 === b ? BigInt(r1) : 0n);
+  const resB = t0 === a ? BigInt(r1) : (t0 === b ? BigInt(r0) : 0n);
+  return { totalSupply: ts, reserveA: resA, reserveB: resB };
+}
+async function computeV9WithdrawMins(lpAmount) {
+  try {
+    const info = await readPairMinsInfo(CFG.V9_PAIR_ADDR, CFG.USDT_ADDR, CFG.FTS_TOKEN_ADDR);
+    return V9OPS.buildV9WithdrawMins({ lpAmount, totalSupply: info.totalSupply, reserveUsdt: info.reserveA, reserveFts: info.reserveB, slippageBps: CFG.MINER_WITHDRAW_SLIPPAGE_BPS });
+  } catch (e) {
+    warnOnce('SYS', '[撤仓] 读取 V9 交易对储备失败，撤仓最小输出按 1 保护(不阻断撤仓): ' + formatError(e).slice(0, 120), 60000);
+    return { minUsdt: 1n, minFts: 1n };
+  }
+}
+async function computeFstarWithdrawMins(lpAmount) {
+  try {
+    const info = await readPairMinsInfo(CFG.FSTAR_PAIR_ADDR, CFG.FSTAR_FTS_ADDR, CFG.FSTAR_TOKEN_ADDR);
+    return V9OPS.buildFstarWithdrawMins({ lpAmount, totalSupply: info.totalSupply, reserveFts: info.reserveA, reserveFstar: info.reserveB, slippageBps: CFG.MINER_WITHDRAW_SLIPPAGE_BPS });
+  } catch (e) {
+    warnOnce('SYS', '[撤仓] 读取 FStar 交易对储备失败，撤仓最小输出按 1 保护(不阻断撤仓): ' + formatError(e).slice(0, 120), 60000);
+    return { minFtsOut: 1n, minFstarOut: 1n };
+  }
+}
+async function cmdMiners() {
+  const sub = String(process.argv[3] || 'scan').toLowerCase();
+  const out = s => process.stdout.write(String(s) + '\n');
+  const getArg = (name, dflt = null) => { const i = process.argv.indexOf(name); return i >= 0 && process.argv[i + 1] !== undefined && !String(process.argv[i + 1]).startsWith('--') ? process.argv[i + 1] : dflt; };
+  const hasFlag = f => process.argv.includes(f);
+  const cfgIssues = validateCfg();
+  if (cfgIssues.length) cfgIssues.forEach(s => warn('SYS', '[矿机] 配置: ' + s));
+  autoEncryptWallets({ quiet: true });
+  try {
+    for (const w of readWalletsPlain().plain.wallets || []) {
+      if (w && /^0x[a-fA-F0-9]{40}$/.test(String(w.ADDRESS || '')) && /^(0x)?[0-9a-fA-F]{64}$/.test(String(w.PRIVATE_KEY || ''))) {
+        OPS.pkByAddr.set(String(w.ADDRESS).toLowerCase(), String(w.PRIVATE_KEY).startsWith('0x') ? w.PRIVATE_KEY : '0x' + w.PRIVATE_KEY);
+      }
+    }
+  } catch (e) { fatal('SYS', '[矿机] 读取 wallets.json 失败: ' + e.message); exitFlush(21); return; }
+  try { await mgr.pickBest(); } catch (e) { fatal('SYS', '[矿机] RPC 初始化失败: ' + formatError(e)); exitFlush(22); return; }
+  opsInit();
+  await detectEip1559();
+  try { fs.chmodSync(WALLETS_FILE, 0o600); } catch (e) { }
+  const printTargets = (targets) => {
+    if (!targets.length) { out('    (没有可操作的游戏钱包)'); return; }
+    out('可选择的游戏钱包(编号用于 --select，可多选如 1,3，或 all 全选):');
+    targets.forEach((w, i) => {
+      const st = w.MINER_ACTIVE === true || (Date.parse(String(w.MINER_UNTIL || '')) || 0) > Date.now();
+      out(`    [${i + 1}] ${w.ADDRESS}  矿机=${st ? '有(保护至 ' + (w.MINER_UNTIL || '-') + ')' : (w.MINER_LAST_SCAN_AT ? '无' : '未扫描')}  STATUS=${w.STATUS || '-'}  ${isGameWalletRecord(w) ? '游戏钱包' : '资金账户'}`);
+    });
+  };
+  try {
+    if (sub === 'list') {
+      const targets = minerTargetList();
+      printTargets(targets);
+      exitFlush(0); return;
+    }
+    if (sub === 'scan') {
+      const targets = minerTargetList();
+      let only = null;
+      const sel = getArg('--select');
+      if (sel) { const p = parseMinerSelection(sel, targets); if (p.error) { err('SYS', '[矿机扫描] ' + p.error); exitFlush(2); return; } only = p.indexes.map(i => targets[i].ADDRESS); }
+      const r = await runMinerScanAll({ trigger: 'manual', only, verbose: true });
+      if (hasFlag('--json')) {
+        const jsonSafe = (k, v) => (typeof v === 'bigint' ? v.toString() : v);
+        out(JSON.stringify(r.results.map(x => ({ index: x.index, address: x.address, hasMiner: x.scan.hasMiner, ok: x.scan.ok, channels: x.scan.channels, protectedUntil: x.scan.protectedUntil, activePositions: x.scan.activePositions })), jsonSafe));
+        exitFlush(0); return;
+      }
+      out('矿机扫描结果(V9 母币 + FStar 子币):');
+      for (const x of r.results || []) out(`    [${x.index}] ${x.address}  ${fmtMinerScanLine(x.scan)}`);
+      out(`共扫描 ${r.total || 0} 个游戏钱包，有矿机 ${r.withMiner || 0} 个；有矿机的钱包在释放结束前严禁删除，可用 core.js miners withdraw --select 序号 提前撤仓`);
+      exitFlush(0); return;
+    }
+    if (sub === 'withdraw') {
+      const targets = minerTargetList();
+      printTargets(targets);
+      const sel = getArg('--select');
+      if (!sel) { err('SYS', '[撤仓] 请用 --select 1,3 或 --select all 选择账号(可多选/全选)'); exitFlush(2); return; }
+      const p = parseMinerSelection(sel, targets);
+      if (p.error) { err('SYS', '[撤仓] ' + p.error); exitFlush(2); return; }
+      const dry = hasFlag('--dry-run');
+      let done = 0, failed = 0, skipped = 0;
+      for (const idx of p.indexes) {
+        const rec = targets[idx];
+        const addr = ethers.getAddress(String(rec.ADDRESS).toLowerCase());
+        const pk = OPS.pkByAddr.get(addr.toLowerCase());
+        if (!pk) { warn(addr, '[撤仓] 缺少该钱包私钥，跳过'); skipped++; continue; }
+        const wl = new ethers.Wallet(pk);
+        const inst = buildInstance(Object.assign({}, rec, { pk, wallet: wl }));
+        let scan;
+        try { scan = await scanWalletMiners(addr); } catch (e) { scan = { ok: false, hasMiner: true, error: formatError(e).slice(0, 160), positions: [], activePositions: [] }; }
+        applyMinerScanToRecord(addr, scan);
+        if (!scan.ok) warn(addr, `[撤仓] 矿机扫描异常(${scan.error || ''})，仍按可撤仓位尝试`);
+        const steps = (V9OPS && typeof V9OPS.planMinerWithdraw === 'function') ? V9OPS.planMinerWithdraw(scan) : [];
+        if (!steps.length) {
+          info(addr, `[撤仓] [${idx + 1}] 未发现可提前撤仓的矿机仓位(${scan.hasMiner ? '矿机释放已结束/无可撤仓位' : '无矿机'})`);
+          skipped++; continue;
+        }
+        info('SYS', `[撤仓] 账号 [${idx + 1}] ${addr}: 发现 ${steps.length} 个可提前撤仓仓位${dry ? ' → 演练(不发交易)' : ' → 开始提前撤仓(带最小输出滑点保护)'}`);
+        for (const step of steps) {
+          try {
+            let contract = null, method = '', args = [], label = '';
+            if (step.channel === 'v9-position') {
+              const mins = await computeV9WithdrawMins(step.lpAmount);
+              contract = new ethers.Contract(CFG.V9_POSITION_VAULT_ADDR, V9_POSITION_VAULT_ABI, inst.wallet);
+              method = 'withdrawPosition'; args = [BigInt(step.positionId), mins.minUsdt, mins.minFts];
+              label = `[撤仓] V9 矿机仓位#${step.positionId} 提前撤仓 (minUsdt=${mins.minUsdt} minFts=${mins.minFts})`;
+            } else if (step.channel === 'fstar-position') {
+              const mins = await computeFstarWithdrawMins(step.lpAmount);
+              contract = new ethers.Contract(CFG.FSTAR_POSITION_VAULT_ADDR, FSTAR_POSITION_VAULT_ABI, inst.wallet);
+              method = 'withdrawPosition'; args = [BigInt(step.positionId), mins.minFtsOut, mins.minFstarOut];
+              label = `[撤仓] FStar 矿机仓位#${step.positionId} 提前撤仓 (minFtsOut=${mins.minFtsOut} minFstarOut=${mins.minFstarOut})`;
+            } else if (step.contract === 'game-lock') {
+              const la = step.contractAddr || CFG.V9_GAME_LOCK_V7_ADDR;
+              contract = new ethers.Contract(la, GAME_LOCK_V7_ABI, inst.wallet);
+              method = 'withdrawGameLP'; args = [];
+              label = `[撤仓] V9 游戏锁仓 LP 提前撤仓 (${la.slice(0, 10)}…)`;
+            } else continue;
+            if (dry) { info(addr, `[撤仓] (演练) ${label}`); continue; }
+            const r = await sendTxResult(inst, { label, contract, method, args });
+            if (r.ok) { done++; info(addr, `[撤仓] 成功: ${label}`); }
+            else { failed++; warn(addr, `[撤仓] 失败: ${label} (${r.failure || 'unknown'})`); }
+          } catch (e) { failed++; warn(addr, `[撤仓] 异常(${step.channel}#${step.positionId || ''}): ${formatError(e).slice(0, 160)}`); }
+        }
+      }
+      // 撤仓后复扫并刷新矿机保护记录(仍有未结束矿机 → 继续严禁删除；已撤完 → 清除保护)
+      for (const idx of p.indexes) {
+        const addr = ethers.getAddress(String(targets[idx].ADDRESS).toLowerCase());
+        try {
+          const scan2 = await scanWalletMiners(addr);
+          applyMinerScanToRecord(addr, scan2);
+          info(addr, `[撤仓] 复扫: ${scan2.hasMiner ? '仍有 ' + scan2.activePositions.length + ' 个矿机仓位 → 继续受保护(释放结束前严禁删除)' : '已无在产矿机(若已无法参加游戏且所有币清零，可安全删除)'}`);
+        } catch (e) { }
+      }
+      ok('SYS', `[撤仓] 结束: 成功 ${done} 笔` + (failed ? `, 失败 ${failed} 笔(对应钱包继续保持矿机保护)` : '') + (skipped ? `, 跳过 ${skipped} 个` : '') + (dry ? ' [演练模式，未发交易]' : ''));
+      exitFlush(failed ? 1 : 0); return;
+    }
+    if (sub === 'sweep') {
+      const targets = minerTargetList();
+      printTargets(targets);
+      const sel = getArg('--select');
+      if (!sel) { err('SYS', '[矿机转出] 请用 --select 1,3 或 --select all 选择账号(可多选/全选；转出规则同日终归集: 先代币后 BNB 预留 gas，目标=出资列表账户)'); exitFlush(2); return; }
+      const p = parseMinerSelection(sel, targets);
+      if (p.error) { err('SYS', '[矿机转出] ' + p.error); exitFlush(2); return; }
+      const addrs = p.indexes.map(i => ethers.getAddress(String(targets[i].ADDRESS).toLowerCase()));
+      const outS = await sweepAllWallets({ trigger: 'miner-selected', only: addrs });
+      exitFlush(outS.ok ? 0 : 1); return;
+    }
+    err('SYS', '用法: core.js miners scan [--select 1,3|all] [--json] | list | withdraw --select 1,3|all [--dry-run] | sweep --select 1,3|all');
+    exitFlush(2);
+  } finally { try { logStream && logStream.end(); } catch (e) { } }
+}
+/** v1.14.0 #1/#2: 代理体检命令(隧道延迟 + 经代理探测出口 IP + 换 IP 接口状态)，供向导/监控使用。 */
+async function cmdProxyTest() {
+  const cfgIssues = validateCfg();
+  if (cfgIssues.length) cfgIssues.forEach(s => warn('SYS', '[代理体检] 配置: ' + s));
+  opsInit();
+  const out = s => process.stdout.write(String(s) + '\n');
+  if (!OPS.pool || !OPS.pool.size) {
+    out('未配置 PROXY_POOL → 当前为直连单出口(无代理可体检)。可在向导 [11] 代理管理 或 config.json 的 PROXY_POOL 添加代理。');
+    try { logStream && logStream.end(); } catch (e) { }
+    exitFlush(0); return;
+  }
+  let host = 'fatris.fans', port = 443;
+  try { const u = new URL(CFG.PERMIT_API_BASE); host = u.hostname; port = Number(u.port) || (u.protocol === 'https:' ? 443 : 80); } catch (e) { }
+  const timeoutMs = Math.max(1000, Number(CFG.PROXY_HEALTH_TIMEOUT_MS) || 8000);
+  const list = OPS.pool.list();
+  const results = await Promise.all(list.map(async p => {
+    let t = null, ex = null;
+    try { t = await V9OPS.probeProxyTunnel({ proxyUrl: p.url, host, port, timeoutMs }); } catch (e) { t = { ok: false, error: String(e && e.message || e) }; }
+    try { ex = await probeExitIpViaProxy(p); } catch (e) { ex = { ok: false, error: String(e && e.message || e) }; }
+    if (t && t.ok) OPS.pool.setLatency(p.id, t.latencyMs);
+    if (ex && ex.ok) OPS.pool.setExitIp(p.id, ex.ip);
+    return { p, tunnel: t, exit: ex };
+  }));
+  out('代理体检结果(延迟越低越优先；同代理换 IP 接口是否配置不影响切换代理)：');
+  for (const r of results) {
+    const p = r.p;
+    out(`  ${p.label}  类型=${p.type}  地域=${p.region || '-'}  ${p.name ? '名称=' + p.name + '  ' : ''}隧道=${r.tunnel && r.tunnel.ok ? '可用 ' + r.tunnel.latencyMs + 'ms' : '失败(' + String(r.tunnel && r.tunnel.error || '').slice(0, 50) + ')'}  出口IP=${r.exit && r.exit.ok ? r.exit.ip : '未知(' + String(r.exit && r.exit.error || '').slice(0, 40) + ')'}  同代理换IP=${p.rotateUrl ? '已配置' : '未配置'}  状态=${OPS.pool.isUsable(p.id) ? '可用' : (p.banned ? '封禁' : '冷却/满容量')}`);
+  }
+  const good = results.filter(r => r.tunnel && r.tunnel.ok).length;
+  out(`共 ${results.length} 个代理，隧道可用 ${good} 个；延迟已写入代理池，钱包调度将按速度优先(低延迟+容量 C 约束)选择。`);
+  try { logStream && logStream.end(); } catch (e) { }
+  exitFlush(good > 0 ? 0 : 1);
 }
 
 // ================= v1.13.0 (2.txt): 钱包角色 / 资金账户 / 按代理数生成游戏钱包 =================
@@ -8046,7 +9958,26 @@ function topupThrottled(inst, asset, ms = 20000) {
  * 游戏钱包按需从所属资金账户(列表账号)补足: BNB gas / USDT 门票 / FTS 门票。
  * 仅 GAME_WALLET_TOPUP=true 且 inst 是游戏钱包时生效；资金账户(列表账号)永不参与游戏、也不会给自己补钱。
  */
-async function funderTopUp(inst, { usdt = 0n, bnb = 0n, fts = 0n, reason = 'topup' } = {}) {
+/**
+ * v1.14.0: 补足前置检查 —— 钱包有待转出(PENDING_SWEEP)或正在转出时不得转入(避免转入/转出冲突)；
+ * 正常转入期间持有该钱包的 'fund' 互斥锁，归集(sweep)遇到会跳过等待。
+ */
+async function funderTopUp(inst, opts = {}) {
+  if (!inst || !inst.canPlay) return false;
+  const held = transferLockHeld(inst.address);
+  if (held && held.kind !== 'fund') {
+    warnOnce(inst.address, `[资金账户] 游戏钱包有待转出/其它资金操作(${held.kind})进行中 → 暂缓补资金(先完成转出再转入，避免转入/转出冲突)`, 60000);
+    return false;
+  }
+  if (inst.conf && (inst.conf.PENDING_SWEEP === true || String(inst.conf.STATUS || '').toLowerCase() === 'pending_sweep')) {
+    warnOnce(inst.address, '[资金账户] 游戏钱包标记待转出(PENDING_SWEEP) → 暂缓补资金(先完成转出再转入，避免转入/转出冲突)', 60000);
+    return false;
+  }
+  if (held) return await _funderTopUpUnlocked(inst, opts);
+  const r = await withTransferLock(inst.address, 'fund', () => _funderTopUpUnlocked(inst, opts));
+  return r && r.busy ? false : r;
+}
+async function _funderTopUpUnlocked(inst, { usdt = 0n, bnb = 0n, fts = 0n, reason = 'topup' } = {}) {
   if (!CFG.GAME_WALLET_TOPUP || DRY_RUN || topupDepth > 0) return false;
   if (!inst || !inst.canPlay) return false;
   const want = { usdt: BigInt(usdt || 0n), bnb: BigInt(bnb || 0n), fts: BigInt(fts || 0n) };
@@ -8224,7 +10155,10 @@ async function healthCheckProxies() {
   const res = await Promise.all(list.map(async p => {
     let r;
     try { r = await V9OPS.probeProxyTunnel({ proxyUrl: p.url, host, port, timeoutMs }); } catch (e) { r = { ok: false, error: String(e && e.message || e) }; }
-    return { p, ok: !!(r && r.ok), latencyMs: r && r.latencyMs, error: r && r.error };
+    const res = { p, ok: !!(r && r.ok), latencyMs: r && r.latencyMs, error: r && r.error };
+    // v1.14.0 #2: 体检延迟写入代理池 → 亲和调度按"速度最快"优先选择低延迟代理(且仍受容量 C 约束)
+    if (res.ok && OPS.pool && Number.isFinite(Number(res.latencyMs))) { try { OPS.pool.setLatency(p.id, Number(res.latencyMs)); } catch (e) { } }
+    return res;
   }));
   const good = res.filter(x => x.ok), bad = res.filter(x => !x.ok);
   info('SYS', `[代理体检] 经代理 CONNECT ${host}:${port} 隧道探测: 可用 ${good.length}/${res.length} 个代理${good.length ? ' (' + good.map(x => x.p.label + ' ' + x.latencyMs + 'ms').join(', ').slice(0, 200) + ')' : ''}`);
@@ -8338,6 +10272,8 @@ function recordPermitEvidence(inst, ctx) {
     if (OPS.pool) OPS.pool.markBanned(base.proxyId, 'nginx403');
     warn('SYS', `[归因] IP 封禁(高置信度): 代理 ${proxyLabelOf(base.proxyId)} 返回 nginx 裸 403 → 标记 banned 并停用；受影响钱包迁移到新代理`);
     migrateWalletProxy(inst, base.proxyId);
+    // v1.14.0 #5: IP 被封 → 立即换 IP (同代理 rotateUrl / 切换代理 / VPN；绝不再用被封 IP 发请求)
+    handleIpBan(base.proxyId, { reason: 'nginx403' }).catch(e => warn('SYS', `[换IP] 处理异常: ${formatError(e).slice(0, 120)}`));
   } else if (cls.kind === V9OPS.OUTCOME.CAPTCHA_REQUIRED || cls.kind === V9OPS.OUTCOME.CAPTCHA_FAILED) {
     if (OPS.pool) OPS.pool.onCaptcha(base.proxyId);
     warnOnce('SYS', `[归因] ${cls.kind === V9OPS.OUTCOME.CAPTCHA_REQUIRED ? 'CAPTCHA_REQUIRED' : 'CAPTCHA_FAILED'} → IP 级频控信号: 代理 ${proxyLabelOf(base.proxyId)} 冷却 ${Math.round(CFG.PROXY_COOLDOWN_MS / 1000)}s 并轮换; 不判为钱包封禁, 不废弃钱包 (code=${cls.code || '-'})`, 30000);
@@ -8385,6 +10321,8 @@ function processAttribution() {
       }
     }
     reassessCapacity('proxy-banned');
+    // v1.14.0 #5: IP 被封(归因判决) → 立即换 IP: 同代理 rotateUrl 换出口 IP / 切换其它代理 / VPN 重拨
+    handleIpBan(v.proxyId, { reason: v.reason }).catch(e => warn('SYS', `[换IP] 处理异常: ${formatError(e).slice(0, 120)}`));
   }
   for (const c of res.captchaCooldowns || []) {
     const key = 'captcha|' + c.proxyId;
@@ -8442,8 +10380,16 @@ async function handleWalletBanVerdict(v) {
     } catch (e) { warn('SYS', '[归因] 受限钱包资金转回异常: ' + formatError(e)); }
   }
   if (CFG.WALLET_AUTO_CREATE) {
-    try { await createAndFundWorkingWallet({ reason: 'wallet-banned', replaced: v.wallet }); }
-    catch (e) { warn('SYS', '[新钱包] 自动创建失败: ' + formatError(e)); }
+    try {
+      // v1.14.0: 优先启用储备账号(实际调用钱包数量保持不变)，储备不足/无资金账户时再直接新建
+      let made = null;
+      if (CFG.WALLET_RESERVE_COUNT > 0) {
+        try { made = await promoteReserveWallet({ reason: 'wallet-banned', replaced: v.wallet }); }
+        catch (e) { warn('SYS', '[储备钱包] 启用失败: ' + formatError(e)); }
+      }
+      if (!made) made = await createAndFundWorkingWallet({ reason: 'wallet-banned', replaced: v.wallet });
+      if (!made) warn('SYS', '[归因] 未能启用替代钱包(储备为空且自动创建失败)，请在储备/资金账户补充后重试');
+    } catch (e) { warn('SYS', '[新钱包] 自动创建失败: ' + formatError(e)); }
   } else {
     warn('SYS', '[归因] WALLET_AUTO_CREATE=false: 未自动创建新钱包(可在 config.json 开启 WALLET_AUTO_CREATE + WALLET_PARENT_ACCOUNT)');
   }
@@ -8472,6 +10418,13 @@ async function acquirePermitViaOps(inst, { profile = 'v9', room, expectedRound, 
     return { ok: true, permit: raw && raw.permit, signature: raw && raw.signature, proxyId: gate.proxyId };
   } catch (e) {
     recordPermitEvidence(inst, { proxyId: gate.proxyId, channel: profile, ok: false, error: e });
+    // v1.14.0 #5: 直连(没有代理池出口)时检测到 IP 被封 → 立即通过本机 VPN/重拨命令换 IP；代理路径由 recordPermitEvidence→handleIpBan 处理
+    try {
+      if (!gate.proxyId && V9OPS && typeof V9OPS.classifyPermitError === 'function') {
+        const cls = V9OPS.classifyPermitError(e);
+        if (cls && cls.kind === V9OPS.OUTCOME.NGINX_403) { handleDirectIpBan({ reason: 'nginx403' }).catch(() => { }); }
+      }
+    } catch (x) { }
     return { ok: false, error: e, proxyId: gate.proxyId };
   }
 }
@@ -8481,10 +10434,23 @@ function buildInstance(w) {
   // v1.13.0 (2.txt): 钱包角色 —— 列表账号(资金账户)只出资不参与游戏；游戏钱包(脚本生成)才入场
   const role = walletRoleOf(w);
   const st = String(w.STATUS || '').toLowerCase();
+  const reserve = isReserveWalletRecord(w);
+  // v1.14.0: 官方每日限制标记(只标记当天；到期时间已过则不再生效，由 clearExpiredDailyLimits 清理记录)
+  let dailyLimited = null;
+  if (w.DAILY_LIMITED === true || st === 'daily_limited' || w.DAILY_LIMITED_UNTIL) {
+    const untilMs = Date.parse(String(w.DAILY_LIMITED_UNTIL || '')) || 0;
+    const day = String(w.DAILY_LIMITED_DAY || '');
+    if ((untilMs && Date.now() < untilMs) || (!untilMs && day && day === cstDayKey(Date.now()))) {
+      dailyLimited = { scopes: parseDailyLimitedScopes(w), until: untilMs || nextCstMidnightMs(Date.now()), day, reason: w.DAILY_LIMITED_REASON || null };
+    }
+  }
   const inst = {
     conf: w, pk: w.pk, address: w.wallet.address, wallet: null, provider: null, queue: null, usdt: null,
     referrer: w.REFERRER,
-    role, canPlay: role === 'game',
+    role, canPlay: role === 'game' && !reserve, reserve,
+    dailyLimited,
+    minerActive: w.MINER_ACTIVE === true,
+    minerProtectedUntil: Date.parse(w.MINER_UNTIL || '') || 0,
     fundedBy: String(w.FUNDED_BY || w.SOURCE || '').trim() || null,
     // 日终归集后(STATUS=swept/empty)的游戏钱包，在次日重新注资前不参与入场；隔离(quarantined)的钱包重启后也不再入场
     swept: role === 'game' && (st === 'swept' || st === 'empty'),
@@ -8522,7 +10488,7 @@ async function createAndFundWorkingWallet({ reason = 'auto', replaced = null } =
   const rec = {
     PRIVATE_KEY: wl.privateKey.replace(/^0x/, ''), ADDRESS: wl.address, REFERRER: funderInst.referrer || ZERO_ADDR,
     ROLE: 'game', SOURCE: funderInst.address, FUNDED_BY: funderInst.address,
-    ORIGIN: 'auto-created', MANAGED: true, CREATED_AT: new Date().toISOString(),
+    ORIGIN: 'auto-created', MANAGED: true, ENABLED: true, CREATED_AT: new Date().toISOString(),
     REASON: String(reason).slice(0, 80), STATUS: 'active',
   };
   if (replaced) rec.REPLACED = replaced;
@@ -8534,23 +10500,15 @@ async function createAndFundWorkingWallet({ reason = 'auto', replaced = null } =
   ok('SYS', `[新钱包] 已创建并加密登记: ${wl.address} (来源资金账户 ${funderInst.address}; 原因 ${reason}); 私钥不落日志`);
   if (CFG.WALLET_AUTO_FUND) {
     try {
-      const bnb = ethers.parseEther(String(CFG.WALLET_FUND_BNB));
-      if (bnb > 0n) {
-        const r1 = await sendTxResult(funderInst, { label: `[新钱包] 下发 gas ${CFG.WALLET_FUND_BNB} BNB → ${wl.address.slice(0, 10)}…`, native: true, to: wl.address, value: bnb });
-        if (r1.ok) ok('SYS', `[新钱包] 已下发最小运营 BNB gas: ${CFG.WALLET_FUND_BNB} BNB`); else warn('SYS', `[新钱包] 下发 gas 失败: ${r1.failure || 'unknown'}`);
-      }
-      const usdt = ethers.parseUnits(String(CFG.WALLET_FUND_USDT), 18);
-      if (usdt > 0n) {
-        const r2 = await sendTxResult(funderInst, { label: `[新钱包] 下发门票额度 ${CFG.WALLET_FUND_USDT} USDT → ${wl.address.slice(0, 10)}…`, contract: funderInst.usdt, method: 'transfer', args: [wl.address, usdt] });
-        if (r2.ok) ok('SYS', `[新钱包] 已下发必要门票资金: ${CFG.WALLET_FUND_USDT} USDT`); else warn('SYS', `[新钱包] 下发 USDT 失败: ${r2.failure || 'unknown'}`);
-      }
-      const ftsFund = Number(CFG.WALLET_FUND_FTS) > 0 ? ethers.parseUnits(String(CFG.WALLET_FUND_FTS), 18) : 0n;
-      if (ftsFund > 0n) {
-        const r3 = await sendTxResult(funderInst, { label: `[新钱包] 下发 FTS 门票额度 ${CFG.WALLET_FUND_FTS} FTS → ${wl.address.slice(0, 10)}…`, contract: funderInst.ftsToken, method: 'transfer', args: [wl.address, ftsFund] });
-        if (r3.ok) ok('SYS', `[新钱包] 已下发 FTS 门票资金: ${CFG.WALLET_FUND_FTS} FTS`); else warn('SYS', `[新钱包] 下发 FTS 失败: ${r3.failure || 'unknown'}`);
-      }
+      const fr = await withTransferLock(wl.address, 'fund', () => sendInitialFunds(funderInst, wl.address, { reason }));
+      if (fr && fr.busy) warn('SYS', '[新钱包] 该地址正在其它资金操作中，跳过本次下发');
     } catch (e) { warn('SYS', '[新钱包] 下发运营资金异常: ' + formatError(e)); }
   }
+  // v1.14.0 #4: 记录注资时间(用于每日转出判定: 第一天未转出 → 第二天空闲补转出)
+  rec.LAST_FUNDED_AT = new Date().toISOString();
+  rec.FUND_DAY = cstDayKey(Date.now());
+  rec.LAST_FUNDED_BY = funderInst.address;
+  try { writeWalletsPlain(r.plain, { quiet: true }); } catch (e) { }
   const w = Object.assign({}, rec, { pk: wl.privateKey, wallet: wl });
   const inst = buildInstance(w);
   instances.push(inst);
@@ -8588,6 +10546,7 @@ function isManagedWorkingWallet(w, protectedSet) {
   const addr = String(w.ADDRESS).toLowerCase();
   if (protectedSet && protectedSet.has(addr)) return false;
   if (w.ROLE === 'list' || w.ROLE === 'parent' || w.ROLE === 'main' || w.PROTECTED === true) return false;
+  if (isReserveWalletRecord(w)) return false;   // v1.14.0: 储备账号(ENABLED=false / STATUS=reserve)不参与任何调用/归集
   // 游戏钱包(脚本生成并添加)都归集；用户添加的列表账号(资金账户)永不归集
   return w.MANAGED === true || w.ORIGIN === 'auto-created' || w.SWEEPABLE === true || w.ROLE === 'game';
 }
@@ -8728,60 +10687,98 @@ async function sweepAllWallets({ trigger = 'manual', only = null, keepStatus = f
   const dust = sweepDustWeiMap();
   const nativeDust = dust.BNB || 0n;
   const results = [];
+  const markPendingSweep = (w, err) => {
+    if (!w) return;
+    w.PENDING_SWEEP = true;
+    if (!w.PENDING_SWEEP_SINCE) w.PENDING_SWEEP_SINCE = new Date().toISOString();
+    w.SWEEP_FAILED_AT = new Date().toISOString();
+    w.SWEEP_LAST_ERROR = String(err || '').slice(0, 200);
+    w.PENDING_SWEEP_DAY = cstDayKey(Date.now());
+    w.SWEEP_ATTEMPTS = (w.SWEEP_ATTEMPTS || 0) + 1;
+  };
   for (const w of working) {
     const addr = ethers.getAddress(String(w.ADDRESS).toLowerCase());
-    const target = sweepTargetFor(w);
-    if (!target) { warn('SYS', `[归集] ${addr} 没有归集目标(未配置 SWEEP_ACCOUNT/WALLET_PARENT_ACCOUNT 且无 FUNDED_BY/SOURCE)，跳过`); results.push({ address: addr, ok: false, status: 'no-target' }); continue; }
-    // 每个钱包的归集白名单: 全局白名单(若非空) + 它自己的出资账户(来自 wallets.json 的受保护资金账户)
-    const funder = String(w.FUNDED_BY || w.SOURCE || '').trim();
-    const wl = (whitelist.length && /^0x[a-fA-F0-9]{40}$/.test(funder) && target.toLowerCase() === funder.toLowerCase() && !whitelist.some(x => String(x).toLowerCase() === funder.toLowerCase())) ? [...whitelist, funder] : whitelist;
-    const safety = V9OPS.sweepSafety({ wallet: addr, target, whitelist: wl, protectedAddresses: [...protSet] });
-    if (!safety.ok) { warn('SYS', `[归集] 拒绝 ${addr}: ${safety.code} ${safety.message || ''}`); results.push({ address: addr, ok: false, status: 'refused', reason: safety.code }); continue; }
-    if (!OPS.pkByAddr.has(addr.toLowerCase())) { warn('SYS', `[归集] 缺少 ${addr} 的私钥，跳过`); results.push({ address: addr, ok: false, status: 'no-key' }); continue; }
-    // v1.13.0: 归集前 gas 预补 — 钱包还有代币但 BNB 不够付归集 gas 时，先由列表账户补一小笔 gas，保证代币能转回(不留在游戏钱包里)
-    try { await topUpSweepGas(chain, addr, target, CFG.SWEEP_TOKENS.map(s => String(s).toUpperCase()), CFG.SWEEP_GAS_RESERVE_PCT, dust); }
-    catch (e) { warnOnce('SYS', `[归集] 预补 gas 检查异常: ${formatError(e).slice(0, 120)}`, 60000); }
-    let res;
+    const rec = all.find(x => String(x.ADDRESS || '').toLowerCase() === addr.toLowerCase());
+    // v1.14.0 #4: 转入/转出互斥 — 该钱包正在转入(资金账户补款/注资)或其它资金操作时，暂缓转出，避免转入/转出冲突
+    const addrKey = addr.toLowerCase();
+    const held = transferLockHeld(addrKey);
+    if (held && held.kind !== 'sweep') {
+      warnOnce('SYS', `[归集] 钱包 ${addr} 正在转入/其它资金操作(${held.kind}) → 暂缓转出(避免与转入冲突)，待空闲后重试`, 60000);
+      markPendingSweep(rec, 'transfer-busy:' + held.kind);
+      results.push({ address: addr, ok: false, status: 'transfer-busy', target: sweepTargetFor(w) });
+      continue;
+    }
+    const lockEntry = held ? null : { kind: 'sweep', at: Date.now() };
+    if (lockEntry) OPS.transferBusy.set(addrKey, lockEntry);
     try {
-      res = await V9OPS.runWalletSweep({
-        wallet: addr, target, chain,
-        tokens: CFG.SWEEP_TOKENS.map(s => String(s).toUpperCase()),
-        whitelist: wl, protectedAddresses: [...protSet], dustWei: dust, nativeDustWei: nativeDust,
-        bufferPct: CFG.SWEEP_GAS_RESERVE_PCT,
-        onEvent: (ev, d) => {
-          if (ev === 'swept') info(addr, `[归集] ${d.asset} 已归集 ${d.amount} → ${target} tx=${d.hash}`);
-          else if (ev === 'skipped') info(addr, `[归集] 跳过 ${d.asset}: ${d.reason}`);
-          else if (ev === 'failed' || ev === 'refused') warn(addr, `[归集] ${d.asset || ''} ${ev}: ${d.error || d.code || ''}`);
-          else if (ev === 'send-failed') warn(addr, `[归集] ${d.asset || ''} 发送失败(第 ${d.attempt} 次): ${d.error || ''} → 换节点重试`);
-        },
-      });
-    } catch (e) { res = { ok: false, status: 'failed', error: String(e && e.message || e), swept: [], skipped: [] }; }
-    results.push({ address: addr, ok: res.ok, status: res.status, swept: res.swept || [], skipped: res.skipped || [], error: res.error || res.reason || null, target });
-    if (res.ok) {
-      const rec = all.find(x => String(x.ADDRESS || '').toLowerCase() === addr.toLowerCase());
-      const inst = instances.find(i => i && i.address.toLowerCase() === addr.toLowerCase());
-      // 已隔离(quarantined)的钱包: 资金照常转回列表账户，但记录保持 STATUS=quarantined(不可进行游戏、次日不会被重新注资)
-      const quarantined = keepStatus || (rec && String(rec.STATUS || '').toLowerCase() === 'quarantined') || !!(inst && inst.quarantined);
-      const sweptAt = new Date().toISOString();
-      if (rec) {
-        if (!quarantined) rec.STATUS = res.status === 'swept' ? 'swept' : 'empty';
-        rec.SWEPT_AT = sweptAt; rec.SWEPT_TRIGGER = trigger; rec.SWEPT_TARGET = target;
-        if (quarantined) rec.QUARANTINE_SWEEP_AT = sweptAt;
-      }
-      if (inst) {
-        if (quarantined) {
-          if (inst.conf) { inst.conf.STATUS = 'quarantined'; inst.conf.SWEPT_AT = sweptAt; }
-        } else {
-          inst.swept = true;
-          if (inst.conf) inst.conf.STATUS = rec ? rec.STATUS : inst.conf.STATUS;
+      const target = sweepTargetFor(w);
+      if (!target) { warn('SYS', `[归集] ${addr} 没有归集目标(未配置 SWEEP_ACCOUNT/WALLET_PARENT_ACCOUNT 且无 FUNDED_BY/SOURCE)，跳过`); markPendingSweep(rec, 'no-target'); results.push({ address: addr, ok: false, status: 'no-target' }); continue; }
+      // 每个钱包的归集白名单: 全局白名单(若非空) + 它自己的出资账户(来自 wallets.json 的受保护资金账户)
+      const funder = String(w.FUNDED_BY || w.SOURCE || '').trim();
+      const wl = (whitelist.length && /^0x[a-fA-F0-9]{40}$/.test(funder) && target.toLowerCase() === funder.toLowerCase() && !whitelist.some(x => String(x).toLowerCase() === funder.toLowerCase())) ? [...whitelist, funder] : whitelist;
+      const safety = V9OPS.sweepSafety({ wallet: addr, target, whitelist: wl, protectedAddresses: [...protSet] });
+      if (!safety.ok) { warn('SYS', `[归集] 拒绝 ${addr}: ${safety.code} ${safety.message || ''}`); markPendingSweep(rec, safety.code); results.push({ address: addr, ok: false, status: 'refused', reason: safety.code }); continue; }
+      if (!OPS.pkByAddr.has(addr.toLowerCase())) { warn('SYS', `[归集] 缺少 ${addr} 的私钥，跳过`); markPendingSweep(rec, 'no-key'); results.push({ address: addr, ok: false, status: 'no-key' }); continue; }
+      if (rec) rec.SWEEP_ATTEMPTED_AT = new Date().toISOString();
+      // v1.13.0: 归集前 gas 预补 — 钱包还有代币但 BNB 不够付归集 gas 时，先由列表账户补一小笔 gas，保证代币能转回(不留在游戏钱包里)
+      try { await topUpSweepGas(chain, addr, target, CFG.SWEEP_TOKENS.map(s => String(s).toUpperCase()), CFG.SWEEP_GAS_RESERVE_PCT, dust); }
+      catch (e) { warnOnce('SYS', `[归集] 预补 gas 检查异常: ${formatError(e).slice(0, 120)}`, 60000); }
+      let res;
+      try {
+        res = await V9OPS.runWalletSweep({
+          wallet: addr, target, chain,
+          tokens: CFG.SWEEP_TOKENS.map(s => String(s).toUpperCase()),
+          whitelist: wl, protectedAddresses: [...protSet], dustWei: dust, nativeDustWei: nativeDust,
+          bufferPct: CFG.SWEEP_GAS_RESERVE_PCT,
+          onEvent: (ev, d) => {
+            if (ev === 'swept') info(addr, `[归集] ${d.asset} 已归集 ${d.amount} → ${target} tx=${d.hash}`);
+            else if (ev === 'skipped') info(addr, `[归集] 跳过 ${d.asset}: ${d.reason}`);
+            else if (ev === 'failed' || ev === 'refused') warn(addr, `[归集] ${d.asset || ''} ${ev}: ${d.error || d.code || ''}`);
+            else if (ev === 'send-failed') warn(addr, `[归集] ${d.asset || ''} 发送失败(第 ${d.attempt} 次): ${d.error || ''} → 换节点重试`);
+          },
+        });
+      } catch (e) { res = { ok: false, status: 'failed', error: String(e && e.message || e), swept: [], skipped: [] }; }
+      results.push({ address: addr, ok: res.ok, status: res.status, swept: res.swept || [], skipped: res.skipped || [], error: res.error || res.reason || null, target });
+      if (res.ok) {
+        const inst = instances.find(i => i && i.address.toLowerCase() === addr.toLowerCase());
+        // 已隔离(quarantined)的钱包: 资金照常转回列表账户，但记录保持 STATUS=quarantined(不可进行游戏、次日不会被重新注资)
+        const quarantined = keepStatus || (rec && String(rec.STATUS || '').toLowerCase() === 'quarantined') || !!(inst && inst.quarantined);
+        const sweptAt = new Date().toISOString();
+        if (rec) {
+          if (!quarantined) rec.STATUS = res.status === 'swept' ? 'swept' : 'empty';
+          rec.SWEPT_AT = sweptAt; rec.LAST_SWEEP_AT = sweptAt; rec.SWEEP_DAY = cstDayKey(Date.now());
+          rec.SWEEP_TRIGGER = trigger; rec.SWEEP_TARGET = target;
+          rec.PENDING_SWEEP = false; rec.SWEEP_ATTEMPTS = 0;
+          delete rec.PENDING_SWEEP_SINCE; delete rec.SWEEP_FAILED_AT; delete rec.SWEEP_LAST_ERROR; delete rec.PENDING_SWEEP_DAY; delete rec.SWEEP_LAST_ERROR;
+          if (quarantined) rec.QUARANTINE_SWEEP_AT = sweptAt;
+          if (!quarantined && (rec.DAILY_LIMITED || String(rec.STATUS || '').toLowerCase() === 'daily_limited' || rec.DAILY_LIMITED_UNTIL)) {
+            // 归集后状态为 swept/empty；保留每日限制历史时间，清除当日标记(转出完成后该标记不再影响判定)
+            rec.DAILY_LIMIT_LAST_MARK_AT = rec.DAILY_LIMITED_AT || rec.DAILY_LIMIT_LAST_MARK_AT || null;
+            rec.DAILY_LIMIT_LAST_REASON = rec.DAILY_LIMITED_REASON || rec.DAILY_LIMIT_LAST_REASON || null;
+            if (V9OPS && typeof V9OPS.clearDailyLimitFields === 'function') V9OPS.clearDailyLimitFields(rec);
+            else { delete rec.DAILY_LIMITED; delete rec.DAILY_LIMITED_SCOPE; delete rec.DAILY_LIMITED_DAY; delete rec.DAILY_LIMITED_UNTIL; delete rec.DAILY_LIMITED_REASON; delete rec.DAILY_LIMITED_AT; delete rec.DAILY_LIMITED_PREV_STATUS; }
+          }
         }
-        if (OPS.affinity) { OPS.affinity.releaseWallet(addr); scheduleSaveBindings(); }
+        if (inst) {
+          if (quarantined) {
+            if (inst.conf) { inst.conf.STATUS = 'quarantined'; inst.conf.SWEPT_AT = sweptAt; }
+          } else {
+            inst.swept = true;
+            inst.dailyLimited = null;
+            if (inst.conf) { inst.conf.STATUS = rec ? rec.STATUS : inst.conf.STATUS; inst.conf.SWEPT_AT = sweptAt; inst.conf.SWEEP_DAY = cstDayKey(Date.now()); inst.conf.PENDING_SWEEP = false; }
+          }
+          if (OPS.affinity) { OPS.affinity.releaseWallet(addr); scheduleSaveBindings(); }
+        }
+        const desc = `${res.status} 归集 ${(res.swept || []).length} 笔[${(res.swept || []).map(x => x.asset).join(',') || '-'}], 跳过 ${(res.skipped || []).length} 项`;
+        if (quarantined) ok(addr, `[归集] 完成: ${desc}; 钱包保持 已隔离(quarantined，不可进行游戏)，资金已转回列表账户 ${target}`);
+        else ok(addr, `[归集] 完成: ${desc}; 钱包标记 ${res.status === 'swept' ? '已归集(swept)' : '空(empty)'} 待回收`);
+      } else {
+        warn(addr, `[归集] 失败: ${res.status} ${res.error || res.reason || ''}`);
+        markPendingSweep(rec, res.status + ' ' + (res.error || res.reason || ''));
+        warnOnce(addr, `[归集] 已标记待转出(PENDING_SWEEP): ${addr} 本次未转出 → 第二天/空闲时补转出，且完成前暂缓转入(避免转入/转出冲突)`, 120000);
       }
-      const desc = `${res.status} 归集 ${(res.swept || []).length} 笔[${(res.swept || []).map(x => x.asset).join(',') || '-'}], 跳过 ${(res.skipped || []).length} 项`;
-      if (quarantined) ok(addr, `[归集] 完成: ${desc}; 钱包保持 已隔离(quarantined，不可进行游戏)，资金已转回列表账户 ${target}`);
-      else ok(addr, `[归集] 完成: ${desc}; 钱包标记 ${res.status === 'swept' ? '已归集(swept)' : '空(empty)'} 待回收`);
-    } else {
-      warn(addr, `[归集] 失败: ${res.status} ${res.error || res.reason || ''}`);
+    } finally {
+      if (lockEntry && OPS.transferBusy.get(addrKey) === lockEntry) OPS.transferBusy.delete(addrKey);
     }
   }
   try { writeWalletsPlain({ wallets: all }, { quiet: true }); } catch (e) { warn('SYS', '[归集] 更新 wallets.json 失败: ' + e.message); }
@@ -8815,7 +10812,7 @@ async function reactivateSweptGameWallets({ trigger = 'schedule', force = false 
   try { plain = readWalletsPlain().plain; } catch (e) { warn('SYS', '[回收注资] 读取 wallets.json 失败: ' + e.message); return { ok: false, reactivated: 0, remaining: 1, reason: 'wallets-unreadable' }; }
   const all = plain.wallets || [];
   const pending = all.filter(w => {
-    if (!isGameWalletRecord(w) || w.PROTECTED === true || w.ROLE === 'list') return false;
+    if (!isGameWalletRecord(w) || isReserveWalletRecord(w) || w.PROTECTED === true || w.ROLE === 'list') return false;
     const st = String(w.STATUS || '').toLowerCase();
     if (st !== 'swept' && st !== 'empty') return false;
     const sweptDay = w.SWEPT_AT ? cstDayKey(Date.parse(w.SWEPT_AT)) : '';
@@ -8831,10 +10828,17 @@ async function reactivateSweptGameWallets({ trigger = 'schedule', force = false 
     const inst = instances.find(i => i && i.address.toLowerCase() === addr.toLowerCase());
     if (!inst) { warn('SYS', `[回收注资] ${addr} 不在当前实例列表中，跳过`); results.push({ address: addr, ok: false, reason: 'no-instance' }); continue; }
     if (inst.quarantined) continue;
+    // v1.14.0 #4: 转入/转出互斥 — 钱包有待转出(PENDING_SWEEP)或正在转出/其它资金操作时，暂缓注资(先转出，避免矛盾)
+    const rHeld = transferLockHeld(addr);
+    if (w.PENDING_SWEEP === true || String(w.STATUS || '').toLowerCase() === 'pending_sweep' || (rHeld && rHeld.kind !== 'fund')) {
+      warnOnce('SYS', `[回收注资] ${addr} 存在待转出/其它资金操作(${rHeld ? rHeld.kind : 'pending-sweep'}) → 暂缓注资(先完成转出，避免转入/转出冲突)，保持 swept 状态待下次重试`, 120000);
+      results.push({ address: addr, ok: false, reason: 'pending-sweep-or-busy' });
+      continue;
+    }
     if (!CFG.WALLET_AUTO_FUND) {
       // 没有自动下发资金: 仅把钱包状态恢复为 active(资金由用户自己转)
-      w.STATUS = 'active'; w.REACTIVATED_AT = new Date().toISOString();
-      if (inst.conf) inst.conf.STATUS = 'active';
+      w.STATUS = 'active'; w.REACTIVATED_AT = new Date().toISOString(); w.LAST_FUNDED_AT = w.REACTIVATED_AT; w.FUND_DAY = cstDayKey(Date.now());
+      if (inst.conf) { inst.conf.STATUS = 'active'; inst.conf.FUND_DAY = w.FUND_DAY; }
       inst.swept = false; inst.nonce = null; inst.bnbCache = null;
       refreshInstanceScheduling(inst);
       reactivated++; results.push({ address: addr, ok: true });
@@ -8844,6 +10848,9 @@ async function reactivateSweptGameWallets({ trigger = 'schedule', force = false 
     try { funder = await resolveFunderFor(inst); } catch (e) { funder = null; }
     if (!funder) { warn('SYS', `[回收注资] ${addr} 没有可用资金账户(列表账号)，无法重新注资，保持 swept 状态`); results.push({ address: addr, ok: false, reason: 'no-funder' }); continue; }
     const shortAddr = addr.slice(0, 10) + '…';
+    const fundLock = { kind: 'fund', at: Date.now() };
+    OPS.transferBusy.set(addr.toLowerCase(), fundLock);
+    try {
     let okAll = true;
     // v1.13.0: 重试时先看钱包现有余额 —— 上次部分成功(如 gas 已到、门票失败)时只补缺的那项，不重复下发(多发也只会多一笔转账，资金不会丢)
     const readBal = async fn => { try { return BigInt(await mgr.rpc(fn, null, inst.node)); } catch (e) { return null; } };
@@ -8882,13 +10889,14 @@ async function reactivateSweptGameWallets({ trigger = 'schedule', force = false 
       }
     }
     if (!okAll) { results.push({ address: addr, ok: false }); continue; }
-    w.STATUS = 'active'; w.REACTIVATED_AT = new Date().toISOString(); w.LAST_FUNDED_AT = w.REACTIVATED_AT; w.LAST_FUNDED_BY = funder.address;
-    if (inst.conf) { inst.conf.STATUS = 'active'; inst.conf.LAST_FUNDED_BY = funder.address; }
+    w.STATUS = 'active'; w.REACTIVATED_AT = new Date().toISOString(); w.LAST_FUNDED_AT = w.REACTIVATED_AT; w.FUND_DAY = cstDayKey(Date.now()); w.LAST_FUNDED_BY = funder.address; w.PENDING_SWEEP = false;
+    if (inst.conf) { inst.conf.STATUS = 'active'; inst.conf.LAST_FUNDED_BY = funder.address; inst.conf.FUND_DAY = w.FUND_DAY; inst.conf.PENDING_SWEEP = false; }
     inst.swept = false; inst.nonce = null; inst.bnbCache = null; inst.lastTxFailure = null;
     refreshInstanceScheduling(inst);
     reactivated++;
     results.push({ address: addr, ok: true, funder: funder.address });
     ok(addr, `[回收注资] 已由资金账户 ${funder.address} 重新注资(${CFG.WALLET_FUND_USDT} USDT + ${CFG.WALLET_FUND_BNB} BNB${Number(CFG.WALLET_FUND_FTS) > 0 ? ' + ' + CFG.WALLET_FUND_FTS + ' FTS' : ''})，重新进入今日调度`);
+    } finally { if (OPS.transferBusy.get(addr.toLowerCase()) === fundLock) OPS.transferBusy.delete(addr.toLowerCase()); }
   }
   if (reactivated) { try { writeWalletsPlain({ wallets: all }, { quiet: true }); } catch (e) { warn('SYS', '[回收注资] 更新 wallets.json 失败: ' + e.message); } }
   reassessCapacity('wallet-reactivated');
@@ -8952,6 +10960,34 @@ function startSweepScheduler() {
     };
     setInterval(tickFund, Math.max(1000, CFG.SWEEP_CHECK_MS));
     info('SYS', `[回收注资] 次日重新注资已开启: 每日 ${CFG.GAME_WALLET_FUND_TIME}(UTC+8) 由资金账户(列表账号)给昨日归集的游戏钱包重新注资 BNB gas + USDT 门票，重新进入当天调度`);
+  }
+  // ================= v1.14.0 (1.txt): 每日维护定时器 =================
+  // #3 每日限制标记到期自动取消(次日 UTC+8 00:00) | #4 隔日未转出 → 空闲补转出 | #3 储备稳定 | #3 安全删除 | #6 矿机扫描
+  setTimeout(async () => {
+    try { clearExpiredDailyLimits({ trigger: 'startup' }); } catch (e) { }
+    try { if (CFG.SWEEP_ENABLED && CFG.SWEEP_IDLE_RETRY) await retryOverdueSweeps({ trigger: 'startup-idle' }); } catch (e) { }
+  }, 3000);
+  setInterval(() => { try { clearExpiredDailyLimits({ trigger: 'schedule' }); } catch (e) { } }, 30000);
+  setInterval(async () => {
+    try { if (CFG.SWEEP_ENABLED && CFG.SWEEP_IDLE_RETRY) await retryOverdueSweeps({ trigger: 'idle-tick' }); }
+    catch (e) { warnOnce('SYS', '[归集] 隔日补转出定时器异常: ' + formatError(e), 60000); }
+  }, Math.max(10000, Number(CFG.SWEEP_RETRY_MS) || 60000));
+  if (CFG.WALLET_RESERVE_COUNT > 0) {
+    setInterval(() => { ensureReserveWallets('schedule', { quiet: true }).catch(() => { }); }, 300000);
+  }
+  if (CFG.WALLET_AUTO_DELETE) {
+    const tickClean = async () => {
+      try { await cleanupSafeWallets({ trigger: 'schedule' }); }
+      catch (e) { warnOnce('SYS', '[钱包清理] 定时器异常: ' + formatError(e), 60000); }
+    };
+    const t0 = setTimeout(tickClean, Math.max(1000, Number(CFG.WALLET_CLEANUP_INITIAL_DELAY_MS) || 60000));
+    if (t0 && typeof t0.unref === 'function') t0.unref();
+    setInterval(tickClean, Math.max(5000, Number(CFG.WALLET_CLEANUP_MS) || 600000));
+  }
+  if (CFG.MINER_TRACK) {
+    const t1 = setTimeout(() => { runMinerScanAll({ trigger: 'startup' }).catch(() => { }); }, 6000);
+    if (t1 && typeof t1.unref === 'function') t1.unref();
+    setInterval(() => { runMinerScanAll({ trigger: 'schedule' }).catch(() => { }); }, Math.max(10000, Number(CFG.MINER_SCAN_MS) || 900000));
   }
 }
 
@@ -9657,7 +11693,7 @@ async function approveEntryAllowance(inst, opts) {
       contract: tokenContract, method: 'approve', args: [spender, amt]
     });
     let r = await attempt(target);
-    const hardFail = x => x.failure === 'precheck' || x.failure === 'reverted' || x.failure === 'business-permanent';
+    const hardFail = x => x.failure === 'precheck' || x.failure === 'reverted' || x.failure === 'business-permanent' || x.failure === 'daily-limit';
     if (!r.ok && allowance > 0n && hardFail(r)) {
       info(inst.address, `[${tag}] ${label} 当前授权非零，先清零再授权(兼容需归零的代币)`);
       const z = await attempt(0n);
@@ -10016,7 +12052,7 @@ async function sendTxInner(inst, opt) {
           // 业务状态(precheck revert)不是故障: 已入场/已满/今日场次用完/已领取等，降级为提醒
           const rv = `${decodeRevert(e) || ''} ${rpcDetail(e)}`;
           if (PERMANENT_TX_REVERT_RE.test(rv)) {
-            inst.lastTxFailure = 'business-permanent';
+            inst.lastTxFailure = /daily\s*round\s*limit/i.test(rv) ? 'daily-limit' : 'business-permanent';
             warnOnce(inst.address, `${opt.label} 预检未通过(业务状态，正常): ${formatError(e).slice(0, 140)}`, 60000);
             return false;
           }
@@ -10173,7 +12209,7 @@ async function sendTxInner(inst, opt) {
         }
         if (c === 'CALL_EXCEPTION') {
           const rv = `${decodeRevert(e) || ''} ${rpcDetail(e)}`;
-          if (PERMANENT_TX_REVERT_RE.test(rv)) inst.lastTxFailure = 'business-permanent';
+          if (PERMANENT_TX_REVERT_RE.test(rv)) inst.lastTxFailure = /daily\s*round\s*limit/i.test(rv) ? 'daily-limit' : 'business-permanent';
           else inst.lastTxFailure = 'reverted';
           err(inst.address, `${opt.label} 合约调用失败(revert): ${formatError(e)}`);
           inst.nonce = null;
@@ -10202,7 +12238,7 @@ async function sendTxInner(inst, opt) {
             return false;
           }
           if (/execution reverted/i.test(detail)) {
-            if (PERMANENT_TX_REVERT_RE.test(detail)) inst.lastTxFailure = 'business-permanent';
+            if (PERMANENT_TX_REVERT_RE.test(detail)) inst.lastTxFailure = /daily\s*round\s*limit/i.test(detail) ? 'daily-limit' : 'business-permanent';
             else inst.lastTxFailure = 'reverted';
             err(inst.address, `${opt.label} 合约调用失败(revert): ${detail.slice(0, 160)}`);
             inst.nonce = null;
@@ -10397,6 +12433,8 @@ async function isCircuitTripped(star = 'v9') {
 // 与 V9 的 getSharedState 分开缓存：FStar 有自己的 expectedRound/getRoundInfo/roomConfigs。
 const FSTAR_ROOM_NAMES = { 0: '微光启星厅', 1: '星辉初耀厅', 2: '流星聚能厅', 3: '炽星熔炉厅', 4: '曜金恒星厅', 5: '永恒天星殿' };
 const fstarSharedCache = { height: -1, at: 0, rooms: null };
+// v1.14.0: FStar 官方每日场次状态(用于"达到官方每日限制 → 钱包标记仅当天")
+const fstarRuntimeState = { at: 0, exhausted: false, allExhausted: false, exhaustedRooms: 0, activeRooms: 0 };
 const fstarRoomCfgCache = new Map();
 function fstarRoomLabel(room, ticketFts) {
   const nm = FSTAR_ROOM_NAMES[room] ? `${FSTAR_ROOM_NAMES[room]}` : `房间${room}`;
@@ -10415,6 +12453,7 @@ async function getFStarRoomCfg(room) {
 }
 async function getFStarSharedState(height) {
   if (fstarSharedCache.rooms && fstarSharedCache.height === height && Date.now() - fstarSharedCache.at < 3000) return fstarSharedCache.rooms;
+  let exhaustedRooms = 0, activeRooms = 0;
   const pairs = await Promise.all(CFG.FSTAR_ROOMS.map(async room => {
     try {
       const [expectedRaw, remainingRaw] = await Promise.all([
@@ -10424,7 +12463,7 @@ async function getFStarSharedState(height) {
       const expected = Number(expectedRaw);
       if (!(expected > 0)) return null;
       // 官方每日 3 个波次；今日额度用完时直接跳过，避免每块重复读必然 revert 的 getRoundInfo。
-      if (remainingRaw !== null && Number(remainingRaw) <= 0) return null;
+      if (remainingRaw !== null && Number(remainingRaw) <= 0) { exhaustedRooms++; return null; }
       const [info, cfg, remaining2] = await Promise.all([
         readConsensus(p => fstarQueueOf(p).getRoundInfo(room, expected), 'fstarRoundInfo').catch(() => null),
         getFStarRoomCfg(room),
@@ -10432,6 +12471,7 @@ async function getFStarSharedState(height) {
       ]);
       if (!info || !cfg) return null;
       if (cfg.enabled === false) return null;
+      activeRooms++;
       return [room, {
         rId: expected,
         count: Number(info.entryCount),
@@ -10450,6 +12490,11 @@ async function getFStarSharedState(height) {
   }));
   const rooms = {};
   for (const pair of pairs) if (pair) rooms[pair[0]] = pair[1];
+  fstarRuntimeState.at = Date.now();
+  fstarRuntimeState.exhaustedRooms = exhaustedRooms;
+  fstarRuntimeState.activeRooms = activeRooms;
+  fstarRuntimeState.exhausted = exhaustedRooms > 0 && activeRooms === 0;
+  fstarRuntimeState.allExhausted = exhaustedRooms > 0 && activeRooms === 0;
   if (Object.keys(rooms).length) {
     fstarSharedCache.height = height; fstarSharedCache.at = Date.now(); fstarSharedCache.rooms = rooms;
   }
@@ -10489,9 +12534,11 @@ async function drainPending(inst) {
 // 计数持久化到 entry-counter.json，按本地日期切天，重启不清零。
 // 全局 DAILY_ENTRY_LIMIT 限制所有账号总和；账号 conf.DAILY_ENTRY_LIMIT 单独限制该账号(0=不额外限制)。
 const ENTRY_COUNTER_FILE = path.join(ROOT, 'entry-counter.json');
+// v1.14.0: 日界统一为 UTC+8(与官方 dailyRoundLimit 的 todayRoundsDay 一致)，并记录时间戳用于每日限制追踪。
+// 保持函数自包含(不依赖外部常量)，单测按函数名抽取时可独立运行。
 function todayKey() {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const d = new Date(Date.now() + 8 * 3600 * 1000);
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`;
 }
 function readEntryCounter() {
   const today = todayKey();
@@ -10543,7 +12590,14 @@ function recordEntry(inst) {
   if (DRY_RUN) return null;   // 演练不上链，不计入真实场次
   const c = readEntryCounter();
   c.total = (c.total || 0) + 1;
-  if (inst && inst.address) c.accounts[inst.address] = (c.accounts[inst.address] || 0) + 1;
+  const nowIso = new Date().toISOString();
+  c.updatedAt = nowIso; c.lastEntryAt = nowIso;
+  c.accountsAt = c.accountsAt || {};
+  c.accounts = c.accounts || {};
+  if (inst && inst.address) { c.accounts[inst.address] = (c.accounts[inst.address] || 0) + 1; c.accountsAt[inst.address] = nowIso; }
+  c.entries = Array.isArray(c.entries) ? c.entries : [];
+  c.entries.push({ at: nowIso, day: todayKey(), address: inst && inst.address ? inst.address : null, scope: 'v9' });
+  if (c.entries.length > 500) c.entries = c.entries.slice(-200);
   writeEntryCounter(c);
   return c;
 }
@@ -10581,7 +12635,13 @@ function recordFStarEntry(inst) {
   if (DRY_RUN) return null;
   const c = readFStarEntryCounter();
   c.total = (c.total || 0) + 1;
-  if (inst && inst.address) c.accounts[inst.address] = (c.accounts[inst.address] || 0) + 1;
+  const nowIso = new Date().toISOString();
+  c.updatedAt = nowIso; c.lastEntryAt = nowIso;
+  c.accountsAt = c.accountsAt || {};
+  if (inst && inst.address) { c.accounts[inst.address] = (c.accounts[inst.address] || 0) + 1; c.accountsAt[inst.address] = nowIso; }
+  c.entries = Array.isArray(c.entries) ? c.entries : [];
+  c.entries.push({ at: nowIso, day: todayKey(), address: inst && inst.address ? inst.address : null, scope: 'fstar' });
+  if (c.entries.length > 500) c.entries = c.entries.slice(-200);
   writeFStarEntryCounter(c);
   return c;
 }
@@ -10615,9 +12675,16 @@ async function snipeV9WithState(inst, rooms) {
     const key = `${room}:${st.rId}`;
     if (inst.acted.has(key)) continue;
     if (!st.enabled) { warnOnce(inst.address, `${roomLabel(room, st.ticketPrice)} 已停用，跳过`, 300000); continue; }
+    // v1.14.0 #3: 钱包被标记"达到官方每日限制"(仅标记当天，次日 UTC+8 自动取消)期间跳过入场，第二天自动恢复
+    if (isWalletDailyLimited(inst, 'v9')) {
+      warnOnce(inst.address, `[${roomLabel(room, st.ticketPrice)}] 跳过入场: 钱包每日限制标记中(V9 官方每日限制, 至 ${inst.dailyLimited ? new Date(inst.dailyLimited.until).toISOString() : '次日'} UTC+8 自动取消)`, 300000);
+      continue;
+    }
     // v1.10.0: 官方 V9 每日场次上限已满(UTC+8 日界)：不再申请许可，也不发必然 revert 的交易
     if (st.dailyLimitReached) {
       warnOnce(inst.address, `[${roomLabel(room, st.ticketPrice)}] V9 官方每日场次已用完(${st.todayRounds}/${st.dailyLimit})，跳过本轮，次日(UTC+8)自动重置`, 300000);
+      // v1.14.0 #3: 达到官方每日限制 → 钱包标记为不可用(只标记一天，第二天 UTC+8 00:00 自动取消)
+      markWalletDailyLimited(inst, { scope: 'v9', reason: `V9 官方每日场次已用完(${st.todayRounds}/${st.dailyLimit})` });
       continue;
     }
     // 注意不能用 !st.ticketPrice 判断: 0n 在 JS 里是 falsy，票价真为 0 时会被误判成"读不到票价"
@@ -10648,6 +12715,11 @@ async function snipeV9WithState(inst, rooms) {
     const pr = await acquirePermitViaOps(inst, { profile: 'v9', room, expectedRound: expRound.toString(), tag });
     if (pr.queued) continue;   // 代理容量已满 → 本轮排队等待冷却/轮换（不会在同一 IP 超额发证）
     if (!pr.ok) {
+      if (V9OPS && typeof V9OPS.isDailyLimitError === 'function' && V9OPS.isDailyLimitError(pr.error)) {
+        markWalletDailyLimited(inst, { scope: 'v9', reason: 'V9 许可接口返回官方每日限制: ' + formatError(pr.error).slice(0, 120) });
+        warnOnce(inst.address, `[${tag}] V9 官方每日限制(许可接口) → 钱包标记每日限制(仅标记一天，次日 UTC+8 自动取消)`, 300000);
+        continue;
+      }
       warnOnce(inst.address, `[${tag}] V9 许可申请失败，本轮跳过(未发交易): ${formatError(pr.error).slice(0, 200)}`, 30000);
       continue;
     }
@@ -10669,7 +12741,11 @@ async function snipeV9WithState(inst, rooms) {
       ]
     });
     if (txRes.ok) recordEntry(inst);       // 确认上链成功才计场次
-    else if (txRes.failure === 'business-permanent') {
+    else if (txRes.failure === 'daily-limit') {
+      // v1.14.0 #3: 链上 revert "daily round limit" → 官方每日限制 → 钱包标记仅当天
+      markWalletDailyLimited(inst, { scope: 'v9', reason: `V9 链上 revert: daily round limit (${tag})` });
+      info(inst.address, `[${tag}] V9 入场被链上每日限制拒绝(daily round limit) → 钱包标记每日限制(仅标记一天，次日 UTC+8 自动取消)`);
+    } else if (txRes.failure === 'business-permanent') {
       // v1.10.0: 链上业务规则明确拒绝(已入场/已满/每日上限等) —— 保留 acted，本轮不再重复申请许可
       info(inst.address, `[${tag}] V9 入场被链上业务规则拒绝，本轮不再重试(不重复申请许可)`);
     } else inst.acted.delete(key);     // 其他失败(许可/网络/超时)允许下一块重试
@@ -10777,6 +12853,17 @@ async function ensureFStarFunds(inst, ticketFts, room) {
 async function snipeFStarWithState(inst, rooms) {
   if (!inst || !CFG.FSTAR_ENABLED || !rooms) return;
   if (!inst.fstarActed) inst.fstarActed = new Set();
+  // v1.14.0 #3: 钱包处于 FStar 官方每日限制标记中(仅标记当天，次日 UTC+8 自动取消) → 今日不再尝试
+  if (isWalletDailyLimited(inst, 'fstar')) {
+    warnOnce(inst.address, `[FStar] 跳过 FStar 入场: 钱包每日限制标记中(FStar 官方每日限制, 至 ${inst.dailyLimited ? new Date(inst.dailyLimited.until).toISOString() : '次日'} UTC+8 自动取消)`, 300000);
+    return;
+  }
+  // 官方每日场次已用完(所有启用房间 roundsRemainingToday=0) → 钱包标记每日限制，仅标记一天
+  if (!Object.keys(rooms).length && fstarRuntimeState.allExhausted && Date.now() - fstarRuntimeState.at < 15000) {
+    markWalletDailyLimited(inst, { scope: 'fstar', reason: 'FStar 官方每日场次已用完(roundsRemainingToday=0)' });
+    warnOnce(inst.address, '[FStar] 官方每日场次已用完(roundsRemainingToday=0) → 钱包标记每日限制(仅标记一天，次日 UTC+8 自动取消)', 300000);
+    return;
+  }
   for (const room of CFG.FSTAR_ROOMS) {
     const st = rooms[room];
     if (!st) continue;
@@ -10814,6 +12901,11 @@ async function snipeFStarWithState(inst, rooms) {
     const fpr = await acquirePermitViaOps(inst, { profile: 'fstar', room, expectedRound: String(st.rId), tag });
     if (fpr.queued) continue;
     if (!fpr.ok) {
+      if (V9OPS && typeof V9OPS.isDailyLimitError === 'function' && V9OPS.isDailyLimitError(fpr.error)) {
+        markWalletDailyLimited(inst, { scope: 'fstar', reason: 'FStar 许可接口返回官方每日限制: ' + formatError(fpr.error).slice(0, 120) });
+        warnOnce(inst.address, `[${tag}] FStar 官方每日限制(许可接口) → 钱包标记每日限制(仅标记一天，次日 UTC+8 自动取消)`, 300000);
+        continue;
+      }
       warnOnce(inst.address, `[${tag}] FStar 许可申请失败，本轮跳过(未发交易): ${formatError(fpr.error).slice(0, 200)}`, 30000);
       continue;
     }
@@ -10835,7 +12927,10 @@ async function snipeFStarWithState(inst, rooms) {
       ]
     });
     if (txRes.ok) recordFStarEntry(inst);
-    else if (txRes.failure === 'business-permanent') {
+    else if (txRes.failure === 'daily-limit') {
+      markWalletDailyLimited(inst, { scope: 'fstar', reason: `FStar 链上 revert: daily round limit (${tag})` });
+      info(inst.address, `[${tag}] FStar 入场被链上每日限制拒绝(daily round limit) → 钱包标记每日限制(仅标记一天，次日 UTC+8 自动取消)`);
+    } else if (txRes.failure === 'business-permanent') {
       info(inst.address, `[${tag}] FStar 入场被链上业务规则拒绝，本轮不再重试(不重复申请许可)`);
     } else inst.fstarActed.delete(key);
   }
@@ -12532,6 +14627,39 @@ function autoEncryptWallets(opts) {
 // 内部命令: 向导保存/启动时调用(自动，不交互)。
 function cmdAutoEncrypt() { autoEncryptWallets(); exitFlush(0); }
 
+// ---- v1.14.0: config.json 读写 + 代理管理(wadmin proxy-*) ----
+function readConfigObj() {
+  try {
+    const o = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8').replace(/^\uFEFF/, ''));
+    return (o && typeof o === 'object' && !Array.isArray(o)) ? o : {};
+  } catch (e) { return {}; }
+}
+function writeConfigObj(cfg) {
+  const tmp = CONFIG_FILE + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + '\n');
+  try { fs.renameSync(tmp, CONFIG_FILE); } finally { try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp); } catch (e) { } }
+}
+function proxyConfigEntries() {
+  const cfg = readConfigObj();
+  const raw = cfg.PROXY_POOL;
+  if (raw === undefined || raw === null) return [];
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') { try { const p = JSON.parse(raw); if (Array.isArray(p)) return p; } catch (e) { } return raw.split(',').map(s => s.trim()).filter(Boolean); }
+  return [];
+}
+function proxyEntrySummary(entry) {
+  let norm = null;
+  try { norm = (V9OPS && typeof V9OPS.normalizeProxyEntry === 'function') ? V9OPS.normalizeProxyEntry(entry) : null; } catch (e) { norm = null; }
+  const isObj = entry && typeof entry === 'object';
+  if (!norm) {
+    const raw = isObj ? String(entry.url || '') : String(entry || '');
+    return { valid: false, label: raw.replace(/\/\/[^/@]*@/, '//***@').slice(0, 80), type: isObj ? entry.type || 'unknown' : 'unknown', region: isObj ? entry.region || null : null, name: isObj ? entry.name || null : null, rpcNodes: isObj && Array.isArray(entry.rpcNodes) ? entry.rpcNodes : null, rotateUrl: !!(isObj && entry.rotateUrl), rotateDelayMs: isObj && entry.rotateDelayMs != null ? entry.rotateDelayMs : null, timeoutMs: isObj && entry.timeoutMs != null ? entry.timeoutMs : null, tlsInsecure: !!(isObj && entry.tlsInsecure), sni: isObj && entry.sni ? entry.sni : null };
+  }
+  if (norm.error) return { valid: false, error: norm.error, label: norm.label, type: norm.type, region: norm.region || null, name: null, rpcNodes: null, rotateUrl: false, rotateDelayMs: null, timeoutMs: null, tlsInsecure: false, sni: null };
+  return { valid: true, id: norm.id, label: norm.label, type: norm.type, region: norm.region, name: norm.name, rpcNodes: norm.rpcNodes, rotateUrl: !!norm.rotateUrl, rotateDelayMs: norm.rotateDelayMs, timeoutMs: norm.timeoutMs, tlsInsecure: norm.tlsInsecure, sni: norm.sni, hasCredentials: norm.hasCredentials };
+}
+function proxyTypeLabel(t) { return t === 'residential' ? '住宅' : (t === 'datacenter' ? '机房' : (t === 'mobile' ? '移动' : '未知')); }
+
 // ---------------- 钱包管理子命令(供向导调用; 统一经这里读写加密的 wallets.json) ----------------
 async function cmdWalletAdmin() {
   const sub = String(process.argv[3] || '').toLowerCase();
@@ -12554,14 +14682,23 @@ async function cmdWalletAdmin() {
         index: i, address: w.ADDRESS, referrer: w.REFERRER,
         role: walletRoleOf(w),
         status: w.STATUS || null, fundedBy: w.FUNDED_BY || w.SOURCE || null,
-        dailyLimitEnabled: w.DAILY_ENTRY_LIMIT_ENABLED, dailyLimit: w.DAILY_ENTRY_LIMIT
+        dailyLimitEnabled: w.DAILY_ENTRY_LIMIT_ENABLED, dailyLimit: w.DAILY_ENTRY_LIMIT,
+        enabled: w.ENABLED !== false, reserve: isReserveWalletRecord(w),
+        minerActive: w.MINER_ACTIVE === true, minerUntil: w.MINER_UNTIL || null,
+        minerLastScanAt: w.MINER_LAST_SCAN_AT || null,
+        dailyLimited: w.DAILY_LIMITED === true || String(w.STATUS || '').toLowerCase() === 'daily_limited',
+        dailyLimitedUntil: w.DAILY_LIMITED_UNTIL || null,
       }))));
       return;
     }
     if (sub === 'list-text') {
       const r = load();
-      if (!r.plain.wallets.length) { out('    (还没有账号)'); return; }
-      r.plain.wallets.forEach((w, i) => {
+      const allW = r.plain.wallets || [];
+      if (!allW.length) { out('    (还没有账号)'); return; }
+      let shown = 0;
+      allW.forEach((w, i) => {
+        if (isReserveWalletRecord(w)) return;   // v1.14.0: 储备账号(默认 1000 个)不逐条刷屏，下面汇总显示
+        shown++;
         let lim;
         if (w.DAILY_ENTRY_LIMIT_ENABLED === true) lim = `${Math.max(0, Math.floor(Number(w.DAILY_ENTRY_LIMIT) || 0))} 场`;
         else if (w.DAILY_ENTRY_LIMIT_ENABLED === false) lim = '不限';
@@ -12569,8 +14706,124 @@ async function cmdWalletAdmin() {
         else lim = '跟随全局';
         const ref = /^0x[a-fA-F0-9]{40}$/.test(String(w.REFERRER || '')) ? w.REFERRER : '未设置';
         const roleTxt = walletRoleOf(w) === 'game' ? '游戏钱包(脚本生成·入场)' : '资金账户·列表账号(只出资不入场)';
-        out(`    [${i + 1}] ${w.ADDRESS}   推荐人 ${ref}   每日场次 ${lim}   角色 ${roleTxt}`);
+        const stRaw = String(w.STATUS || '').toLowerCase();
+        let extra = '';
+        if (stRaw === 'daily_limited') extra += ` [每日限制标记中: ${w.DAILY_LIMITED_SCOPE || 'v9'}，至 ${w.DAILY_LIMITED_UNTIL || '次日'} UTC+8 自动取消]`;
+        if (w.MINER_ACTIVE === true || (Date.parse(String(w.MINER_UNTIL || '')) || 0) > Date.now()) extra += ` [有矿机: 保护至 ${w.MINER_UNTIL || '-'}，严禁删除]`;
+        if (stRaw === 'quarantined') extra += ' [已隔离: 不可进行游戏]';
+        if (w.PENDING_SWEEP === true) extra += ' [待转出 PENDING_SWEEP]';
+        out(`    [${i + 1}] ${w.ADDRESS}   推荐人 ${ref}   每日场次 ${lim}   角色 ${roleTxt}${extra}`);
       });
+      const reserves = allW.filter(isReserveWalletRecord);
+      if (reserves.length) out(`    [储备钱包] ${reserves.length} 个储备账号(ENABLED=false, STATUS=reserve，暂不调用、不注资；在岗钱包被封/删除时按需启用并保持储备稳定)`);
+      if (!shown && !reserves.length) out('    (还没有账号)');
+      return;
+    }
+    if (sub === 'inspect') {
+      const idx = Number(process.argv[4]);
+      const r = load();
+      if (!Number.isInteger(idx) || idx < 0 || idx >= r.plain.wallets.length) die(2, '账号索引无效: ' + process.argv[4]);
+      const w = r.plain.wallets[idx];
+      const block = minerDeletionBlockReason(w);
+      out(JSON.stringify({
+        index: idx, address: w.ADDRESS, role: walletRoleOf(w), status: w.STATUS || null,
+        reserve: isReserveWalletRecord(w), enabled: w.ENABLED !== false,
+        minerActive: w.MINER_ACTIVE === true, minerUntil: w.MINER_UNTIL || null,
+        minerLastScanAt: w.MINER_LAST_SCAN_AT || null, minerDeletionBlock: block,
+        dailyLimited: w.DAILY_LIMITED === true || String(w.STATUS || '').toLowerCase() === 'daily_limited',
+        dailyLimitedUntil: w.DAILY_LIMITED_UNTIL || null,
+        pendingSweep: w.PENDING_SWEEP === true, lastFundedAt: w.LAST_FUNDED_AT || null, sweptAt: w.SWEPT_AT || null,
+        hasMiner: block !== null || w.MINER_ACTIVE === true,
+        protectedAddress: w.PROTECTED === true,
+      }));
+      return;
+    }
+    if (sub === 'proxy-list' || sub === 'proxy-list-text') {
+      const entries = proxyConfigEntries();
+      if (sub === 'proxy-list') {
+        out(JSON.stringify(entries.map((e, i) => Object.assign({ index: i + 1 }, proxyEntrySummary(e)))));
+        return;
+      }
+      if (!entries.length) { out('    (未配置代理，直连单出口)'); return; }
+      entries.forEach((e, i) => {
+        const s = proxyEntrySummary(e);
+        if (!s.valid) { out(`    [${i + 1}] ${s.label}  ❌ 无效代理: ${s.error || 'URL 无效'}`); return; }
+        out(`    [${i + 1}] ${s.label}  类型=${proxyTypeLabel(s.type)}  地域=${s.region || '未设置'}  ${s.name ? '名称=' + s.name + '  ' : ''}RPC=${s.rpcNodes && s.rpcNodes.length ? s.rpcNodes.join(',') : '按地域自动'}  同代理换IP=${s.rotateUrl ? '已配置' + (s.rotateDelayMs != null ? '(' + s.rotateDelayMs + 'ms)' : '') : '未配置'}  超时=${s.timeoutMs || '默认'}ms${s.tlsInsecure ? '  跳过TLS校验' : ''}${s.sni ? '  SNI=' + s.sni : ''}`);
+      });
+      return;
+    }
+    if (sub === 'proxy-add') {
+      const rawIn = String(fs.readFileSync(0, 'utf8') || '').trim();
+      if (!rawIn) die(4, '没有收到代理配置(请通过标准输入提供 JSON 或每行一个代理)');
+      let items = [];
+      try {
+        const j = JSON.parse(rawIn);
+        items = Array.isArray(j) ? j : [j];
+      } catch (e) {
+        items = rawIn.split(/\r?\n/).map(l => l.trim()).filter(Boolean).map(l => { try { const j = JSON.parse(l); return j; } catch (x) { return l; } });
+      }
+      const cfg = readConfigObj();
+      const cur = proxyConfigEntries();
+      let added = 0, updated = 0; const labels = [];
+      for (const it of items) {
+        const s = proxyEntrySummary(it);
+        if (!s.valid) die(4, `代理无效(${s.label}): ${s.error || 'URL 格式不支持(支持 http/https/socks5 等)'}`);
+        // 规范化对象: 保留用户字段但统一 URL 字符串; 字符串代理如无附加字段保持字符串
+        const entry = (typeof it === 'object' && it !== null) ? Object.assign({}, it) : it;
+        const id = s.id;
+        const idx = cur.findIndex(x => { const xs = proxyEntrySummary(x); return xs.valid && xs.id === id; });
+        if (idx >= 0) { cur[idx] = entry; updated++; } else { cur.push(entry); added++; }
+        labels.push(s.label);
+      }
+      cfg.PROXY_POOL = cur;
+      writeConfigObj(cfg);
+      out(`已${added ? '添加' : ''}${added && updated ? '/' : ''}${updated ? '更新' : ''} ${added + updated} 个代理: ${labels.join(', ')}；当前 PROXY_POOL 共 ${cur.length} 个代理(凭证不落日志)`);
+      return;
+    }
+    if (sub === 'proxy-del') {
+      const idx = Number(process.argv[4]);
+      const cfg = readConfigObj();
+      const cur = proxyConfigEntries();
+      if (!Number.isInteger(idx) || idx < 1 || idx > cur.length) die(2, `代理序号无效: ${process.argv[4]}(可用 1~${cur.length})`);
+      const removed = cur.splice(idx - 1, 1)[0];
+      cfg.PROXY_POOL = cur;
+      writeConfigObj(cfg);
+      out(proxyEntrySummary(removed).label || '');
+      return;
+    }
+    if (sub === 'proxy-clear') {
+      const cfg = readConfigObj();
+      cfg.PROXY_POOL = [];
+      writeConfigObj(cfg);
+      out('已清空 PROXY_POOL(直连单出口)');
+      return;
+    }
+    if (sub === 'proxy-edit') {
+      const idx = Number(process.argv[4]);
+      const field = String(process.argv[5] || '').trim();
+      const valRaw = process.argv[6];
+      const cfg = readConfigObj();
+      const cur = proxyConfigEntries();
+      if (!Number.isInteger(idx) || idx < 1 || idx > cur.length) die(2, `代理序号无效: ${process.argv[4]}(可用 1~${cur.length})`);
+      const old = cur[idx - 1];
+      const obj = (typeof old === 'object' && old !== null) ? Object.assign({}, old) : { url: String(old || '') };
+      const val = valRaw === undefined ? '' : String(valRaw).trim();
+      if (field === 'type') { obj.type = val || 'unknown'; }
+      else if (field === 'region') { if (val) obj.region = val.toLowerCase(); else delete obj.region; }
+      else if (field === 'name') { if (val) obj.name = val.slice(0, 40); else delete obj.name; }
+      else if (field === 'rotateUrl') { if (val) obj.rotateUrl = val; else delete obj.rotateUrl; }
+      else if (field === 'rotateDelayMs') { if (val === '' || val === '-') delete obj.rotateDelayMs; else { const n = Number(val); if (!Number.isFinite(n) || n < 0) die(2, 'rotateDelayMs 需为非负数字(毫秒)'); obj.rotateDelayMs = Math.floor(n); } }
+      else if (field === 'timeoutMs') { if (val === '' || val === '-') delete obj.timeoutMs; else { const n = Number(val); if (!Number.isFinite(n) || n <= 0) die(2, 'timeoutMs 需为正数(毫秒)'); obj.timeoutMs = Math.floor(n); } }
+      else if (field === 'rpcNodes') { const arr = val.split(',').map(s => s.trim()).filter(Boolean); if (arr.length) obj.rpcNodes = arr; else delete obj.rpcNodes; }
+      else if (field === 'tlsInsecure') { const b = ['1', 'true', 'yes', 'on'].includes(val.toLowerCase()); if (b) obj.tlsInsecure = true; else delete obj.tlsInsecure; }
+      else if (field === 'sni') { if (val) obj.sni = val; else delete obj.sni; }
+      else die(2, '不支持的字段: ' + field + ' (可用: type/region/name/rotateUrl/rotateDelayMs/timeoutMs/rpcNodes/tlsInsecure/sni)');
+      const s = proxyEntrySummary(obj);
+      if (!s.valid) die(4, `修改后代理无效(${s.label}): ${s.error || ''}`);
+      cur[idx - 1] = obj;
+      cfg.PROXY_POOL = cur;
+      writeConfigObj(cfg);
+      out(`已更新代理 [${idx}] ${s.label}: ${field}=${field === 'rotateUrl' ? (val ? '已配置(不显示)' : '已清除') : (val || '(空)')}`);
       return;
     }
     if (sub === 'detect-referrer') {
@@ -12601,15 +14854,42 @@ async function cmdWalletAdmin() {
     }
     if (sub === 'del') {
       const idx = Number(process.argv[4]);
+      const force = process.argv.includes('--force');
       const r = load();
       if (!Number.isInteger(idx) || idx < 0 || idx >= r.plain.wallets.length) die(2, '账号索引无效: ' + process.argv[4]);
+      const target = r.plain.wallets[idx];
+      if (target && !force) {
+        // v1.14.0 #6: 有矿机的账号在释放结束前严禁删除
+        const block = minerDeletionBlockReason(target);
+        if (block) die(5, `拒绝删除：该钱包存在矿机保护，${block}；矿机释放结束前严禁删除(可先用 core.js miners withdraw --select 序号 提前撤仓并复核)；(如确认已无矿机可用 --force 强制)`);
+        // v1.14.0 #3: 脚本生成的钱包(含储备)必须走 core.js cleanup 链上核验(无任何矿机 + 所有币清零 + 已无法参加游戏)后才可删除
+        if (isGameWalletRecord(target)) {
+          const st = String(target.STATUS || '').toLowerCase();
+          if (isReserveWalletRecord(target)) die(5, `拒绝删除：该地址是储备钱包(ENABLED=false, STATUS=reserve)，由脚本维持储备稳定；如需调整储备请改 WALLET_RESERVE_COUNT；确需强制删除用 --force`);
+          die(5, `拒绝删除：脚本生成的游戏钱包(STATUS=${target.STATUS || 'active'})必须用 core.js cleanup 做链上核验安全删除(仅当已无法参加游戏 + 链上无任何矿机 + 所有币清零且转为灰尘)；如确认无误可用 --force 强制`);
+        }
+      }
       const removed = r.plain.wallets.splice(idx, 1)[0];
       save(r.plain);
       out((removed && removed.ADDRESS) || '');
       return;
     }
     // 清空不需要解密旧文件(旧版密码加密忘记密码时也能重录)
-    if (sub === 'clear') { save({ wallets: [] }); return; }
+    if (sub === 'clear') {
+      const force = process.argv.includes('--force');
+      if (!force) {
+        let r = null;
+        try { r = load(); } catch (e) { r = null; }
+        if (r) {
+          const guarded = (r.plain.wallets || []).filter(w => minerDeletionBlockReason(w));
+          if (guarded.length) die(5, `拒绝清空：列表中有 ${guarded.length} 个钱包存在矿机保护(如 ${guarded[0].ADDRESS} ${minerDeletionBlockReason(guarded[0])})；矿机释放结束前严禁删除(可先撤仓复核；或加 --force 强制)`);
+          const generated = (r.plain.wallets || []).filter(w => isGameWalletRecord(w));
+          if (generated.length) die(5, `拒绝清空：列表中有 ${generated.length} 个脚本生成的游戏钱包(含在岗/储备)；请用 core.js cleanup 做链上核验安全清理(仅删除无矿机+无币+不可参加游戏的钱包)，或加 --force 强制清空(风险自负)`);
+        }
+      }
+      save({ wallets: [] });
+      return;
+    }
     if (sub === 'limit') {
       const idx = Number(process.argv[4]);
       const mode = String(process.argv[5] ?? '').trim().toLowerCase();
@@ -12728,6 +15008,9 @@ function hookV9Shutdown() {
 async function main() {
   if (MODE === 'autoencrypt' || MODE === 'encrypt') return cmdAutoEncrypt();
   if (MODE === 'sweep') { await cmdSweep(); return; }   // v1.12.0: 手动日终归集（core.js sweep）
+  if (MODE === 'cleanup') { await cmdCleanup(); return; } // v1.14.0: 安全清理不可用生成钱包（无矿机+无币+不可参加游戏）
+  if (MODE === 'miners') { await cmdMiners(); return; }   // v1.14.0: 矿机扫描/提前撤仓/选择账号转出
+  if (MODE === 'proxy-test') { await cmdProxyTest(); return; } // v1.14.0: 代理体检(延迟/出口IP/换IP能力)
   if (MODE === 'wadmin') return cmdWalletAdmin();
   if (MODE === 'sync-web') {
     try {
@@ -12755,9 +15038,13 @@ async function main() {
   }
   // v1.11.0: 钱包/Token 自动加密(免密码, secret.key)；旧版密码加密文件有旧密码环境变量时顺带迁移
   autoEncryptWallets();
-  const wallets = loadWallets();
+  const allLoaded = loadWallets();
+  // v1.14.0 #3: 储备账号(ENABLED=false / STATUS=reserve)只登记在 wallets.json，不创建运行时实例/循环/调用
+  const reserveLoaded = allLoaded.filter(w => isReserveWalletRecord(w));
+  const wallets = allLoaded.filter(w => !isReserveWalletRecord(w));
+  if (reserveLoaded.length) info('SYS', `[储备钱包] 已登记储备账号 ${reserveLoaded.length} 个(ENABLED=false, STATUS=reserve；暂不调用、不注资、不创建运行时实例；仅在在岗钱包被封/删除时按需启用并保持储备稳定)`);
   if (!wallets.length) { fatal('SYS', '没有可用账号，退出(错误码 21)'); exitFlush(21); return; }
-  for (const w of wallets) OPS.pkByAddr.set(w.wallet.address.toLowerCase(), w.pk);
+  for (const w of allLoaded) OPS.pkByAddr.set(w.wallet.address.toLowerCase(), w.pk);
   try { fs.chmodSync(WALLETS_FILE, 0o600); } catch (e) { }
 
   if (SELFTEST) { selftestWallets = wallets; return selftest(); }
@@ -12807,6 +15094,7 @@ async function main() {
     const dw = desiredGameWalletCount();
     info('SYS', `[v1.13.0] 钱包角色: 列表账号(资金账户)=只出资不入场(严禁直接游戏) | 游戏钱包=脚本按代理数生成并添加: ${dw.direct ? '直连 P=1' : '可用代理 P=' + dw.P} × 每代理 ${dw.perProxy} 个 = 目标 ${dw.target} 个 | 自动生成=${CFG.WALLET_AUTO_CREATE && CFG.WALLET_PROVISION ? '开' : '关'} | 资金账户按需补足=${CFG.GAME_WALLET_TOPUP ? '开' : '关'} | 次日重新注资=${CFG.GAME_WALLET_DAILY_REACTIVATE ? CFG.GAME_WALLET_FUND_TIME + ' UTC+8' : '关'}`);
   }
+  info('SYS', `[v1.14.0] 每日官方限制标记=${CFG.WALLET_DAILY_LIMIT_MARK ? '开(只标记当天, 次日 UTC+8 自动取消)' : '关'} | 储备钱包=${CFG.WALLET_RESERVE_COUNT} 个(ENABLED=false 暂不调用) | 安全删除=${CFG.WALLET_AUTO_DELETE ? '开(无矿机+无币+不可参加游戏)' : '关'} | 换IP=${CFG.IP_ROTATE_ENABLED ? '开(模式=' + CFG.IP_ROTATE_MODE + (String(CFG.VPN_ROTATE_COMMAND || '').trim() ? ', VPN已配置' : '') + ')' : '关'} | 矿机扫描与保护=${CFG.MINER_TRACK ? '开(释放 ' + CFG.MINER_RELEASE_DAYS + ' 天, 释放结束前严禁删除)' : '关'} | 隔日空闲补转出=${CFG.SWEEP_IDLE_RETRY ? '开' : '关'} | 转入/转出互斥=开`);
   // 网页合约写回(默认关闭 WEB_AUTO_SYNC=false): 开启后也只在链上校验通过且非资金字段时写回 config.json。
   if (CFG.WEB_AUTO_SYNC && MODE === 'run') {
     syncWebContracts(true, false)   // 启动用轻量扫描(不拖带宽)，--probe 开头的网页探测才是完整扫描
@@ -12841,6 +15129,9 @@ async function main() {
   try { await reactivateSweptGameWallets({ trigger: 'startup' }); } catch (e) { warn('SYS', '[回收注资] 启动检查异常: ' + formatError(e)); }
   // v1.13.0 (2.txt): 按可用代理数生成并添加游戏钱包(不是固定数值；列表账号只出资不入场；受资金账户余额约束)
   try { await provisionGameWallets('startup'); } catch (e) { warn('SYS', '[钱包生成] 异常: ' + formatError(e)); }
+  // v1.14.0 #3: 每日限制标记到期取消(次日 UTC+8) + 维持 1000 个钱包储备(ENABLED=false 暂不调用；保持在岗钱包数量不变)
+  try { clearExpiredDailyLimits({ trigger: 'startup' }); } catch (e) { warn('SYS', '[每日限制] 启动清理异常: ' + formatError(e)); }
+  try { await ensureReserveWallets('startup'); } catch (e) { warn('SYS', '[储备钱包] 启动检查异常: ' + formatError(e)); }
 
   // v1.12.0: 启动前资源评估（P×C vs W）—— 按 CAPACITY_POLICY 告警 / 节流 / 阻止启动
   const capStart = reassessCapacity('startup');
@@ -13616,7 +15907,7 @@ fi
 # --update: 原地替换脚本（私有仓库需在向导里设置 GitHub Token，自动加密保存）
 if [ "$MODE" = "update" ]; then
   echo ""
-  node update.js --apply --current="1.13.0" --asset=autofts.sh
+  node update.js --apply --current="1.14.0" --asset=autofts.sh
   exit $?
 fi
 
@@ -13630,7 +15921,7 @@ fi
 #   · 网站只填 GAME_URL(主域名或域名下任意网页)，子母币合约/市场合约/许可方式自动探测
 #   · GitHub Token 只经 wadmin 加密保存(UPDATE_TOKEN_ENC)，界面与配置都不留明文
 
-WIZ_ROOMS="0,1,2,3"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
+WIZ_ROOMS="0,1,2,3"; WIZ_MIN="0"; WIZ_MAX="220"; WIZ_DELAY="0"
 WIZ_GAS_MODE="fixed"; WIZ_GAS_FIXED="0.05"; WIZ_GAS_MAX="10"; WIZ_GAS_MULT="1.25"
 WIZ_CLAIM="20"; WIZ_BNB="0.005"
 WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
@@ -13671,6 +15962,19 @@ WIZ_FSTAR_ROOMS="0,1,2"
 # 站点(GAME_URL): 主域名或域名下任意网页；自动探测子母币合约、市场合约与入场许可方式
 WIZ_GAME_URL=""
 WIZ_SITE_DISCOVERY="1"
+# v1.14.0: 代理池 / 换 IP / RPC 地域映射
+WIZ_PROXY_CAPACITY_C="6"; WIZ_PROXY_WINDOW_MS="600000"; WIZ_PROXY_COOLDOWN_MS="300000"; WIZ_PROXY_BAN_COOLDOWN_MS="3600000"
+WIZ_PROXY_STRICT="0"; WIZ_PROXY_FALLBACK_DIRECT="0"; WIZ_PROXY_HEALTHCHECK="1"; WIZ_PROXY_HEALTH_TIMEOUT_MS="8000"
+WIZ_PROXY_ATTRIBUTION="1"; WIZ_PROXY_BAN_MIN_WALLETS="2"; WIZ_PROXY_WALLET_BAN_PROXIES="2"; WIZ_PROXY_ATTRIBUTION_WINDOW_MS="900000"
+WIZ_PROXY_BINDINGS_FILE="proxy-bindings.json"; WIZ_CAPACITY_POLICY="warn"; WIZ_CAPACITY_ACK="0"; WIZ_RPC_REGION_MAP="{}"
+WIZ_IP_ROTATE_ENABLED="1"; WIZ_IP_ROTATE_MODE="auto"; WIZ_IP_ROTATE_CHECK_URL="https://api.ipify.org?format=json"
+WIZ_IP_ROTATE_TIMEOUT_MS="8000"; WIZ_IP_ROTATE_DELAY_MS="1500"; WIZ_IP_ROTATE_MIN_INTERVAL_MS="30000"; WIZ_IP_ROTATE_MAX_ATTEMPTS="2"; WIZ_IP_ROTATE_VERIFY="1"
+WIZ_VPN_ROTATE_COMMAND=""; WIZ_VPN_ROTATE_TIMEOUT_MS="30000"
+# v1.14.0: 钱包守护 / 矿机 / 次日补转出
+WIZ_WALLET_DAILY_LIMIT_MARK="1"; WIZ_WALLET_DAILY_LIMIT_TTL_MS="0"; WIZ_WALLET_RESERVE_COUNT="1000"; WIZ_WALLET_RESERVE_REFILL="1"
+WIZ_WALLET_AUTO_DELETE="1"; WIZ_WALLET_CLEANUP_MS="600000"; WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="60000"
+WIZ_SWEEP_IDLE_RETRY="1"; WIZ_SWEEP_RETRY_MS="60000"; WIZ_TRANSFER_BUSY_TIMEOUT_MS="120000"
+WIZ_MINER_TRACK="1"; WIZ_MINER_SCAN_MS="900000"; WIZ_MINER_SCAN_CONCURRENCY="4"; WIZ_MINER_RELEASE_DAYS="100"; WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="200"
 
 # ---- 读现有 config.json 作为默认值 ----
 wiz_load() {
@@ -13734,6 +16038,47 @@ wiz_load() {
       FSTAR_ROOMS)           WIZ_FSTAR_ROOMS="$v" ;;
       GAME_URL)              WIZ_GAME_URL="$v" ;;
       SITE_DISCOVERY)        case "${v,,}" in true|1|on) WIZ_SITE_DISCOVERY="1" ;; false|0|off) WIZ_SITE_DISCOVERY="0" ;; esac ;;
+      PROXY_CAPACITY_C)             WIZ_PROXY_CAPACITY_C="$v" ;;
+      PROXY_WINDOW_MS)              WIZ_PROXY_WINDOW_MS="$v" ;;
+      PROXY_COOLDOWN_MS)            WIZ_PROXY_COOLDOWN_MS="$v" ;;
+      PROXY_BAN_COOLDOWN_MS)        WIZ_PROXY_BAN_COOLDOWN_MS="$v" ;;
+      PROXY_STRICT)                 case "${v,,}" in true|1|on) WIZ_PROXY_STRICT="1" ;; *) WIZ_PROXY_STRICT="0" ;; esac ;;
+      PROXY_FALLBACK_DIRECT)        case "${v,,}" in true|1|on) WIZ_PROXY_FALLBACK_DIRECT="1" ;; *) WIZ_PROXY_FALLBACK_DIRECT="0" ;; esac ;;
+      PROXY_HEALTHCHECK)            case "${v,,}" in true|1|on) WIZ_PROXY_HEALTHCHECK="1" ;; *) WIZ_PROXY_HEALTHCHECK="0" ;; esac ;;
+      PROXY_HEALTH_TIMEOUT_MS)      WIZ_PROXY_HEALTH_TIMEOUT_MS="$v" ;;
+      PROXY_ATTRIBUTION)            case "${v,,}" in true|1|on) WIZ_PROXY_ATTRIBUTION="1" ;; *) WIZ_PROXY_ATTRIBUTION="0" ;; esac ;;
+      PROXY_BAN_MIN_WALLETS)        WIZ_PROXY_BAN_MIN_WALLETS="$v" ;;
+      PROXY_WALLET_BAN_PROXIES)     WIZ_PROXY_WALLET_BAN_PROXIES="$v" ;;
+      PROXY_ATTRIBUTION_WINDOW_MS)  WIZ_PROXY_ATTRIBUTION_WINDOW_MS="$v" ;;
+      PROXY_BINDINGS_FILE)          WIZ_PROXY_BINDINGS_FILE="$v" ;;
+      CAPACITY_POLICY)              case "${v,,}" in warn|throttle|block) WIZ_CAPACITY_POLICY="${v,,}" ;; esac ;;
+      CAPACITY_ACK)                 case "${v,,}" in true|1|on) WIZ_CAPACITY_ACK="1" ;; *) WIZ_CAPACITY_ACK="0" ;; esac ;;
+      RPC_REGION_MAP)               WIZ_RPC_REGION_MAP="$v" ;;
+      IP_ROTATE_ENABLED)            case "${v,,}" in true|1|on) WIZ_IP_ROTATE_ENABLED="1" ;; *) WIZ_IP_ROTATE_ENABLED="0" ;; esac ;;
+      IP_ROTATE_MODE)               case "${v,,}" in auto|same|switch|vpn) WIZ_IP_ROTATE_MODE="${v,,}" ;; esac ;;
+      IP_ROTATE_CHECK_URL)          WIZ_IP_ROTATE_CHECK_URL="$v" ;;
+      IP_ROTATE_TIMEOUT_MS)         WIZ_IP_ROTATE_TIMEOUT_MS="$v" ;;
+      IP_ROTATE_DELAY_MS)           WIZ_IP_ROTATE_DELAY_MS="$v" ;;
+      IP_ROTATE_MIN_INTERVAL_MS)    WIZ_IP_ROTATE_MIN_INTERVAL_MS="$v" ;;
+      IP_ROTATE_MAX_ATTEMPTS)       WIZ_IP_ROTATE_MAX_ATTEMPTS="$v" ;;
+      IP_ROTATE_VERIFY)             case "${v,,}" in true|1|on) WIZ_IP_ROTATE_VERIFY="1" ;; *) WIZ_IP_ROTATE_VERIFY="0" ;; esac ;;
+      VPN_ROTATE_COMMAND)           WIZ_VPN_ROTATE_COMMAND="$v" ;;
+      VPN_ROTATE_TIMEOUT_MS)        WIZ_VPN_ROTATE_TIMEOUT_MS="$v" ;;
+      WALLET_DAILY_LIMIT_MARK)      case "${v,,}" in true|1|on) WIZ_WALLET_DAILY_LIMIT_MARK="1" ;; *) WIZ_WALLET_DAILY_LIMIT_MARK="0" ;; esac ;;
+      WALLET_DAILY_LIMIT_TTL_MS)    WIZ_WALLET_DAILY_LIMIT_TTL_MS="$v" ;;
+      WALLET_RESERVE_COUNT)         WIZ_WALLET_RESERVE_COUNT="$v" ;;
+      WALLET_RESERVE_REFILL)        case "${v,,}" in true|1|on) WIZ_WALLET_RESERVE_REFILL="1" ;; *) WIZ_WALLET_RESERVE_REFILL="0" ;; esac ;;
+      WALLET_AUTO_DELETE)           case "${v,,}" in true|1|on) WIZ_WALLET_AUTO_DELETE="1" ;; *) WIZ_WALLET_AUTO_DELETE="0" ;; esac ;;
+      WALLET_CLEANUP_MS)            WIZ_WALLET_CLEANUP_MS="$v" ;;
+      WALLET_CLEANUP_INITIAL_DELAY_MS) WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="$v" ;;
+      SWEEP_IDLE_RETRY)             case "${v,,}" in true|1|on) WIZ_SWEEP_IDLE_RETRY="1" ;; *) WIZ_SWEEP_IDLE_RETRY="0" ;; esac ;;
+      SWEEP_RETRY_MS)               WIZ_SWEEP_RETRY_MS="$v" ;;
+      TRANSFER_BUSY_TIMEOUT_MS)     WIZ_TRANSFER_BUSY_TIMEOUT_MS="$v" ;;
+      MINER_TRACK)                  case "${v,,}" in true|1|on) WIZ_MINER_TRACK="1" ;; *) WIZ_MINER_TRACK="0" ;; esac ;;
+      MINER_SCAN_MS)                WIZ_MINER_SCAN_MS="$v" ;;
+      MINER_SCAN_CONCURRENCY)       WIZ_MINER_SCAN_CONCURRENCY="$v" ;;
+      MINER_RELEASE_DAYS)           WIZ_MINER_RELEASE_DAYS="$v" ;;
+      MINER_WITHDRAW_SLIPPAGE_BPS)  WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="$v" ;;
     esac
   done < <(node -e '
     const fs=require("fs");
@@ -13804,6 +16149,49 @@ wiz_load() {
     put("FSTAR_ROOMS",c.FSTAR_ROOMS);
     put("GAME_URL",c.GAME_URL);
     console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===null||c.SITE_DISCOVERY===""?(truthy(c.SITE_DISCOVERY)?"1":(c.SITE_DISCOVERY===false?"0":"1")):(truthy(c.SITE_DISCOVERY)?"1":"0")));
+    // v1.14.0: 代理池 / 换 IP / 钱包守护 / 矿机
+    const bv=(v,d)=>{ if(v===undefined||v===null||v==="") return d; return truthy(v)?"1":"0"; };
+    put("PROXY_CAPACITY_C",c.PROXY_CAPACITY_C);
+    put("PROXY_WINDOW_MS",c.PROXY_WINDOW_MS);
+    put("PROXY_COOLDOWN_MS",c.PROXY_COOLDOWN_MS);
+    put("PROXY_BAN_COOLDOWN_MS",c.PROXY_BAN_COOLDOWN_MS);
+    console.log("PROXY_STRICT="+bv(c.PROXY_STRICT,"0"));
+    console.log("PROXY_FALLBACK_DIRECT="+bv(c.PROXY_FALLBACK_DIRECT,"0"));
+    console.log("PROXY_HEALTHCHECK="+bv(c.PROXY_HEALTHCHECK,"1"));
+    put("PROXY_HEALTH_TIMEOUT_MS",c.PROXY_HEALTH_TIMEOUT_MS);
+    console.log("PROXY_ATTRIBUTION="+bv(c.PROXY_ATTRIBUTION,"1"));
+    put("PROXY_BAN_MIN_WALLETS",c.PROXY_BAN_MIN_WALLETS);
+    put("PROXY_WALLET_BAN_PROXIES",c.PROXY_WALLET_BAN_PROXIES);
+    put("PROXY_ATTRIBUTION_WINDOW_MS",c.PROXY_ATTRIBUTION_WINDOW_MS);
+    put("PROXY_BINDINGS_FILE",c.PROXY_BINDINGS_FILE);
+    put("CAPACITY_POLICY",c.CAPACITY_POLICY);
+    console.log("CAPACITY_ACK="+bv(c.CAPACITY_ACK,"0"));
+    if (c.RPC_REGION_MAP && typeof c.RPC_REGION_MAP === "object" && !Array.isArray(c.RPC_REGION_MAP)) console.log("RPC_REGION_MAP="+JSON.stringify(c.RPC_REGION_MAP));
+    console.log("IP_ROTATE_ENABLED="+bv(c.IP_ROTATE_ENABLED,"1"));
+    put("IP_ROTATE_MODE",c.IP_ROTATE_MODE);
+    put("IP_ROTATE_CHECK_URL",c.IP_ROTATE_CHECK_URL);
+    put("IP_ROTATE_TIMEOUT_MS",c.IP_ROTATE_TIMEOUT_MS);
+    put("IP_ROTATE_DELAY_MS",c.IP_ROTATE_DELAY_MS);
+    put("IP_ROTATE_MIN_INTERVAL_MS",c.IP_ROTATE_MIN_INTERVAL_MS);
+    put("IP_ROTATE_MAX_ATTEMPTS",c.IP_ROTATE_MAX_ATTEMPTS);
+    console.log("IP_ROTATE_VERIFY="+bv(c.IP_ROTATE_VERIFY,"1"));
+    put("VPN_ROTATE_COMMAND",c.VPN_ROTATE_COMMAND);
+    put("VPN_ROTATE_TIMEOUT_MS",c.VPN_ROTATE_TIMEOUT_MS);
+    console.log("WALLET_DAILY_LIMIT_MARK="+bv(c.WALLET_DAILY_LIMIT_MARK,"1"));
+    put("WALLET_DAILY_LIMIT_TTL_MS",c.WALLET_DAILY_LIMIT_TTL_MS);
+    put("WALLET_RESERVE_COUNT",c.WALLET_RESERVE_COUNT);
+    console.log("WALLET_RESERVE_REFILL="+bv(c.WALLET_RESERVE_REFILL,"1"));
+    console.log("WALLET_AUTO_DELETE="+bv(c.WALLET_AUTO_DELETE,"1"));
+    put("WALLET_CLEANUP_MS",c.WALLET_CLEANUP_MS);
+    put("WALLET_CLEANUP_INITIAL_DELAY_MS",c.WALLET_CLEANUP_INITIAL_DELAY_MS);
+    console.log("SWEEP_IDLE_RETRY="+bv(c.SWEEP_IDLE_RETRY,"1"));
+    put("SWEEP_RETRY_MS",c.SWEEP_RETRY_MS);
+    put("TRANSFER_BUSY_TIMEOUT_MS",c.TRANSFER_BUSY_TIMEOUT_MS);
+    console.log("MINER_TRACK="+bv(c.MINER_TRACK,"1"));
+    put("MINER_SCAN_MS",c.MINER_SCAN_MS);
+    put("MINER_SCAN_CONCURRENCY",c.MINER_SCAN_CONCURRENCY);
+    put("MINER_RELEASE_DAYS",c.MINER_RELEASE_DAYS);
+    put("MINER_WITHDRAW_SLIPPAGE_BPS",c.MINER_WITHDRAW_SLIPPAGE_BPS);
   ' 2>/dev/null)
   # 兼容旧配置里 CLAIM_INTERVAL_MS 直接是毫秒
   [ -n "$WIZ_CLAIM" ] || WIZ_CLAIM=20
@@ -13811,8 +16199,8 @@ wiz_load() {
   # 手改 config.json 写成 "abc" 时，后面的 [ -ge ] 会报 integer expression expected，
   # 向导的默认值也会变成非法值。这里统一兜一道，非法就回默认。
   _is_num() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
-  _is_num "$WIZ_MIN"       || WIZ_MIN=30
-  _is_num "$WIZ_MAX"       || WIZ_MAX=60
+  _is_num "$WIZ_MIN"       || WIZ_MIN=0
+  _is_num "$WIZ_MAX"       || WIZ_MAX=220
   _is_num "$WIZ_DELAY"     || WIZ_DELAY=0
   _is_num "$WIZ_CLAIM"     || WIZ_CLAIM=20
   _is_num "$WIZ_BNB"       || WIZ_BNB=0.005
@@ -13845,6 +16233,49 @@ wiz_load() {
   if [[ ! "$WIZ_BROWSER_STAGGER_MS" =~ ^[0-9]{1,5}$ ]] || [ "$WIZ_BROWSER_STAGGER_MS" -gt 30000 ]; then WIZ_BROWSER_STAGGER_MS=1200; fi
   if [[ ! "$WIZ_CAPTCHA_MAX_ATTEMPTS" =~ ^[0-9]{1,2}$ ]] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -lt 1 ] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -gt 10 ]; then WIZ_CAPTCHA_MAX_ATTEMPTS=3; fi
   if [[ ! "$WIZ_CAPTCHA_PAUSE_MS" =~ ^[0-9]{1,12}$ ]] || [ "$WIZ_CAPTCHA_PAUSE_MS" -lt 1000 ]; then WIZ_CAPTCHA_PAUSE_MS=300000; fi
+  # v1.14.0: 新增配置统一兜底(手改 config.json 写成非法值时不至于让向导崩掉)
+  _clamp_int() { local val="$1" def="$2" lo="$3" hi="$4"; if [[ ! "$val" =~ ^[0-9]{1,12}$ ]] || [ "$val" -lt "$lo" ] || [ "$val" -gt "$hi" ]; then echo "$def"; else echo "$val"; fi; }
+  _is01() { case "$1" in 0|1) echo "$1" ;; *) echo "$2" ;; esac; }
+  WIZ_PROXY_CAPACITY_C=$(_clamp_int "$WIZ_PROXY_CAPACITY_C" 6 1 100)
+  WIZ_PROXY_WINDOW_MS=$(_clamp_int "$WIZ_PROXY_WINDOW_MS" 600000 1000 86400000)
+  WIZ_PROXY_COOLDOWN_MS=$(_clamp_int "$WIZ_PROXY_COOLDOWN_MS" 300000 0 86400000)
+  WIZ_PROXY_BAN_COOLDOWN_MS=$(_clamp_int "$WIZ_PROXY_BAN_COOLDOWN_MS" 3600000 1000 86400000)
+  WIZ_PROXY_STRICT=$(_is01 "$WIZ_PROXY_STRICT" 0)
+  WIZ_PROXY_FALLBACK_DIRECT=$(_is01 "$WIZ_PROXY_FALLBACK_DIRECT" 0)
+  WIZ_PROXY_HEALTHCHECK=$(_is01 "$WIZ_PROXY_HEALTHCHECK" 1)
+  WIZ_PROXY_HEALTH_TIMEOUT_MS=$(_clamp_int "$WIZ_PROXY_HEALTH_TIMEOUT_MS" 8000 500 60000)
+  WIZ_PROXY_ATTRIBUTION=$(_is01 "$WIZ_PROXY_ATTRIBUTION" 1)
+  WIZ_PROXY_BAN_MIN_WALLETS=$(_clamp_int "$WIZ_PROXY_BAN_MIN_WALLETS" 2 2 100)
+  WIZ_PROXY_WALLET_BAN_PROXIES=$(_clamp_int "$WIZ_PROXY_WALLET_BAN_PROXIES" 2 2 100)
+  WIZ_PROXY_ATTRIBUTION_WINDOW_MS=$(_clamp_int "$WIZ_PROXY_ATTRIBUTION_WINDOW_MS" 900000 1000 86400000)
+  [ -n "$WIZ_PROXY_BINDINGS_FILE" ] || WIZ_PROXY_BINDINGS_FILE="proxy-bindings.json"
+  case "$WIZ_CAPACITY_POLICY" in warn|throttle|block) ;; *) WIZ_CAPACITY_POLICY="warn" ;; esac
+  WIZ_CAPACITY_ACK=$(_is01 "$WIZ_CAPACITY_ACK" 0)
+  [[ "$WIZ_RPC_REGION_MAP" =~ ^\{.*\}$ ]] || WIZ_RPC_REGION_MAP="{}"
+  WIZ_IP_ROTATE_ENABLED=$(_is01 "$WIZ_IP_ROTATE_ENABLED" 1)
+  case "$WIZ_IP_ROTATE_MODE" in auto|same|switch|vpn) ;; *) WIZ_IP_ROTATE_MODE="auto" ;; esac
+  [ -n "$WIZ_IP_ROTATE_CHECK_URL" ] || WIZ_IP_ROTATE_CHECK_URL="https://api.ipify.org?format=json"
+  WIZ_IP_ROTATE_TIMEOUT_MS=$(_clamp_int "$WIZ_IP_ROTATE_TIMEOUT_MS" 8000 500 60000)
+  WIZ_IP_ROTATE_DELAY_MS=$(_clamp_int "$WIZ_IP_ROTATE_DELAY_MS" 1500 0 60000)
+  WIZ_IP_ROTATE_MIN_INTERVAL_MS=$(_clamp_int "$WIZ_IP_ROTATE_MIN_INTERVAL_MS" 30000 0 3600000)
+  WIZ_IP_ROTATE_MAX_ATTEMPTS=$(_clamp_int "$WIZ_IP_ROTATE_MAX_ATTEMPTS" 2 1 10)
+  WIZ_IP_ROTATE_VERIFY=$(_is01 "$WIZ_IP_ROTATE_VERIFY" 1)
+  WIZ_VPN_ROTATE_TIMEOUT_MS=$(_clamp_int "$WIZ_VPN_ROTATE_TIMEOUT_MS" 30000 1000 600000)
+  WIZ_WALLET_DAILY_LIMIT_MARK=$(_is01 "$WIZ_WALLET_DAILY_LIMIT_MARK" 1)
+  WIZ_WALLET_DAILY_LIMIT_TTL_MS=$(_clamp_int "$WIZ_WALLET_DAILY_LIMIT_TTL_MS" 0 0 86400000)
+  WIZ_WALLET_RESERVE_COUNT=$(_clamp_int "$WIZ_WALLET_RESERVE_COUNT" 1000 0 5000)
+  WIZ_WALLET_RESERVE_REFILL=$(_is01 "$WIZ_WALLET_RESERVE_REFILL" 1)
+  WIZ_WALLET_AUTO_DELETE=$(_is01 "$WIZ_WALLET_AUTO_DELETE" 1)
+  WIZ_WALLET_CLEANUP_MS=$(_clamp_int "$WIZ_WALLET_CLEANUP_MS" 600000 5000 86400000)
+  WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS=$(_clamp_int "$WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS" 60000 0 86400000)
+  WIZ_SWEEP_IDLE_RETRY=$(_is01 "$WIZ_SWEEP_IDLE_RETRY" 1)
+  WIZ_SWEEP_RETRY_MS=$(_clamp_int "$WIZ_SWEEP_RETRY_MS" 60000 1000 3600000)
+  WIZ_TRANSFER_BUSY_TIMEOUT_MS=$(_clamp_int "$WIZ_TRANSFER_BUSY_TIMEOUT_MS" 120000 5000 3600000)
+  WIZ_MINER_TRACK=$(_is01 "$WIZ_MINER_TRACK" 1)
+  WIZ_MINER_SCAN_MS=$(_clamp_int "$WIZ_MINER_SCAN_MS" 900000 10000 86400000)
+  WIZ_MINER_SCAN_CONCURRENCY=$(_clamp_int "$WIZ_MINER_SCAN_CONCURRENCY" 4 1 32)
+  WIZ_MINER_RELEASE_DAYS=$(_clamp_int "$WIZ_MINER_RELEASE_DAYS" 100 1 365)
+  WIZ_MINER_WITHDRAW_SLIPPAGE_BPS=$(_clamp_int "$WIZ_MINER_WITHDRAW_SLIPPAGE_BPS" 200 0 5000)
 
   # Token 状态与旧明文迁移(只经 wadmin；界面不回显任何 token 内容)
   WIZ_TOKEN_CONFIGURED="0"; WIZ_LEGACY_UPDATE_TOKEN=""; WIZ_TOKEN_ACTION="keep"; WIZ_UPDATE_TOKEN=""
@@ -13902,6 +16333,67 @@ wiz_account_count() {
 # 注意: 代理地址可能带 user:pass 凭据，这里只返回状态，绝不返回 $WIZ_BROWSER_PROXY 的内容
 wiz_proxy_text() {
   if [ -n "$WIZ_BROWSER_PROXY" ]; then echo "已配置（隐藏）"; else echo "直连"; fi
+}
+
+wiz_proxy_count() {
+  local n
+  n=$(node core.js wadmin proxy-list 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const a=JSON.parse(s);process.stdout.write(String(a.filter(x=>x&&x.valid).length))}catch(e){process.stdout.write("0")}})' 2>/dev/null)
+  if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; else echo 0; fi
+}
+
+wiz_vpn_text() {
+  if [ -n "$WIZ_VPN_ROTATE_COMMAND" ]; then echo "已配置（隐藏）"; else echo "未配置"; fi
+}
+
+wiz_ip_rotate_mode_text() {
+  case "$WIZ_IP_ROTATE_MODE" in
+    same) echo "same(仅同代理换IP)" ;;
+    switch) echo "switch(仅切换其他代理)" ;;
+    vpn) echo "vpn(仅 VPN/本机重拨)" ;;
+    *) echo "auto(同代理换IP→切换代理→VPN重拨)" ;;
+  esac
+}
+
+wiz_ip_rotate_text() {
+  echo "换IP=$(wiz_onoff "$WIZ_IP_ROTATE_ENABLED") · 模式=$(wiz_ip_rotate_mode_text) · 出口校验=$(wiz_onoff "$WIZ_IP_ROTATE_VERIFY") · VPN=$(wiz_vpn_text)"
+}
+
+wiz_capacity_policy_text() {
+  case "$WIZ_CAPACITY_POLICY" in
+    throttle) echo "throttle(放慢排队)" ;;
+    block) echo "block(拒绝新绑定)" ;;
+    *) echo "warn(只告警继续)" ;;
+  esac
+}
+
+wiz_rpc_map_text() {
+  if [ -z "$WIZ_RPC_REGION_MAP" ] || [ "$WIZ_RPC_REGION_MAP" = "{}" ]; then echo "未设置(按延迟自动)"; return; fi
+  if [ "${#WIZ_RPC_REGION_MAP}" -gt 60 ]; then echo "${WIZ_RPC_REGION_MAP:0:57}..."; else echo "$WIZ_RPC_REGION_MAP"; fi
+}
+
+wiz_proxy_pool_settings_text() {
+  echo "C=${WIZ_PROXY_CAPACITY_C}/${WIZ_PROXY_WINDOW_MS}ms · 冷却=${WIZ_PROXY_COOLDOWN_MS}ms · 封禁冷却=${WIZ_PROXY_BAN_COOLDOWN_MS}ms · 严格=$(wiz_onoff "$WIZ_PROXY_STRICT") · 回退直连=$(wiz_onoff "$WIZ_PROXY_FALLBACK_DIRECT") · 策略=$(wiz_capacity_policy_text)"
+}
+
+wiz_guard_text() {
+  echo "储备=${WIZ_WALLET_RESERVE_COUNT}(补足 $(wiz_onoff "$WIZ_WALLET_RESERVE_REFILL")) · 每日限制标记=$(wiz_onoff "$WIZ_WALLET_DAILY_LIMIT_MARK") · 安全删除=$(wiz_onoff "$WIZ_WALLET_AUTO_DELETE") · 矿机守护=$(wiz_onoff "$WIZ_MINER_TRACK") · 隔日补转出=$(wiz_onoff "$WIZ_SWEEP_IDLE_RETRY")"
+}
+
+wiz_pause() {
+  if [ -t 0 ]; then read -r -p "    按回车继续..." _ || true; fi
+}
+
+wiz_ask_str() {
+  local p="$1" d="${2:-}" v
+  read -r -p "    $p${d:+ [$d]}: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  if [ -z "$v" ]; then REPLY="$d"; else REPLY="$v"; fi
+}
+
+wiz_ask_secret() {
+  local p="$1" v
+  read -r -s -p "    $p (输入不显示，留空=不设置): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  echo
+  REPLY="$v"
 }
 
 wiz_browser_text() {
@@ -14023,6 +16515,8 @@ wiz_header() {
   echo "               扩展 $(wiz_extension_text) · 验证码 $(wiz_captcha_text)"
   echo "    其它     : 网页同步 $(wiz_web_text)"
   echo "               自动更新 $(wiz_update_text)"
+  echo "    代理/换IP: 有效代理 $(wiz_proxy_count) 个 · $(wiz_ip_rotate_text)"
+  echo "    守护     : $(wiz_guard_text)"
   echo "  ────────────────────────────────────────────────────"
 }
 
@@ -14595,13 +17089,387 @@ wiz_edit_account_limit() {
   sleep 1
 }
 
+
+# ---------------- v1.14.0 [11] 代理管理（参照账号管理：查看/添加/编辑/删除/清空/体检/设置） ----------------
+wiz_proxy_list() {
+  local out
+  if out=$(node core.js wadmin proxy-list-text 2>&1); then printf '%s\n' "$out"; else warn_msg "${out:-读取代理列表失败}"; fi
+}
+
+wiz_proxy_add() {
+  local url typ region name rpc timeout tls sni rot rotd json out
+  wiz_header
+  echo "    ---- 添加代理 ----"
+  echo "      支持 http:// https:// socks5:// socks5h://（可带 user:pass@ 凭据，界面不显示、不写日志）"
+  echo "      住宅/机房/移动代理均可用；实际钱包数按【有效代理数 × GAME_WALLETS_PER_PROXY】生成，"
+  echo "      每代理安全容量由 PROXY_CAPACITY_C 控制，延迟越低越优先，同地域可绑定对应 RPC。"
+  while true; do
+    read -r -s -p "    代理 URL (如 http://user:pass@host:port，输入不显示): " url || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    echo
+    url="${url// /}"
+    if [[ "$url" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]]+$ ]]; then break; fi
+    warn_msg "代理 URL 格式不支持(需包含 scheme://host:port)"
+  done
+  wiz_ask_str "代理类型 residential/datacenter/mobile/unknown" "unknown"; typ="${REPLY,,}"
+  case "$typ" in residential|datacenter|mobile) ;; *) typ="unknown" ;; esac
+  wiz_ask_str "地域标记(如 jp/us/hk，留空=自动)" ""; region="${REPLY,,}"; region="${region// /}"
+  wiz_ask_str "名称(仅展示用，可留空)" ""; name="$REPLY"
+  wiz_ask_str "绑定 RPC 节点 URL(逗号分隔，留空=按地域自动)" ""; rpc="$REPLY"
+  wiz_ask_str "单请求超时毫秒(留空=默认)" ""; timeout="$REPLY"
+  if [ -n "$timeout" ] && [[ ! "$timeout" =~ ^[0-9]{3,7}$ ]]; then warn_msg "超时毫秒无效，已忽略"; timeout=""; fi
+  wiz_ask_bool "跳过 TLS 证书校验?(一般选 n)" "0"; [ "$REPLY" = "1" ] && tls="1" || tls=""
+  wiz_ask_str "TLS SNI(可留空)" ""; sni="$REPLY"
+  echo "    同代理换 IP 接口: 住宅/移动代理常提供 http://.../rotate 链接，调用一次换一次出口 IP。"
+  echo "    （可选；不填也能在 IP 被封时自动切换其他代理。输入不显示）"
+  wiz_ask_secret "同代理换 IP URL"; rot="$REPLY"
+  wiz_ask_str "换 IP 后等待毫秒(留空=默认)" ""; rotd="$REPLY"
+  if [ -n "$rotd" ] && [[ ! "$rotd" =~ ^[0-9]{1,6}$ ]]; then warn_msg "等待毫秒无效，已忽略"; rotd=""; fi
+  json=$(P_URL="$url" P_TYPE="$typ" P_REGION="$region" P_NAME="$name" P_RPC="$rpc" P_TIMEOUT="$timeout" P_TLS="$tls" P_SNI="$sni" P_ROT="$rot" P_ROTD="$rotd" node -e '
+    const e=process.env, o={url:e.P_URL, type:e.P_TYPE||"unknown"};
+    if(e.P_REGION) o.region=e.P_REGION;
+    if(e.P_NAME) o.name=String(e.P_NAME).slice(0,40);
+    if(e.P_RPC) o.rpcNodes=String(e.P_RPC).split(",").map(s=>s.trim()).filter(Boolean);
+    if(e.P_TIMEOUT && Number.isFinite(Number(e.P_TIMEOUT))) o.timeoutMs=Math.floor(Number(e.P_TIMEOUT));
+    if(e.P_TLS==="1") o.tlsInsecure=true;
+    if(e.P_SNI) o.sni=e.P_SNI;
+    if(e.P_ROT) o.rotateUrl=e.P_ROT;
+    if(e.P_ROTD && Number.isFinite(Number(e.P_ROTD))) o.rotateDelayMs=Math.floor(Number(e.P_ROTD));
+    process.stdout.write(JSON.stringify(o));
+  ' 2>/dev/null)
+  if [ -z "$json" ]; then warn_msg "代理配置构造失败，未写入"; sleep 1; return; fi
+  if out=$(printf '%s' "$json" | node core.js wadmin proxy-add 2>&1); then
+    ok_msg "${out:-已添加代理}"
+  else
+    warn_msg "添加失败: ${out:-未知错误}"
+  fi
+  sleep 1
+}
+
+wiz_proxy_edit() {
+  local idx ch val field out
+  wiz_header
+  echo "    ---- 编辑代理 ----"
+  wiz_proxy_list
+  wiz_ask_str "要编辑的代理序号(留空取消)" ""; idx="${REPLY// /}"
+  [ -n "$idx" ] || { echo "    已取消"; sleep 1; return; }
+  if [[ ! "$idx" =~ ^[1-9][0-9]*$ ]]; then warn_msg "序号无效"; sleep 1; return; fi
+  echo "      [1] 类型 type (residential/datacenter/mobile/unknown)"
+  echo "      [2] 地域 region (如 jp/us/hk；- 清除)"
+  echo "      [3] 名称 name (- 清除)"
+  echo "      [4] 同代理换 IP URL rotateUrl (留空保持；- 清除；输入不显示)"
+  echo "      [5] 换 IP 后等待毫秒 rotateDelayMs (- 清除)"
+  echo "      [6] 超时毫秒 timeoutMs (- 清除)"
+  echo "      [7] 绑定 RPC 节点 rpcNodes (逗号分隔；- 清除)"
+  echo "      [8] 跳过 TLS 证书校验 tlsInsecure (true/false)"
+  echo "      [9] TLS SNI (- 清除)"
+  echo "      [0] 取消"
+  read -r -p "    请选择要修改的字段: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$ch" in
+    1) field="type"; wiz_ask_str "代理类型" "unknown"; val="$REPLY" ;;
+    2) field="region"; wiz_ask_str "地域(留空或 - = 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    3) field="name"; wiz_ask_str "名称(留空或 - = 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    4) field="rotateUrl"
+       read -r -s -p "    新 rotateUrl (输入不显示；留空=保持；输入 - =清除): " val || { echo; die "输入已结束(EOF)，配置向导退出"; }
+       echo ""
+       if [ "$val" = "-" ]; then val=""; elif [ -z "$val" ]; then echo "    已保持原值"; sleep 1; return; fi ;;
+    5) field="rotateDelayMs"; wiz_ask_str "换 IP 后等待毫秒(- 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    6) field="timeoutMs"; wiz_ask_str "超时毫秒(- 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    7) field="rpcNodes"; wiz_ask_str "RPC 节点 URL(逗号分隔；- 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    8) field="tlsInsecure"; wiz_ask_bool "跳过 TLS 证书校验?" "0"; [ "$REPLY" = "1" ] && val="true" || val="false" ;;
+    9) field="sni"; wiz_ask_str "TLS SNI(留空或 - = 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    0|"") return ;;
+    *) warn_msg "无效选择"; sleep 1; return ;;
+  esac
+  if out=$(node core.js wadmin proxy-edit "$idx" "$field" "$val" 2>&1); then ok_msg "$out"; else warn_msg "修改失败: ${out:-未知错误}"; fi
+  sleep 1
+}
+
+wiz_proxy_delete() {
+  local idx out a
+  wiz_header
+  echo "    ---- 删除代理 ----"
+  wiz_proxy_list
+  wiz_ask_str "要删除的代理序号(留空取消)" ""; idx="${REPLY// /}"
+  [ -n "$idx" ] || { echo "    已取消"; sleep 1; return; }
+  wiz_ask_bool "确认删除第 ${idx} 个代理? 不可恢复" "0"
+  [ "$REPLY" = "1" ] || { echo "    已取消"; sleep 1; return; }
+  if out=$(node core.js wadmin proxy-del "$idx" 2>&1); then ok_msg "已删除代理: ${out:-第 $idx 个}"; else warn_msg "删除失败: ${out:-未知错误}"; fi
+  sleep 1
+}
+
+wiz_proxy_clear() {
+  local out
+  wiz_header
+  echo "    ---- 清空代理池 ----"
+  wiz_ask_bool "确认清空全部代理? 不可恢复(清空后为直连单出口)" "0"
+  if [ "$REPLY" != "1" ]; then echo "    已取消"; sleep 1; return; fi
+  if out=$(node core.js wadmin proxy-clear 2>&1); then ok_msg "${out:-已清空代理池}"; else warn_msg "清空失败: ${out:-未知错误}"; fi
+  sleep 1
+}
+
+wiz_proxy_test() {
+  local rc
+  wiz_header
+  echo "    ---- 代理体检与出口 IP ----"
+  echo "      逐代理测试 HTTPS 隧道连通、延迟与出口 IP（用于速度优先排序；不打印凭据/换IP地址）。"
+  echo ""
+  node core.js proxy-test; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "有代理不通或全部不可用(退出码 $rc)，请检查代理 URL/网络/超时设置"; else ok_msg "代理体检完成"; fi
+  wiz_pause
+}
+
+wiz_edit_proxy_pool_settings() {
+  local v
+  wiz_header
+  echo "    ---- 代理池与调度设置 ----"
+  echo "      钱包数量 = 有效代理数 × 每代理钱包数(默认1)，储备钱包另计；延迟越低越优先调度，"
+  echo "      同地域可绑定对应 RPC，达到容量后按策略排队/拒绝，避免把单代理打爆或触发风控。"
+  echo "      [1] 每代理容量 C · [2] 容量时间窗 · [3] 普通冷却 · [4] 封禁冷却"
+  echo "      [5] 严格模式 · [6] 回退直连 · [7] 健康检查 · [8] 健康超时"
+  echo "      [9] 封禁归因 · [10] 最少钱包数归因 · [11] 钱包切换代理数 · [12] 归因窗口"
+  echo "      [13] 绑定记录文件 · [14] 容量策略 · [15] 容量风险确认"
+  echo "      （回车逐项修改；每项都有提示。修改后 [0] 返回代理管理）"
+  wiz_ask_int "每代理安全容量 C (1~100，每个时间窗最多同时承载几个钱包)" "$WIZ_PROXY_CAPACITY_C" 1 100; WIZ_PROXY_CAPACITY_C="$REPLY"
+  wiz_ask_int "容量统计时间窗毫秒 (1000~86400000，默认600000=10分钟)" "$WIZ_PROXY_WINDOW_MS" 1000 86400000; WIZ_PROXY_WINDOW_MS="$REPLY"
+  wiz_ask_int "普通冷却毫秒 (0~86400000，默认300000=5分钟)" "$WIZ_PROXY_COOLDOWN_MS" 0 86400000; WIZ_PROXY_COOLDOWN_MS="$REPLY"
+  wiz_ask_int "代理被封冷却毫秒 (1000~86400000，默认3600000=1小时)" "$WIZ_PROXY_BAN_COOLDOWN_MS" 1000 86400000; WIZ_PROXY_BAN_COOLDOWN_MS="$REPLY"
+  echo "      严格模式: 开=没有可用代理时停止/等待，绝不回退直连；关=允许按下面规则处理(默认关)。"
+  wiz_ask_bool "开启严格代理模式(严禁直连)?" "$WIZ_PROXY_STRICT"; WIZ_PROXY_STRICT="$REPLY"
+  echo "      回退直连: 开=代理全部不可用时退回本机直连(会暴露真实 IP，默认关，建议保持关)。"
+  wiz_ask_bool "允许代理全部不可用时回退直连?(不建议)" "$WIZ_PROXY_FALLBACK_DIRECT"; WIZ_PROXY_FALLBACK_DIRECT="$REPLY"
+  echo "      健康检查: 定期探测代理连通与延迟，用于速度优先调度(默认开)。"
+  wiz_ask_bool "开启代理健康检查?" "$WIZ_PROXY_HEALTHCHECK"; WIZ_PROXY_HEALTHCHECK="$REPLY"
+  wiz_ask_int "代理健康检查超时毫秒 (500~60000)" "$WIZ_PROXY_HEALTH_TIMEOUT_MS" 500 60000; WIZ_PROXY_HEALTH_TIMEOUT_MS="$REPLY"
+  echo "      封禁归因: 多钱包共用同一代理时，若达到阈值则整段代理进入封禁冷却(默认开)。"
+  wiz_ask_bool "开启 IP/代理封禁归因?" "$WIZ_PROXY_ATTRIBUTION"; WIZ_PROXY_ATTRIBUTION="$REPLY"
+  wiz_ask_int "同一代理至少几个钱包异常才判代理被封 (2~100)" "$WIZ_PROXY_BAN_MIN_WALLETS" 2 100; WIZ_PROXY_BAN_MIN_WALLETS="$REPLY"
+  wiz_ask_int "同一钱包在几个代理异常才判钱包被封 (2~100)" "$WIZ_PROXY_WALLET_BAN_PROXIES" 2 100; WIZ_PROXY_WALLET_BAN_PROXIES="$REPLY"
+  wiz_ask_int "封禁归因统计窗口毫秒 (1000~86400000)" "$WIZ_PROXY_ATTRIBUTION_WINDOW_MS" 1000 86400000; WIZ_PROXY_ATTRIBUTION_WINDOW_MS="$REPLY"
+  wiz_ask_str "代理绑定记录文件(相对脚本目录，默认 proxy-bindings.json)" "$WIZ_PROXY_BINDINGS_FILE"; v="${REPLY// /}"; case "$v" in ""|*..*|/*|*\\*) warn_msg "文件名无效，保持原值";; *) WIZ_PROXY_BINDINGS_FILE="$v";; esac
+  echo "      容量策略: warn=只告警继续(默认) / throttle=放慢排队 / block=拒绝新绑定。"
+  read -r -p "    容量策略 [1=warn 2=throttle 3=block，回车保持]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$v" in 1|warn) WIZ_CAPACITY_POLICY="warn" ;; 2|throttle) WIZ_CAPACITY_POLICY="throttle" ;; 3|block|4) WIZ_CAPACITY_POLICY="block" ;; "") ;; *) warn_msg "无效选择，保持原值" ;; esac
+  echo "      容量风险确认: 设为开表示你已了解每代理容量上限与平台风控限制。"
+  wiz_ask_bool "确认已了解容量/风控风险?" "$WIZ_CAPACITY_ACK"; WIZ_CAPACITY_ACK="$REPLY"
+  ok_msg "代理池设置已更新(尚未保存)"; sleep 1
+}
+
+wiz_edit_ip_rotate() {
+  local v
+  wiz_header
+  echo "    ---- 换 IP 设置（IP 被封立即换） ----"
+  echo "      检测到 IP/出口被封(HTTP 403/429/451 或出口 IP 变化)时立即换 IP："
+  echo "      1) 同代理换 IP: 调用代理的 rotateUrl；2) 切换到其他可用代理；3) 执行 VPN 重拨命令；"
+  echo "      4) 都不可用则停用该出口并提示。钱包被封同样会触发换 IP/切换出口。"
+  echo "      [1] 启用换IP · [2] 换IP模式 · [3] 出口IP检测URL · [4] 检测/换IP超时"
+  echo "      [5] 换IP后等待 · [6] 最小换IP间隔 · [7] 最大尝试次数 · [8] 换后校验出口变化"
+  echo "      [9] VPN重拨命令 · [10] VPN命令超时"
+  wiz_ask_bool "开启自动换 IP?" "$WIZ_IP_ROTATE_ENABLED"; WIZ_IP_ROTATE_ENABLED="$REPLY"
+  echo "      模式: 1 auto=自动按 同代理换IP→切换代理→VPN 顺序 / 2 same=只用同代理换IP / 3 switch=只切换其他代理 / 4 vpn=只执行 VPN 命令"
+  read -r -p "    换 IP 模式 [1/2/3/4，回车保持]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$v" in 1|auto) WIZ_IP_ROTATE_MODE="auto" ;; 2|same) WIZ_IP_ROTATE_MODE="same" ;; 3|switch) WIZ_IP_ROTATE_MODE="switch" ;; 4|vpn) WIZ_IP_ROTATE_MODE="vpn" ;; "") ;; *) warn_msg "无效选择，保持原值" ;; esac
+  wiz_ask_str "出口 IP 检测 URL" "$WIZ_IP_ROTATE_CHECK_URL"; v="$REPLY"; if [[ "$v" =~ ^https?:// ]]; then WIZ_IP_ROTATE_CHECK_URL="$v"; else warn_msg "URL 需以 http:// 或 https:// 开头，保持原值"; fi
+  wiz_ask_int "IP 检测/换 IP 超时毫秒 (500~60000)" "$WIZ_IP_ROTATE_TIMEOUT_MS" 500 60000; WIZ_IP_ROTATE_TIMEOUT_MS="$REPLY"
+  wiz_ask_int "换 IP 后等待毫秒 (0~60000)" "$WIZ_IP_ROTATE_DELAY_MS" 0 60000; WIZ_IP_ROTATE_DELAY_MS="$REPLY"
+  wiz_ask_int "两次换 IP 最小间隔毫秒 (0~3600000)" "$WIZ_IP_ROTATE_MIN_INTERVAL_MS" 0 3600000; WIZ_IP_ROTATE_MIN_INTERVAL_MS="$REPLY"
+  wiz_ask_int "单次封禁最大换 IP 尝试次数 (1~10)" "$WIZ_IP_ROTATE_MAX_ATTEMPTS" 1 10; WIZ_IP_ROTATE_MAX_ATTEMPTS="$REPLY"
+  wiz_ask_bool "换 IP 后校验出口 IP 确实变化(推荐开)?" "$WIZ_IP_ROTATE_VERIFY"; WIZ_IP_ROTATE_VERIFY="$REPLY"
+  echo "      VPN 重拨命令: 例如路由器/系统 VPN 的断开重连命令；留空=未配置。当前: $(wiz_vpn_text)"
+  echo "      命令可能含密码，输入不显示；留空=保持，输入 - =清除。"
+  read -r -s -p "    VPN 重拨命令 (输入不显示): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  echo ""
+  if [ "$v" = "-" ]; then WIZ_VPN_ROTATE_COMMAND=""; elif [ -n "$v" ]; then WIZ_VPN_ROTATE_COMMAND="$v"; fi
+  wiz_ask_int "VPN 重拨命令超时毫秒 (1000~600000)" "$WIZ_VPN_ROTATE_TIMEOUT_MS" 1000 600000; WIZ_VPN_ROTATE_TIMEOUT_MS="$REPLY"
+  ok_msg "换 IP 设置已更新(尚未保存)"; sleep 1
+}
+
+wiz_edit_rpc_region_map() {
+  local v norm
+  wiz_header
+  echo "    ---- RPC 地域映射（RPC 与代理配合提速） ----"
+  echo "      把离代理地域近的 RPC 节点标上地域，调度时同地域代理优先走对应 RPC，降低延迟。"
+  echo "      格式: URL=region，多个用英文逗号分隔；例: https://bsc-dataseed.binance.org=jp,https://rpc.ankr.com/bsc=us"
+  echo "      当前: $(wiz_rpc_map_text)"
+  echo "      留空=保持不变；输入 - =清空映射（所有 RPC 按实测延迟自动排序）。"
+  wiz_ask_str "RPC 地域映射" ""; v="$REPLY"
+  [ -n "$v" ] || { echo "    已保持"; sleep 1; return; }
+  if [ "$v" = "-" ]; then WIZ_RPC_REGION_MAP="{}"; ok_msg "已清空 RPC 地域映射(尚未保存)"; sleep 1; return; fi
+  norm=$(RPC_RAW="$v" node -e '
+    const raw=String(process.env.RPC_RAW||"").trim(), out={};
+    for (const part of raw.split(",")) {
+      const s=part.trim(); if(!s) continue;
+      const i=s.indexOf("="); if(i<=0) process.exit(2);
+      const u=s.slice(0,i).trim(), r=s.slice(i+1).trim().toLowerCase();
+      if(!/^https?:\/\/\S+/i.test(u) || !/^[a-z0-9_-]{1,20}$/.test(r)) process.exit(2);
+      out[u]=r;
+    }
+    if(!Object.keys(out).length) process.exit(2);
+    process.stdout.write(JSON.stringify(out));
+  ' 2>/dev/null) || { warn_msg "格式错误：每个条目需为 http(s)://RPC=region，用英文逗号分隔"; sleep 1; return; }
+  WIZ_RPC_REGION_MAP="$norm"; ok_msg "已更新 RPC 地域映射(尚未保存)"; sleep 1
+}
+
+wiz_menu_proxy() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 代理管理 ----"
+    echo "      有效代理: $(wiz_proxy_count) 个 · 换IP: $(wiz_ip_rotate_text)"
+    echo "      [1] 查看代理列表     显示类型/地域/绑定RPC/同代理换IP/超时（凭据隐藏）"
+    echo "      [2] 添加代理         引导填写 URL、类型、地域、RPC、换IP接口等"
+    echo "      [3] 编辑代理         按序号修改单个代理字段"
+    echo "      [4] 删除代理         按序号删除"
+    echo "      [5] 清空代理池"
+    echo "      [6] 代理体检与出口IP 测试连通/延迟/出口IP，结果用于速度优先调度"
+    echo "      [7] 代理池设置       $(wiz_proxy_pool_settings_text)"
+    echo "      [8] 换 IP 设置       $(wiz_ip_rotate_text)"
+    echo "      [9] RPC 地域映射     $(wiz_rpc_map_text)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_header; echo "    ---- 代理列表 ----"; wiz_proxy_list; wiz_pause ;;
+      2) wiz_proxy_add ;;
+      3) wiz_proxy_edit ;;
+      4) wiz_proxy_delete ;;
+      5) wiz_proxy_clear ;;
+      6) wiz_proxy_test ;;
+      7) wiz_edit_proxy_pool_settings ;;
+      8) wiz_edit_ip_rotate ;;
+      9) wiz_edit_rpc_region_map ;;
+      0) return ;;
+    esac
+  done
+}
+
+# ---------------- v1.14.0 [12] 矿机与钱包守护 ----------------
+wiz_edit_guard_settings() {
+  wiz_header
+  echo "    ---- 矿机与钱包守护设置 ----"
+  echo "      储备钱包: 自动生成并保持固定数量(默认1000)，暂不调用、不注资；在岗钱包被封/删除时按需启用并补足。"
+  echo "      每日限制: 达到官方每日限制(不仅是封号)也标记该钱包一天，次日 UTC+8 自动取消。"
+  echo "      安全删除: 仅删除【链上确认无矿机、无任何币、已无法参加游戏】的生成钱包；列表/储备/列表资金账户永不删除。"
+  echo "      隔日补转出: 当天未转出的钱包次日空闲时补转出，与转入互斥，避免转入后又立刻被转走。"
+  wiz_ask_bool "达到官方每日限制时标记钱包(次日自动取消)?" "$WIZ_WALLET_DAILY_LIMIT_MARK"; WIZ_WALLET_DAILY_LIMIT_MARK="$REPLY"
+  wiz_ask_int "每日限制标记最长有效毫秒 (0=到当天 UTC+8 24:00；最大86400000)" "$WIZ_WALLET_DAILY_LIMIT_TTL_MS" 0 86400000; WIZ_WALLET_DAILY_LIMIT_TTL_MS="$REPLY"
+  wiz_ask_int "储备钱包数量 (0~5000，默认1000；只储备不调用)" "$WIZ_WALLET_RESERVE_COUNT" 0 5000; WIZ_WALLET_RESERVE_COUNT="$REPLY"
+  wiz_ask_bool "储备被消耗后自动补足保持稳定?" "$WIZ_WALLET_RESERVE_REFILL"; WIZ_WALLET_RESERVE_REFILL="$REPLY"
+  wiz_ask_bool "自动安全清理不可用钱包?" "$WIZ_WALLET_AUTO_DELETE"; WIZ_WALLET_AUTO_DELETE="$REPLY"
+  wiz_ask_int "安全清理周期毫秒 (5000~86400000)" "$WIZ_WALLET_CLEANUP_MS" 5000 86400000; WIZ_WALLET_CLEANUP_MS="$REPLY"
+  wiz_ask_int "启动后首次安全清理延迟毫秒 (0~86400000)" "$WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS" 0 86400000; WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="$REPLY"
+  wiz_ask_bool "隔日未转出在空闲时自动补转出?" "$WIZ_SWEEP_IDLE_RETRY"; WIZ_SWEEP_IDLE_RETRY="$REPLY"
+  wiz_ask_int "补转出重试间隔毫秒 (1000~3600000)" "$WIZ_SWEEP_RETRY_MS" 1000 3600000; WIZ_SWEEP_RETRY_MS="$REPLY"
+  wiz_ask_int "转入/转出互斥等待超时毫秒 (5000~3600000)" "$WIZ_TRANSFER_BUSY_TIMEOUT_MS" 5000 3600000; WIZ_TRANSFER_BUSY_TIMEOUT_MS="$REPLY"
+  wiz_ask_bool "开启矿机扫描与保护(子母币矿机都扫描，保护期内严禁删号)?" "$WIZ_MINER_TRACK"; WIZ_MINER_TRACK="$REPLY"
+  wiz_ask_int "自动矿机扫描间隔毫秒 (10000~86400000)" "$WIZ_MINER_SCAN_MS" 10000 86400000; WIZ_MINER_SCAN_MS="$REPLY"
+  wiz_ask_int "矿机扫描并发数 (1~32)" "$WIZ_MINER_SCAN_CONCURRENCY" 1 32; WIZ_MINER_SCAN_CONCURRENCY="$REPLY"
+  wiz_ask_int "矿机释放保护天数 (1~365，默认100)" "$WIZ_MINER_RELEASE_DAYS" 1 365; WIZ_MINER_RELEASE_DAYS="$REPLY"
+  wiz_ask_int "撤仓最小成交滑点容忍 bps (0~5000，默认200=2%)" "$WIZ_MINER_WITHDRAW_SLIPPAGE_BPS" 0 5000; WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="$REPLY"
+  ok_msg "矿机与钱包守护设置已更新(尚未保存)"; sleep 1
+}
+
+wiz_miners_scan() {
+  local rc
+  wiz_header
+  echo "    ---- 扫描全部游戏钱包矿机 ----"
+  echo "      同时检查 V9 母币与 FStar 子币的矿机仓位/游戏锁仓/旧版矿机，并写入保护期(结束前严禁删除)。"
+  echo ""
+  node core.js miners scan; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "矿机扫描失败(退出码 $rc)"; else ok_msg "矿机扫描完成"; fi
+  wiz_pause
+}
+
+wiz_miners_select() {
+  local action="$1" sel dry out rc
+  local -a cmd
+  wiz_header
+  if [ "$action" = "withdraw" ]; then
+    echo "    ---- 选择账号提前撤仓 ----"
+    echo "      提前撤回所选游戏钱包的矿机仓位（V9/FStar 母币子币矿机/游戏锁仓/旧版矿机）。"
+    echo "      撤仓后链上仓位关闭；在矿机释放期结束前该账号仍受保护、严禁删除。"
+    echo "      列表账号/资金账户只出资、不参与，不会出现在可选列表里。"
+  else
+    echo "    ---- 选择账号转出 ----"
+    echo "      将所选游戏钱包的可用资产转回各自的列表账户(先代币后 BNB，预留 gas)。"
+    echo "      转出规则与每日归集一致，且与转入互斥；列表/资金账户永不被转出。"
+  fi
+  echo "      可多选（如 1,3）、全选（all）或留空取消。"
+  echo ""
+  node core.js miners list || { warn_msg "读取账号列表失败"; sleep 2; return; }
+  echo ""
+  read -r -p "    请选择账号编号 (如 1,3 或 all；留空取消): " sel || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  sel="${sel// /}"
+  [ -n "$sel" ] || { echo "    已取消"; sleep 1; return; }
+  if [[ ! "$sel" =~ ^(all|\*|[0-9]+(,[0-9]+)*)$ ]]; then warn_msg "选择格式无效(例: 1,3 或 all)"; sleep 1; return; fi
+  cmd=(node core.js miners "$action" --select "$sel")
+  if [ "$action" = "withdraw" ]; then
+    wiz_ask_bool "只演练不发送交易(dry-run)?" "0"
+    [ "$REPLY" = "1" ] && cmd+=("--dry-run") && dry="1" || dry="0"
+    if [ "$dry" = "1" ]; then
+      wiz_ask_bool "确认执行撤仓演练(不发交易)?" "1"
+    else
+      wiz_ask_bool "确认对所选账号真实发送提前撤仓交易? 不可撤销" "0"
+    fi
+  else
+    wiz_ask_bool "确认对所选账号执行转出交易? 请先确认没有正在进行的转入" "0"
+  fi
+  [ "$REPLY" = "1" ] || { echo "    已取消"; sleep 1; return; }
+  echo "    正在执行，请稍候..."
+  out=$("${cmd[@]}" 2>&1); rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out"
+  if [ "$rc" -ne 0 ]; then warn_msg "执行未完全成功(退出码 $rc)，请查看上方日志"; else ok_msg "执行完成"; fi
+  wiz_pause
+}
+
+wiz_cleanup_wallets() {
+  local rc
+  wiz_header
+  echo "    ---- 安全清理不可用生成钱包 ----"
+  echo "      每个钱包删除前都会链上核实: 无任何矿机仓位(子母币+旧矿机/游戏锁仓)、无任何代币/BNB 余额、"
+  echo "      且已无法参加游戏(隔离/受限/失效)；列表资金账户、储备账号、矿机保护期内账号永不删除。"
+  echo "      写入日志 alerts.jsonl 留痕。先执行预览(--dry-run)，不会删除任何账号。"
+  echo ""
+  node core.js cleanup --dry-run; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "预览失败(退出码 $rc)"; wiz_pause; return; fi
+  wiz_ask_bool "确认执行真实安全清理?(只删除链上核实通过的不可用钱包)" "0"
+  if [ "$REPLY" != "1" ]; then echo "    已取消（未删除任何账号）"; sleep 1; return; fi
+  echo "    正在执行安全清理..."
+  node core.js cleanup; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "安全清理未完全成功(退出码 $rc)，请查看上方日志"; else ok_msg "安全清理完成"; fi
+  wiz_pause
+}
+
+wiz_menu_miners() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 矿机与钱包守护 ----"
+    echo "      当前: $(wiz_guard_text)"
+    echo "      说明: 游戏钱包入场；子母币矿机都会扫描，有矿机/保护期内账号严禁删除；可提前撤仓或按账号转出。"
+    echo "      [1] 扫描全部游戏钱包矿机   (V9 母币 + FStar 子币，写入保护期)"
+    echo "      [2] 选择账号提前撤仓       (可多选/全选，可选择先演练)"
+    echo "      [3] 选择账号转出资金       (转回列表账户；与转入互斥)"
+    echo "      [4] 安全清理不可用生成钱包 (先预览；链上无矿机/无币/不可参加才删)"
+    echo "      [5] 矿机与钱包守护设置     (储备/每日限制/安全删除/补转出/矿机保护)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_miners_scan ;;
+      2) wiz_miners_select withdraw ;;
+      3) wiz_miners_select sweep ;;
+      4) wiz_cleanup_wallets ;;
+      5) wiz_edit_guard_settings ;;
+      0) return ;;
+    esac
+  done
+}
+
 wiz_defaults() {
   local a
   wiz_header
   read -r -p "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N): " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
   case "$a" in
     [Yy]*)
-      WIZ_ROOMS="0,1,2,3"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
+      WIZ_ROOMS="0,1,2,3"; WIZ_MIN="0"; WIZ_MAX="220"; WIZ_DELAY="0"
       WIZ_GAS_MODE="fixed"; WIZ_GAS_FIXED="0.05"; WIZ_GAS_MAX="10"; WIZ_GAS_MULT="1.25"
       WIZ_CLAIM="20"; WIZ_BNB="0.005"
       WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
@@ -14618,6 +17486,17 @@ wiz_defaults() {
       WIZ_CAPTCHA_AUTO="1"; WIZ_CAPTCHA_MAX_ATTEMPTS="3"; WIZ_CAPTCHA_PAUSE_MS="300000"
       WIZ_FSTAR_ENABLED="1"; WIZ_FSTAR_ROOMS="0,1,2"
       WIZ_GAME_URL=""; WIZ_SITE_DISCOVERY="1"
+      WIZ_PROXY_CAPACITY_C="6"; WIZ_PROXY_WINDOW_MS="600000"; WIZ_PROXY_COOLDOWN_MS="300000"; WIZ_PROXY_BAN_COOLDOWN_MS="3600000"
+      WIZ_PROXY_STRICT="0"; WIZ_PROXY_FALLBACK_DIRECT="0"; WIZ_PROXY_HEALTHCHECK="1"; WIZ_PROXY_HEALTH_TIMEOUT_MS="8000"
+      WIZ_PROXY_ATTRIBUTION="1"; WIZ_PROXY_BAN_MIN_WALLETS="2"; WIZ_PROXY_WALLET_BAN_PROXIES="2"; WIZ_PROXY_ATTRIBUTION_WINDOW_MS="900000"
+      WIZ_PROXY_BINDINGS_FILE="proxy-bindings.json"; WIZ_CAPACITY_POLICY="warn"; WIZ_CAPACITY_ACK="0"; WIZ_RPC_REGION_MAP="{}"
+      WIZ_IP_ROTATE_ENABLED="1"; WIZ_IP_ROTATE_MODE="auto"; WIZ_IP_ROTATE_CHECK_URL="https://api.ipify.org?format=json"
+      WIZ_IP_ROTATE_TIMEOUT_MS="8000"; WIZ_IP_ROTATE_DELAY_MS="1500"; WIZ_IP_ROTATE_MIN_INTERVAL_MS="30000"; WIZ_IP_ROTATE_MAX_ATTEMPTS="2"; WIZ_IP_ROTATE_VERIFY="1"
+      WIZ_VPN_ROTATE_COMMAND=""; WIZ_VPN_ROTATE_TIMEOUT_MS="30000"
+      WIZ_WALLET_DAILY_LIMIT_MARK="1"; WIZ_WALLET_DAILY_LIMIT_TTL_MS="0"; WIZ_WALLET_RESERVE_COUNT="1000"; WIZ_WALLET_RESERVE_REFILL="1"
+      WIZ_WALLET_AUTO_DELETE="1"; WIZ_WALLET_CLEANUP_MS="600000"; WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="60000"
+      WIZ_SWEEP_IDLE_RETRY="1"; WIZ_SWEEP_RETRY_MS="60000"; WIZ_TRANSFER_BUSY_TIMEOUT_MS="120000"
+      WIZ_MINER_TRACK="1"; WIZ_MINER_SCAN_MS="900000"; WIZ_MINER_SCAN_CONCURRENCY="4"; WIZ_MINER_RELEASE_DAYS="100"; WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="200"
       WIZ_TOKEN_ACTION="keep"; WIZ_UPDATE_TOKEN=""
       ok_msg "已恢复默认(尚未保存)" ;;
     *) echo "    已取消" ;;
@@ -14653,6 +17532,26 @@ wiz_commit() {
   WIZ_CAPTCHA_AUTO="$WIZ_CAPTCHA_AUTO" WIZ_CAPTCHA_MAX_ATTEMPTS="$WIZ_CAPTCHA_MAX_ATTEMPTS" WIZ_CAPTCHA_PAUSE_MS="$WIZ_CAPTCHA_PAUSE_MS" \
   WIZ_FSTAR_ENABLED="$WIZ_FSTAR_ENABLED" WIZ_FSTAR_ROOMS="$WIZ_FSTAR_ROOMS" \
   WIZ_GAME_URL="$WIZ_GAME_URL" WIZ_SITE_DISCOVERY="$WIZ_SITE_DISCOVERY" \
+  WIZ_PROXY_CAPACITY_C="$WIZ_PROXY_CAPACITY_C" WIZ_PROXY_WINDOW_MS="$WIZ_PROXY_WINDOW_MS" \
+  WIZ_PROXY_COOLDOWN_MS="$WIZ_PROXY_COOLDOWN_MS" WIZ_PROXY_BAN_COOLDOWN_MS="$WIZ_PROXY_BAN_COOLDOWN_MS" \
+  WIZ_PROXY_STRICT="$WIZ_PROXY_STRICT" WIZ_PROXY_FALLBACK_DIRECT="$WIZ_PROXY_FALLBACK_DIRECT" \
+  WIZ_PROXY_HEALTHCHECK="$WIZ_PROXY_HEALTHCHECK" WIZ_PROXY_HEALTH_TIMEOUT_MS="$WIZ_PROXY_HEALTH_TIMEOUT_MS" \
+  WIZ_PROXY_ATTRIBUTION="$WIZ_PROXY_ATTRIBUTION" WIZ_PROXY_BAN_MIN_WALLETS="$WIZ_PROXY_BAN_MIN_WALLETS" \
+  WIZ_PROXY_WALLET_BAN_PROXIES="$WIZ_PROXY_WALLET_BAN_PROXIES" WIZ_PROXY_ATTRIBUTION_WINDOW_MS="$WIZ_PROXY_ATTRIBUTION_WINDOW_MS" \
+  WIZ_PROXY_BINDINGS_FILE="$WIZ_PROXY_BINDINGS_FILE" WIZ_CAPACITY_POLICY="$WIZ_CAPACITY_POLICY" WIZ_CAPACITY_ACK="$WIZ_CAPACITY_ACK" \
+  WIZ_RPC_REGION_MAP="$WIZ_RPC_REGION_MAP" \
+  WIZ_IP_ROTATE_ENABLED="$WIZ_IP_ROTATE_ENABLED" WIZ_IP_ROTATE_MODE="$WIZ_IP_ROTATE_MODE" \
+  WIZ_IP_ROTATE_CHECK_URL="$WIZ_IP_ROTATE_CHECK_URL" WIZ_IP_ROTATE_TIMEOUT_MS="$WIZ_IP_ROTATE_TIMEOUT_MS" \
+  WIZ_IP_ROTATE_DELAY_MS="$WIZ_IP_ROTATE_DELAY_MS" WIZ_IP_ROTATE_MIN_INTERVAL_MS="$WIZ_IP_ROTATE_MIN_INTERVAL_MS" \
+  WIZ_IP_ROTATE_MAX_ATTEMPTS="$WIZ_IP_ROTATE_MAX_ATTEMPTS" WIZ_IP_ROTATE_VERIFY="$WIZ_IP_ROTATE_VERIFY" \
+  WIZ_VPN_ROTATE_COMMAND="$WIZ_VPN_ROTATE_COMMAND" WIZ_VPN_ROTATE_TIMEOUT_MS="$WIZ_VPN_ROTATE_TIMEOUT_MS" \
+  WIZ_WALLET_DAILY_LIMIT_MARK="$WIZ_WALLET_DAILY_LIMIT_MARK" WIZ_WALLET_DAILY_LIMIT_TTL_MS="$WIZ_WALLET_DAILY_LIMIT_TTL_MS" \
+  WIZ_WALLET_RESERVE_COUNT="$WIZ_WALLET_RESERVE_COUNT" WIZ_WALLET_RESERVE_REFILL="$WIZ_WALLET_RESERVE_REFILL" \
+  WIZ_WALLET_AUTO_DELETE="$WIZ_WALLET_AUTO_DELETE" WIZ_WALLET_CLEANUP_MS="$WIZ_WALLET_CLEANUP_MS" \
+  WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="$WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS" \
+  WIZ_SWEEP_IDLE_RETRY="$WIZ_SWEEP_IDLE_RETRY" WIZ_SWEEP_RETRY_MS="$WIZ_SWEEP_RETRY_MS" WIZ_TRANSFER_BUSY_TIMEOUT_MS="$WIZ_TRANSFER_BUSY_TIMEOUT_MS" \
+  WIZ_MINER_TRACK="$WIZ_MINER_TRACK" WIZ_MINER_SCAN_MS="$WIZ_MINER_SCAN_MS" WIZ_MINER_SCAN_CONCURRENCY="$WIZ_MINER_SCAN_CONCURRENCY" \
+  WIZ_MINER_RELEASE_DAYS="$WIZ_MINER_RELEASE_DAYS" WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="$WIZ_MINER_WITHDRAW_SLIPPAGE_BPS" \
   node -e '
     const fs = require("fs");
     let c = {};
@@ -14746,6 +17645,54 @@ wiz_commit() {
     c.FSTAR_ENABLED = String(e.WIZ_FSTAR_ENABLED) === "1";
     c.FSTAR_ROOMS = String(e.WIZ_FSTAR_ROOMS || "0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n) && n>=0 && n<=5);
     delete c.FSTAR_QUEUE_ADDR; delete c.FSTAR_API_BASE; delete c.FSTAR_GAME_URL;
+    // v1.14.0: 代理池 / 换 IP / 钱包守护 / 矿机 / 每日限制标记(不触碰 PROXY_POOL 本身)
+    const boolEnv = k => String(e[k]) === "1";
+    c.PROXY_CAPACITY_C = wizInt(e.WIZ_PROXY_CAPACITY_C, 6, 1, 100);
+    c.PROXY_WINDOW_MS = wizInt(e.WIZ_PROXY_WINDOW_MS, 600000, 1000, 86400000);
+    c.PROXY_COOLDOWN_MS = wizInt(e.WIZ_PROXY_COOLDOWN_MS, 300000, 0, 86400000);
+    c.PROXY_BAN_COOLDOWN_MS = wizInt(e.WIZ_PROXY_BAN_COOLDOWN_MS, 3600000, 1000, 86400000);
+    c.PROXY_STRICT = boolEnv("WIZ_PROXY_STRICT");
+    c.PROXY_FALLBACK_DIRECT = boolEnv("WIZ_PROXY_FALLBACK_DIRECT");
+    c.PROXY_HEALTHCHECK = boolEnv("WIZ_PROXY_HEALTHCHECK");
+    c.PROXY_HEALTH_TIMEOUT_MS = wizInt(e.WIZ_PROXY_HEALTH_TIMEOUT_MS, 8000, 500, 60000);
+    c.PROXY_ATTRIBUTION = boolEnv("WIZ_PROXY_ATTRIBUTION");
+    c.PROXY_BAN_MIN_WALLETS = wizInt(e.WIZ_PROXY_BAN_MIN_WALLETS, 2, 2, 100);
+    c.PROXY_WALLET_BAN_PROXIES = wizInt(e.WIZ_PROXY_WALLET_BAN_PROXIES, 2, 2, 100);
+    c.PROXY_ATTRIBUTION_WINDOW_MS = wizInt(e.WIZ_PROXY_ATTRIBUTION_WINDOW_MS, 900000, 1000, 86400000);
+    c.PROXY_BINDINGS_FILE = String(e.WIZ_PROXY_BINDINGS_FILE || "").trim() || "proxy-bindings.json";
+    const capPolicy = ["warn","throttle","block"].indexOf(String(e.WIZ_CAPACITY_POLICY || "").toLowerCase()) >= 0 ? String(e.WIZ_CAPACITY_POLICY).toLowerCase() : "warn";
+    c.CAPACITY_POLICY = capPolicy;
+    c.CAPACITY_ACK = boolEnv("WIZ_CAPACITY_ACK");
+    try {
+      const m = JSON.parse(String(e.WIZ_RPC_REGION_MAP || "{}"));
+      c.RPC_REGION_MAP = (m && typeof m === "object" && !Array.isArray(m)) ? m : {};
+    } catch (x) { c.RPC_REGION_MAP = {}; }
+    c.IP_ROTATE_ENABLED = boolEnv("WIZ_IP_ROTATE_ENABLED");
+    const rotMode = ["auto","same","switch","vpn"].indexOf(String(e.WIZ_IP_ROTATE_MODE || "").toLowerCase()) >= 0 ? String(e.WIZ_IP_ROTATE_MODE).toLowerCase() : "auto";
+    c.IP_ROTATE_MODE = rotMode;
+    c.IP_ROTATE_CHECK_URL = String(e.WIZ_IP_ROTATE_CHECK_URL || "").trim() || "https://api.ipify.org?format=json";
+    c.IP_ROTATE_TIMEOUT_MS = wizInt(e.WIZ_IP_ROTATE_TIMEOUT_MS, 8000, 500, 60000);
+    c.IP_ROTATE_DELAY_MS = wizInt(e.WIZ_IP_ROTATE_DELAY_MS, 1500, 0, 60000);
+    c.IP_ROTATE_MIN_INTERVAL_MS = wizInt(e.WIZ_IP_ROTATE_MIN_INTERVAL_MS, 30000, 0, 3600000);
+    c.IP_ROTATE_MAX_ATTEMPTS = wizInt(e.WIZ_IP_ROTATE_MAX_ATTEMPTS, 2, 1, 10);
+    c.IP_ROTATE_VERIFY = boolEnv("WIZ_IP_ROTATE_VERIFY");
+    c.VPN_ROTATE_COMMAND = String(e.WIZ_VPN_ROTATE_COMMAND || "").trim();
+    c.VPN_ROTATE_TIMEOUT_MS = wizInt(e.WIZ_VPN_ROTATE_TIMEOUT_MS, 30000, 1000, 600000);
+    c.WALLET_DAILY_LIMIT_MARK = boolEnv("WIZ_WALLET_DAILY_LIMIT_MARK");
+    c.WALLET_DAILY_LIMIT_TTL_MS = wizInt(e.WIZ_WALLET_DAILY_LIMIT_TTL_MS, 0, 0, 86400000);
+    c.WALLET_RESERVE_COUNT = wizInt(e.WIZ_WALLET_RESERVE_COUNT, 1000, 0, 5000);
+    c.WALLET_RESERVE_REFILL = boolEnv("WIZ_WALLET_RESERVE_REFILL");
+    c.WALLET_AUTO_DELETE = boolEnv("WIZ_WALLET_AUTO_DELETE");
+    c.WALLET_CLEANUP_MS = wizInt(e.WIZ_WALLET_CLEANUP_MS, 600000, 5000, 86400000);
+    c.WALLET_CLEANUP_INITIAL_DELAY_MS = wizInt(e.WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS, 60000, 0, 86400000);
+    c.SWEEP_IDLE_RETRY = boolEnv("WIZ_SWEEP_IDLE_RETRY");
+    c.SWEEP_RETRY_MS = wizInt(e.WIZ_SWEEP_RETRY_MS, 60000, 1000, 3600000);
+    c.TRANSFER_BUSY_TIMEOUT_MS = wizInt(e.WIZ_TRANSFER_BUSY_TIMEOUT_MS, 120000, 5000, 3600000);
+    c.MINER_TRACK = boolEnv("WIZ_MINER_TRACK");
+    c.MINER_SCAN_MS = wizInt(e.WIZ_MINER_SCAN_MS, 900000, 10000, 86400000);
+    c.MINER_SCAN_CONCURRENCY = wizInt(e.WIZ_MINER_SCAN_CONCURRENCY, 4, 1, 32);
+    c.MINER_RELEASE_DAYS = wizInt(e.WIZ_MINER_RELEASE_DAYS, 100, 1, 365);
+    c.MINER_WITHDRAW_SLIPPAGE_BPS = wizInt(e.WIZ_MINER_WITHDRAW_SLIPPAGE_BPS, 200, 0, 5000);
     // Token 不写明文: 保存后经 wadmin set-update-token 用 secret.key 加密为 UPDATE_TOKEN_ENC
     delete c.UPDATE_TOKEN;
     const tmp = "config.json.tmp";
@@ -14807,6 +17754,8 @@ wiz_menu() {
   echo "    [8] 恢复默认值"
   echo "    [9] 保存并退出"
   echo "    [10] 一键转回    新建游戏钱包 → 列表账户（立即执行归集: 先代币后 BNB，预留 gas）"
+  echo "    [11] 代理管理    代理池增删改查 / 体检与出口IP / 代理与换IP设置 / RPC地域映射"
+  echo "    [12] 矿机与钱包守护 矿机扫描·选号撤仓·转出 / 安全清理不可用钱包 / 储备与次日补转出设置"
   echo "    [0] 不保存退出"
   echo "  ────────────────────────────────────────────────────"
 }
@@ -14985,6 +17934,8 @@ wizard_main() {
       8) wiz_defaults ;;
       9) if wiz_commit; then return 0; fi ;;
       10) wiz_sweep_back ;;
+      11) wiz_menu_proxy ;;
+      12) wiz_menu_miners ;;
       0) echo ""; echo "  已退出，未做任何修改"; return 1 ;;
       *) ;;
     esac
@@ -15034,6 +17985,23 @@ fi
 
 if [ "$MODE" = "sweep" ]; then
   node core.js sweep
+  exit $?
+fi
+
+if [ "$MODE" = "cleanup" ]; then
+  # shellcheck disable=SC2086
+  node core.js cleanup $CLEANUP_ARGS
+  exit $?
+fi
+
+if [ "$MODE" = "miners" ]; then
+  # shellcheck disable=SC2086
+  node core.js miners $MINER_ARGS
+  exit $?
+fi
+
+if [ "$MODE" = "proxy-test" ]; then
+  node core.js proxy-test
   exit $?
 fi
 

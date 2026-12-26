@@ -10,3 +10,6 @@ export * from './sweep.mjs';
 export * from './gas-policy.mjs';
 export * from './proxy-transport.mjs';
 export * from './proxy-relay.mjs';
+export * from './wallet-lifecycle.mjs';
+export * from './ip-rotation.mjs';
+export * from './miners.mjs';

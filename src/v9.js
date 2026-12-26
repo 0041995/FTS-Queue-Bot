@@ -3138,6 +3138,8 @@ __export(ops_exports, {
   AffinityScheduler: () => AffinityScheduler,
   BanAttributor: () => BanAttributor,
   CAPACITY_POLICIES: () => CAPACITY_POLICIES,
+  CST_OFFSET_MS: () => CST_OFFSET_MS,
+  DAY_MS: () => DAY_MS,
   DEFAULT_NATIVE_GAS_LIMIT: () => DEFAULT_NATIVE_GAS_LIMIT,
   DEFAULT_PROXY_BAN_COOLDOWN_MS: () => DEFAULT_PROXY_BAN_COOLDOWN_MS,
   DEFAULT_PROXY_CAPACITY: () => DEFAULT_PROXY_CAPACITY,
@@ -3147,6 +3149,9 @@ __export(ops_exports, {
   DEFAULT_TOKEN_GAS_LIMIT: () => DEFAULT_TOKEN_GAS_LIMIT,
   GWEI: () => GWEI,
   GasLedger: () => GasLedger,
+  IP_ROTATE_MODES: () => IP_ROTATE_MODES,
+  IpRotationTracker: () => IpRotationTracker,
+  MINER_RELEASE_DAYS: () => MINER_RELEASE_DAYS,
   OUTCOME: () => OUTCOME,
   PROXY_DEFAULT_PORTS: () => PROXY_DEFAULT_PORTS2,
   PROXY_PROTOCOLS: () => PROXY_PROTOCOLS,
@@ -3156,41 +3161,85 @@ __export(ops_exports, {
   SILENT_KINDS: () => SILENT_KINDS,
   SilentFailureTracker: () => SilentFailureTracker,
   _splitHostPort: () => splitHostPort,
+  blocksFunding: () => blocksFunding,
+  buildFstarWithdrawMins: () => buildFstarWithdrawMins,
+  buildV9WithdrawMins: () => buildV9WithdrawMins,
+  canDeleteWallet: () => canDeleteWallet,
   clampGasPrice: () => clampGasPrice,
   classifyPermitError: () => classifyPermitError,
   classifyPermitOutcome: () => classifyPermitOutcome,
   classifyRpcOutcome: () => classifyRpcOutcome,
+  clearDailyLimitFields: () => clearDailyLimitFields,
+  clearDailyLimitPatch: () => clearDailyLimitPatch,
   computeEip1559Fees: () => computeEip1559Fees,
   computeGasLimit: () => computeGasLimit,
   computeLegacyGasPrice: () => computeLegacyGasPrice,
   createProxyFetch: () => createProxyFetch,
   crossCheckRead: () => crossCheckRead,
+  cstDayKey: () => cstDayKey,
+  cstDayNumber: () => cstDayNumber,
+  cstHHMM: () => cstHHMM,
+  cstNextMidnightMs: () => cstNextMidnightMs,
+  dailyLimitPatch: () => dailyLimitPatch,
   dayKeyCn: () => dayKeyCn,
   defaultEqual: () => defaultEqual,
   describeVerdict: () => describeVerdict,
   evaluateCapacity: () => evaluateCapacity,
   evaluateGasAlert: () => evaluateGasAlert,
+  findMissedSweeps: () => findMissedSweeps,
   formatCapacityAlert: () => formatCapacityAlert,
   fromWei: () => fromWei,
+  fundSuccessPatch: () => fundSuccessPatch,
+  hasActiveMiner: () => hasActiveMiner,
   httpConnectTunnel: () => httpConnectTunnel,
+  isDailyLimitCode: () => isDailyLimitCode,
+  isDailyLimitError: () => isDailyLimitError,
+  isDailyLimitExpired: () => isDailyLimitExpired,
+  isDailyLimitMessage: () => isDailyLimitMessage,
+  isExitIpChanged: () => isExitIpChanged,
+  isGameRecord: () => isGameRecord,
+  isPendingSweepRecord: () => isPendingSweepRecord,
+  isReserveRecord: () => isReserveRecord,
+  isRosterRecord: () => isRosterRecord,
+  makeReserveRecord: () => makeReserveRecord,
   maskProxyRaw: () => maskProxyRaw,
+  minerProtectionUntil: () => minerProtectionUntil,
   normalizeCapacityPolicy: () => normalizeCapacityPolicy,
+  normalizeDailyScope: () => normalizeDailyScope,
+  normalizeFstarPosition: () => normalizeFstarPosition,
+  normalizeLegacyLock: () => normalizeLegacyLock,
+  normalizeLegacyMachine: () => normalizeLegacyMachine,
   normalizeProxyEntry: () => normalizeProxyEntry,
   normalizeReceipt: () => normalizeReceipt,
+  normalizeRotateMode: () => normalizeRotateMode,
   normalizeRpcNode: () => normalizeRpcNode,
+  normalizeV9Position: () => normalizeV9Position,
   openTunnelThroughProxy: () => openTunnelThroughProxy,
+  parseDailyScopes: () => parseDailyScopes,
+  parseExitIpResponse: () => parseExitIpResponse,
   parseProxyEndpoint: () => parseProxyEndpoint,
+  parseTimeMs: () => parseTimeMs,
+  pendingSweepPatch: () => pendingSweepPatch,
+  planIpRotation: () => planIpRotation,
+  planMinerWithdraw: () => planMinerWithdraw,
   planNativeStep: () => planNativeStep,
+  planReserveTopUp: () => planReserveTopUp,
   planWalletSweep: () => planWalletSweep,
+  positionStatus: () => positionStatus,
   probeProxyTunnel: () => probeProxyTunnel,
   proxyIdFor: () => proxyIdFor,
   reconcilePendingTx: () => reconcilePendingTx,
+  releaseEndMs: () => releaseEndMs,
   requestViaProxy: () => requestViaProxy,
+  reserveCount: () => reserveCount,
+  rosterCount: () => rosterCount,
   runWalletSweep: () => runWalletSweep,
   socks4Connect: () => socks4Connect,
   socks5Connect: () => socks5Connect,
   startLocalRelay: () => startLocalRelay,
+  summarizeMinerScan: () => summarizeMinerScan,
   sweepSafety: () => sweepSafety,
+  sweepSuccessPatch: () => sweepSuccessPatch,
   toWei: () => toWei,
   txGasWei: () => txGasWei,
   verdictKey: () => verdictKey,
@@ -3259,6 +3308,10 @@ function normalizeProxyEntry(entry) {
   const boolRaw = isObj ? pick2(pick2(entry.tlsInsecure, entry.insecure), q && pick2(q.get("tlsInsecure"), q.get("insecure"))) : q && pick2(q.get("tlsInsecure"), q.get("insecure"));
   const tlsInsecure = ["1", "true", "yes", "on"].includes(String(boolRaw || "").trim().toLowerCase());
   const sni = isObj && entry.sni ? String(entry.sni) : q && q.get("sni") || null;
+  const rotateRaw = isObj ? pick2(entry.rotateUrl, entry.rotateURL || entry.rotate) : null;
+  const rotateUrl = rotateRaw ? String(rotateRaw).trim() : null;
+  const rotateDelayNum = Number(isObj ? pick2(entry.rotateDelayMs, q && q.get("rotateDelayMs")) : q && q.get("rotateDelayMs"));
+  const rotateDelayMs = Number.isFinite(rotateDelayNum) && rotateDelayNum >= 0 ? Math.floor(rotateDelayNum) : null;
   return {
     id: proxyIdFor(raw),
     url: String(raw).trim(),
@@ -3275,7 +3328,9 @@ function normalizeProxyEntry(entry) {
     name: isObj && entry.name ? String(entry.name).slice(0, 40) : null,
     timeoutMs,
     tlsInsecure,
-    sni
+    sni,
+    rotateUrl,
+    rotateDelayMs
   };
 }
 var ProxyPool = class {
@@ -3319,6 +3374,11 @@ var ProxyPool = class {
       existing.label = norm.label;
       existing.rpcNodes = norm.rpcNodes;
       existing.name = norm.name;
+      existing.rotateUrl = norm.rotateUrl;
+      existing.rotateDelayMs = norm.rotateDelayMs;
+      existing.timeoutMs = norm.timeoutMs;
+      existing.tlsInsecure = norm.tlsInsecure;
+      existing.sni = norm.sni;
       return existing;
     }
     const state = {
@@ -3335,7 +3395,11 @@ var ProxyPool = class {
       banReason: null,
       captchaCount: 0,
       permitCount: 0,
-      lastError: null
+      lastError: null,
+      exitIp: null,
+      lastExitIp: null,
+      lastRotatedAt: 0,
+      rotations: 0
     };
     this.proxies.set(norm.id, state);
     return state;
@@ -3473,6 +3537,47 @@ var ProxyPool = class {
     p.failures = 0;
     return p;
   }
+  /** v1.14.0: 记录代理体检延迟（ms），供亲和调度按速度优先排序。 */
+  setLatency(id, latencyMs) {
+    const p = this.get(id);
+    if (!p) return null;
+    const v = Number(latencyMs);
+    if (Number.isFinite(v) && v >= 0) p.latencyMs = Math.floor(v);
+    return p;
+  }
+  /** v1.14.0: 记录经代理探测到的出口 IP。 */
+  setExitIp(id, ip) {
+    const p = this.get(id);
+    if (!p) return null;
+    const s = String(ip || "").trim();
+    if (!s) return p;
+    if (p.exitIp && p.exitIp !== s) p.lastExitIp = p.exitIp;
+    p.exitIp = s;
+    return p;
+  }
+  /** v1.14.0: 同代理换 IP 成功（新出口 IP 已验证）→ 清 ban/冷却并记录历史，可立即恢复使用。 */
+  markRotated(id, { exitIp = null, now = this.now() } = {}) {
+    const p = this.get(id);
+    if (!p) return null;
+    const prev = p.exitIp;
+    p.rotations = (p.rotations || 0) + 1;
+    p.lastRotatedAt = now;
+    if (exitIp) {
+      p.lastExitIp = prev && prev !== exitIp ? prev : p.lastExitIp;
+      p.exitIp = String(exitIp);
+    } else if (prev) {
+      p.lastExitIp = prev;
+    }
+    p.banned = false;
+    p.bannedAt = 0;
+    p.banReason = null;
+    p.cooldownUntil = 0;
+    p.failures = 0;
+    p.lastError = null;
+    p.windowPermits = [];
+    p.captchaEvents = [];
+    return p;
+  }
   /** Credential-free snapshot for logs / UI / alerts. */
   snapshot(now = this.now()) {
     const proxies = this.list().map((p) => {
@@ -3494,7 +3599,12 @@ var ProxyPool = class {
         failures: p.failures,
         successes: p.successes,
         captchaCount: p.captchaCount,
-        permitCount: p.permitCount
+        permitCount: p.permitCount,
+        exitIp: p.exitIp || null,
+        lastExitIp: p.lastExitIp || null,
+        hasRotateUrl: Boolean(p.rotateUrl),
+        rotations: p.rotations || 0,
+        lastRotatedAt: p.lastRotatedAt || 0
       };
     });
     return {
@@ -3895,12 +4005,13 @@ var AffinityScheduler = class {
    * @param {object} [opts.regionRpcMap]  url -> region
    * @param {Function} [opts.now]
    */
-  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now() } = {}) {
+  constructor({ pool, rpcNodes = [], regionRpcMap = {}, now = () => Date.now(), speedFirst = true } = {}) {
     if (!pool) throw new Error("AffinityScheduler 需要 ProxyPool");
     this.pool = pool;
     this.now = typeof now === "function" ? now : () => Date.now();
     this.regionRpcMap = regionRpcMap || {};
     this.nodes = rpcNodes.map((n) => normalizeRpcNode(n, this.regionRpcMap)).filter(Boolean);
+    this.speedFirst = speedFirst !== false;
     this.bindings = /* @__PURE__ */ new Map();
     this.stats = { binds: 0, rebinds: 0, releases: 0, rpcAssignments: 0, rpcUnmatched: 0 };
   }
@@ -3920,11 +4031,25 @@ var AffinityScheduler = class {
   binding(wallet) {
     return this.bindings.get(lc2(wallet)) || null;
   }
+  _effectiveLatency(p) {
+    const lat = Number(p && p.latencyMs);
+    if (Number.isFinite(lat) && lat > 0) return lat;
+    return 6e4;
+  }
   _candidates(exclude = []) {
     const ex = new Set((exclude || []).map(String));
     const boundCount = /* @__PURE__ */ new Map();
     for (const b of this.bindings.values()) boundCount.set(b.proxyId, (boundCount.get(b.proxyId) || 0) + 1);
     return this.pool.list().filter((p) => this.pool.isUsable(p.id) && !ex.has(p.id)).sort((a, b) => {
+      if (this.speedFirst) {
+        const la = this._effectiveLatency(a), lb = this._effectiveLatency(b);
+        if (lb !== la) return la - lb;
+        const ba2 = boundCount.get(a.id) || 0, bb2 = boundCount.get(b.id) || 0;
+        if (ba2 !== bb2) return ba2 - bb2;
+        const ra2 = this.pool.remaining(a.id), rb2 = this.pool.remaining(b.id);
+        if (rb2 !== ra2) return rb2 - ra2;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      }
       const ra = this.pool.remaining(a.id), rb = this.pool.remaining(b.id);
       if (rb !== ra) return rb - ra;
       const ba = boundCount.get(a.id) || 0, bb = boundCount.get(b.id) || 0;
@@ -5418,6 +5543,580 @@ async function probeProxyTunnel({ proxyUrl, host = "fatris.fans", port = 443, ti
   }
 }
 
+// src/v9/ops/wallet-lifecycle.mjs
+var CST_OFFSET_MS = 8 * 3600 * 1e3;
+var DAY_MS = 86400 * 1e3;
+function cstDayKey(ms = Date.now()) {
+  const n = Number(ms);
+  if (!Number.isFinite(n)) return "";
+  try {
+    return new Date(n + CST_OFFSET_MS).toISOString().slice(0, 10);
+  } catch {
+    return "";
+  }
+}
+function cstDayNumber(ms = Date.now()) {
+  return Math.floor((Math.floor(Number(ms) / 1e3) + 8 * 3600) / 86400);
+}
+function cstNextMidnightMs(ms = Date.now()) {
+  const n = Number(ms);
+  const dayStart = Math.floor((n + CST_OFFSET_MS) / DAY_MS) * DAY_MS - CST_OFFSET_MS;
+  return dayStart + DAY_MS;
+}
+function cstHHMM(ms = Date.now()) {
+  const d = new Date(Number(ms) + CST_OFFSET_MS);
+  return String(d.getUTCHours()).padStart(2, "0") + ":" + String(d.getUTCMinutes()).padStart(2, "0");
+}
+var DAILY_LIMIT_CODES = /* @__PURE__ */ new Set([
+  "DAILY_LIMIT",
+  "DAILY_ROUND_LIMIT",
+  "DAILY_LIMIT_REACHED",
+  "DAILY_ROUND_LIMIT_REACHED",
+  "DAILY_QUOTA_EXCEEDED",
+  "DAILY_ENTRY_LIMIT",
+  "ROUNDS_REMAINING_ZERO",
+  "NO_ROUNDS_REMAINING"
+]);
+var DAILY_LIMIT_RE = /daily\s*round\s*limit|daily\s*limit|daily\s*quota|rounds?\s*remaining|每日.*(限制|上限|已满|用完)|今日.*(已满|用完)/i;
+function isDailyLimitCode(code) {
+  return DAILY_LIMIT_CODES.has(String(code || "").trim().toUpperCase());
+}
+function isDailyLimitMessage(text) {
+  return DAILY_LIMIT_RE.test(String(text || ""));
+}
+function isDailyLimitError(err2) {
+  if (!err2) return false;
+  if (isDailyLimitCode(err2.code)) return true;
+  const parts = [err2.message, err2.shortMessage, err2.reason, err2.info && err2.info.error && err2.info.error.message, err2.data];
+  return parts.some((p) => p && isDailyLimitMessage(p));
+}
+function normalizeDailyScope(scope) {
+  const s = String(scope || "").trim().toLowerCase();
+  if (s === "v9" || s === "fstar") return s;
+  return "all";
+}
+function dailyLimitPatch({ scope = "all", reason = "", nowMs = Date.now(), ttlMs = 0, prevStatus = null, prevScopes = [] } = {}) {
+  const unscoped = normalizeDailyScope(scope);
+  let scopes = Array.isArray(prevScopes) ? prevScopes.map(normalizeDailyScope).filter(Boolean) : [];
+  if (unscoped === "all") scopes = ["all"];
+  else if (!scopes.includes("all") && !scopes.includes(unscoped)) scopes.push(unscoped);
+  const until = Number(ttlMs) > 0 ? Number(nowMs) + Number(ttlMs) : cstNextMidnightMs(nowMs);
+  return {
+    STATUS: "daily_limited",
+    DAILY_LIMITED: true,
+    DAILY_LIMITED_SCOPE: scopes.join(","),
+    DAILY_LIMITED_DAY: cstDayKey(nowMs),
+    DAILY_LIMITED_UNTIL: new Date(until).toISOString(),
+    DAILY_LIMITED_REASON: String(reason || "daily-limit").slice(0, 200),
+    DAILY_LIMITED_AT: new Date(nowMs).toISOString(),
+    DAILY_LIMITED_PREV_STATUS: prevStatus || "active"
+  };
+}
+function parseDailyScopes(rec) {
+  const raw = rec && rec.DAILY_LIMITED_SCOPE ? String(rec.DAILY_LIMITED_SCOPE) : "";
+  const out = /* @__PURE__ */ new Set();
+  for (const s of raw.split(",")) {
+    const n = normalizeDailyScope(s);
+    if (n) out.add(n);
+  }
+  return out;
+}
+function isDailyLimitExpired(rec, nowMs = Date.now()) {
+  if (!rec) return true;
+  const untilMs = Date.parse(String(rec.DAILY_LIMITED_UNTIL || ""));
+  if (Number.isFinite(untilMs)) return Number(nowMs) >= untilMs;
+  const day = String(rec.DAILY_LIMITED_DAY || "");
+  if (day && day !== cstDayKey(nowMs)) return true;
+  return !rec.DAILY_LIMITED && String(rec.STATUS || "").toLowerCase() !== "daily_limited";
+}
+function clearDailyLimitPatch(rec, nowMs = Date.now(), { restoreStatus = null } = {}) {
+  if (!rec) return null;
+  const hasMark = rec.DAILY_LIMITED === true || String(rec.STATUS || "").toLowerCase() === "daily_limited" || !!rec.DAILY_LIMITED_UNTIL || !!rec.DAILY_LIMITED_DAY;
+  if (!hasMark) return null;
+  if (!isDailyLimitExpired(rec, nowMs)) return null;
+  let status = restoreStatus || rec.DAILY_LIMITED_PREV_STATUS || "active";
+  if (String(rec.STATUS || "").toLowerCase() === "swept" || String(rec.STATUS || "").toLowerCase() === "empty") status = rec.STATUS;
+  return {
+    STATUS: status,
+    DAILY_LIMITED: false,
+    clearDaily: true
+  };
+}
+function clearDailyLimitFields(rec) {
+  if (!rec) return rec;
+  delete rec.DAILY_LIMITED;
+  delete rec.DAILY_LIMITED_SCOPE;
+  delete rec.DAILY_LIMITED_DAY;
+  delete rec.DAILY_LIMITED_UNTIL;
+  delete rec.DAILY_LIMITED_REASON;
+  delete rec.DAILY_LIMITED_AT;
+  delete rec.DAILY_LIMITED_PREV_STATUS;
+  return rec;
+}
+function isGameRecord(w) {
+  return !!(w && (w.ROLE === "game" || w.MANAGED === true || w.ORIGIN === "auto-created" || w.ORIGIN === "reserve"));
+}
+function isReserveRecord(w) {
+  if (!isGameRecord(w)) return false;
+  const st = String(w.STATUS || "").toLowerCase();
+  if (w.RESERVE === true || st === "reserve") return true;
+  return w.ENABLED === false && w.ORIGIN === "reserve";
+}
+function isRosterRecord(w) {
+  if (!isGameRecord(w) || isReserveRecord(w)) return false;
+  const st = String(w.STATUS || "").toLowerCase();
+  if (st === "quarantined" || st === "deleted" || st === "retired") return false;
+  return w.ENABLED !== false;
+}
+function rosterCount(wallets) {
+  return (wallets || []).filter(isRosterRecord).length;
+}
+function reserveCount(wallets) {
+  return (wallets || []).filter(isReserveRecord).length;
+}
+function planReserveTopUp(wallets, target) {
+  const t = Math.max(0, Math.floor(Number(target) || 0));
+  if (t <= 0) return 0;
+  return Math.max(0, t - reserveCount(wallets));
+}
+function makeReserveRecord({ address, privateKey, referrer = null, fundedBy = null, nowMs = Date.now() } = {}) {
+  return {
+    PRIVATE_KEY: String(privateKey || "").replace(/^0x/i, ""),
+    ADDRESS: address,
+    REFERRER: referrer || "0x0000000000000000000000000000000000000000",
+    ROLE: "game",
+    ORIGIN: "reserve",
+    MANAGED: true,
+    ENABLED: false,
+    STATUS: "reserve",
+    RESERVE: true,
+    FUNDED_BY: fundedBy || "",
+    SOURCE: fundedBy || "",
+    CREATED_AT: new Date(nowMs).toISOString()
+  };
+}
+function canDeleteWallet({ record, balances = null, dustWei = {}, miners = null, nowMs = Date.now() } = {}) {
+  const reasons = [];
+  if (!record || !/^0x[a-fA-F0-9]{40}$/.test(String(record.ADDRESS || ""))) return { ok: false, code: "BAD_RECORD", reasons: ["记录无效"] };
+  if (!isGameRecord(record)) return { ok: false, code: "NOT_GAME_WALLET", reasons: ["不是脚本生成的游戏钱包(列表/资金账户永不删除)"] };
+  if (record.PROTECTED === true) return { ok: false, code: "PROTECTED", reasons: ["受保护账户"] };
+  const st = String(record.STATUS || "").toLowerCase();
+  const cannotParticipate = st === "quarantined" || record.QUARANTINED === true || st === "disabled" || record.RETIRED === true || record.ENABLED === false && st !== "reserve";
+  if (!cannotParticipate) reasons.push("仍可参加游戏(只有已隔离/封禁/停用的钱包才允许删除)");
+  if (record.MINER_UNTIL) {
+    const until = Date.parse(String(record.MINER_UNTIL));
+    if (Number.isFinite(until) && until > Number(nowMs)) reasons.push(`矿机释放期未结束(保护至 ${record.MINER_UNTIL})`);
+  }
+  if (record.MINER_ACTIVE === true) reasons.push("记录显示仍有在产矿机");
+  if (!miners || miners.ok !== true) {
+    reasons.push(`无法确认链上无矿机(${miners && miners.error ? miners.error : "未扫描"})`);
+  } else if (miners.hasMiner) {
+    reasons.push(`仍有 ${miners.positions ? miners.positions.length : "?"} 个矿机仓位(需先撤仓至释放结束或提前撤仓)`);
+  }
+  if (!balances || balances.ok !== true) {
+    reasons.push(`无法确认钱包已无余额(${balances && balances.error ? balances.error : "未读取"})`);
+  } else {
+    const native = BigInt(balances.nativeWei ?? balances.bnbWei ?? 0n);
+    const nativeDust = BigInt(dustWei.BNB ?? dustWei.native ?? 0n);
+    if (native > nativeDust) reasons.push(`仍有 BNB ${native.toString()} wei > 灰尘阈值 ${nativeDust.toString()}`);
+    for (const [sym, balRaw] of Object.entries(balances.tokens || {})) {
+      const bal = BigInt(balRaw || 0n);
+      const dust = BigInt(dustWei[sym] ?? 0n);
+      if (bal > dust) reasons.push(`仍有 ${sym} ${bal.toString()} > 灰尘阈值 ${dust.toString()}`);
+    }
+    if (balances.balancesOk === false) reasons.push(balances.balanceError || "部分代币余额读取失败");
+  }
+  return { ok: reasons.length === 0, code: reasons.length ? "NOT_SAFE" : "ok", reasons };
+}
+function parseTimeMs(v) {
+  if (v === void 0 || v === null || v === "") return 0;
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  const t = Date.parse(String(v));
+  return Number.isFinite(t) ? t : 0;
+}
+function isPendingSweepRecord(rec) {
+  return !!(rec && (rec.PENDING_SWEEP === true || String(rec.STATUS || "").toLowerCase() === "pending_sweep"));
+}
+function findMissedSweeps(wallets, nowMs = Date.now()) {
+  const today = cstDayKey(nowMs);
+  const out = [];
+  for (const w of wallets || []) {
+    if (!isGameRecord(w) || isReserveRecord(w) || w.PROTECTED === true) continue;
+    if (String(w.STATUS || "").toLowerCase() === "quarantined") continue;
+    if (isPendingSweepRecord(w)) continue;
+    const fundedAt = parseTimeMs(w.LAST_FUNDED_AT) || parseTimeMs(w.REACTIVATED_AT) || parseTimeMs(w.CREATED_AT);
+    if (!fundedAt) continue;
+    const fundedDay = cstDayKey(fundedAt);
+    if (!fundedDay || fundedDay >= today) continue;
+    const sweptAt = parseTimeMs(w.SWEPT_AT);
+    if (sweptAt && sweptAt >= fundedAt) continue;
+    if (String(w.STATUS || "").toLowerCase() === "swept" || String(w.STATUS || "").toLowerCase() === "empty") {
+      if (sweptAt) continue;
+    }
+    out.push(w.ADDRESS);
+  }
+  return out;
+}
+function pendingSweepPatch(nowMs = Date.now(), error = "") {
+  return {
+    PENDING_SWEEP: true,
+    PENDING_SWEEP_SINCE: new Date(nowMs).toISOString(),
+    SWEEP_FAILED_AT: new Date(nowMs).toISOString(),
+    SWEEP_LAST_ERROR: String(error || "").slice(0, 200)
+  };
+}
+function sweepSuccessPatch({ nowMs = Date.now(), trigger = "manual", target = "", status = "swept", quarantined = false, prevStatus = "active" } = {}) {
+  const at = new Date(nowMs).toISOString();
+  const patch = {
+    SWEPT_AT: at,
+    LAST_SWEEP_AT: at,
+    SWEEP_DAY: cstDayKey(nowMs),
+    SWEEP_TRIGGER: trigger,
+    SWEEP_TARGET: target,
+    PENDING_SWEEP: false,
+    SWEEP_ATTEMPTS: 0,
+    SWEEP_LAST_ERROR: void 0
+  };
+  if (quarantined) {
+    patch.QUARANTINE_SWEEP_AT = at;
+  } else {
+    patch.STATUS = status === "swept" ? "swept" : "empty";
+  }
+  if (prevStatus && !quarantined) patch.DAILY_LIMITED_PREV_STATUS = status === "swept" ? "swept" : "empty";
+  return patch;
+}
+function fundSuccessPatch({ nowMs = Date.now(), funder = "" } = {}) {
+  const at = new Date(nowMs).toISOString();
+  return {
+    STATUS: "active",
+    ENABLED: true,
+    REACTIVATED_AT: at,
+    LAST_FUNDED_AT: at,
+    FUND_DAY: cstDayKey(nowMs),
+    LAST_FUNDED_BY: funder,
+    PENDING_SWEEP: false,
+    DAILY_LIMITED: false
+  };
+}
+function blocksFunding(rec, { transferBusy = false } = {}) {
+  if (transferBusy) return "transfer-busy";
+  if (isPendingSweepRecord(rec)) return "pending-sweep";
+  return null;
+}
+
+// src/v9/ops/ip-rotation.mjs
+var IP_ROTATE_MODES = Object.freeze(["auto", "same", "switch", "vpn"]);
+function normalizeRotateMode(mode) {
+  const s = String(mode || "").trim().toLowerCase();
+  return IP_ROTATE_MODES.includes(s) ? s : "auto";
+}
+function planIpRotation({
+  proxy = null,
+  mode = "auto",
+  hasVpnCommand = false,
+  hasOtherProxy = false,
+  attempt = 1,
+  maxAttempts = 2,
+  now = Date.now(),
+  lastSameRotateAt = 0,
+  minIntervalMs = 15e3
+} = {}) {
+  const m = normalizeRotateMode(mode);
+  if (attempt > Math.max(1, Number(maxAttempts) || 1)) return { action: "give-up", reason: "max-attempts" };
+  const hasRotate = !!(proxy && proxy.rotateUrl);
+  const intervalOk = !lastSameRotateAt || now - lastSameRotateAt >= Math.max(0, Number(minIntervalMs) || 0);
+  const canSame = hasRotate && intervalOk;
+  if (m === "same") {
+    if (canSame) return { action: "same-proxy", reason: "configured-same-proxy" };
+    if (hasOtherProxy) return { action: "switch-proxy", reason: hasRotate ? "rotate-interval-wait" : "no-rotate-url" };
+    return { action: "give-up", reason: hasRotate ? "rotate-interval-wait" : "no-rotate-url" };
+  }
+  if (m === "switch") {
+    if (hasOtherProxy) return { action: "switch-proxy", reason: "configured-switch" };
+    if (canSame) return { action: "same-proxy", reason: "no-other-proxy" };
+    if (hasVpnCommand) return { action: "vpn", reason: "no-other-proxy" };
+    return { action: "give-up", reason: "no-alternative" };
+  }
+  if (m === "vpn") {
+    if (hasVpnCommand) return { action: "vpn", reason: "configured-vpn" };
+    if (canSame) return { action: "same-proxy", reason: "no-vpn-command" };
+    if (hasOtherProxy) return { action: "switch-proxy", reason: "no-vpn-command" };
+    return { action: "give-up", reason: "no-vpn-command" };
+  }
+  if (canSame) return { action: "same-proxy", reason: "auto-same-proxy" };
+  if (hasOtherProxy) return { action: "switch-proxy", reason: "auto-switch-proxy" };
+  if (hasVpnCommand) return { action: "vpn", reason: "auto-vpn" };
+  if (hasRotate && !intervalOk) return { action: "give-up", reason: "rotate-interval-wait" };
+  return { action: "give-up", reason: "no-alternative" };
+}
+function parseExitIpResponse(text) {
+  const s = String(text || "").trim();
+  if (!s) return null;
+  try {
+    const j = JSON.parse(s);
+    const v = j && (j.ip || j.origin || j.address || j.query);
+    if (typeof v === "string") {
+      const first = v.split(",")[0].trim();
+      if (/^[0-9a-fA-F:.]{3,45}$/.test(first)) return first;
+    }
+  } catch {
+  }
+  const m = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/.exec(s);
+  if (m) return m[1];
+  if (/^[0-9a-fA-F:]{3,45}$/.test(s)) return s;
+  return null;
+}
+function isExitIpChanged(prevIp, nextIp) {
+  const a = String(prevIp || "").trim();
+  const b = String(nextIp || "").trim();
+  if (!b) return false;
+  if (!a) return true;
+  return a !== b;
+}
+var IpRotationTracker = class {
+  constructor({ minIntervalMs = 15e3, maxAttempts = 2, now = () => Date.now() } = {}) {
+    this.minIntervalMs = Math.max(0, Number(minIntervalMs) || 0);
+    this.maxAttempts = Math.max(1, Math.floor(Number(maxAttempts) || 1));
+    this.now = typeof now === "function" ? now : () => Date.now();
+    this.state = /* @__PURE__ */ new Map();
+    this.stats = { attempts: 0, successes: 0, failures: 0, byAction: {} };
+  }
+  _get(key) {
+    let s = this.state.get(key);
+    if (!s) {
+      s = { lastAt: 0, attempts: 0, lastAction: null, lastReason: null, lastPrevIp: null, lastNewIp: null, history: [] };
+      this.state.set(key, s);
+    }
+    return s;
+  }
+  snapshot(key) {
+    return this._get(key);
+  }
+  canAttempt(key, now = this.now()) {
+    const s = this._get(key);
+    return s.attempts < this.maxAttempts && now - s.lastAt >= this.minIntervalMs;
+  }
+  lastSameRotateAt(key) {
+    return this._get(key).lastAt || 0;
+  }
+  begin(key, { action, reason, prevIp = null } = {}) {
+    const now = this.now();
+    const s = this._get(key);
+    s.lastAt = now;
+    s.attempts++;
+    s.lastAction = action;
+    s.lastReason = reason;
+    s.lastPrevIp = prevIp;
+    this.stats.attempts++;
+    this.stats.byAction[action] = (this.stats.byAction[action] || 0) + 1;
+    return s;
+  }
+  finish(key, { ok, newIp = null, detail = "" } = {}) {
+    const now = this.now();
+    const s = this._get(key);
+    s.lastNewIp = newIp;
+    s.history.push({ at: now, action: s.lastAction, ok: !!ok, prevIp: s.lastPrevIp, newIp, detail: String(detail || "").slice(0, 160) });
+    if (s.history.length > 20) s.history.shift();
+    if (ok) {
+      this.stats.successes++;
+      s.attempts = 0;
+    } else {
+      this.stats.failures++;
+    }
+    return s;
+  }
+  reset(key) {
+    this.state.delete(key);
+  }
+};
+
+// src/v9/ops/miners.mjs
+var MINER_RELEASE_DAYS = 100;
+var DAY_MS2 = 86400 * 1e3;
+var CST_OFFSET_MS2 = 8 * 3600 * 1e3;
+function big(v, d = 0n) {
+  try {
+    return BigInt(v ?? d);
+  } catch {
+    return BigInt(d);
+  }
+}
+function num(v, d = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : d;
+}
+function lc4(s) {
+  return String(s || "").toLowerCase();
+}
+function releaseEndMs(startDay, releaseDays = MINER_RELEASE_DAYS) {
+  const sd = num(startDay, 0);
+  if (!sd) return 0;
+  const days = Math.max(1, Math.floor(num(releaseDays, MINER_RELEASE_DAYS)));
+  return (sd + days) * DAY_MS2 - CST_OFFSET_MS2;
+}
+function normalizeV9Position(id, raw) {
+  const r = raw || {};
+  const p = {
+    channel: "v9-position",
+    id: String(id !== void 0 ? id : r.id ?? r[0] ?? "0"),
+    account: lc4(r.account !== void 0 ? r.account : r[0]),
+    lpAmount: big(r.lpAmount !== void 0 ? r.lpAmount : r[1]),
+    initialUsdtLeg: big(r.initialUsdtLeg !== void 0 ? r.initialUsdtLeg : r[2]),
+    initialFtsLeg: big(r.initialFtsLeg !== void 0 ? r.initialFtsLeg : r[3]),
+    quotaUsd: big(r.quotaUsd !== void 0 ? r.quotaUsd : r[4]),
+    releasedUsd: big(r.releasedUsd !== void 0 ? r.releasedUsd : r[5]),
+    startDay: num(r.startDay !== void 0 ? r.startDay : r[6]),
+    claimedDays: num(r.claimedDays !== void 0 ? r.claimedDays : r[7]),
+    machineDone: Boolean(r.machineDone !== void 0 ? r.machineDone : r[8]),
+    lockActive: Boolean(r.lockActive !== void 0 ? r.lockActive : r[9]),
+    source: num(r.source !== void 0 ? r.source : r[10]),
+    offeredTo: lc4(r.offeredTo !== void 0 ? r.offeredTo : r[11]),
+    transferCount: num(r.transferCount !== void 0 ? r.transferCount : r[12])
+  };
+  return p;
+}
+function normalizeFstarPosition(id, raw) {
+  const r = raw || {};
+  const p = {
+    channel: "fstar-position",
+    id: String(id !== void 0 ? id : r.id ?? r[0] ?? "0"),
+    owner: lc4(r.owner !== void 0 ? r.owner : r[1]),
+    room: num(r.room !== void 0 ? r.room : r[2]),
+    lpAmount: big(r.lpAmount !== void 0 ? r.lpAmount : r[3]),
+    initialFtsLeg: big(r.initialFtsLeg !== void 0 ? r.initialFtsLeg : r[4]),
+    initialFstarLeg: big(r.initialFstarLeg !== void 0 ? r.initialFstarLeg : r[5]),
+    totalQuotaUsd: big(r.totalQuotaUsd !== void 0 ? r.totalQuotaUsd : r[6]),
+    releasedUsd: big(r.releasedUsd !== void 0 ? r.releasedUsd : r[7]),
+    totalClaimedFstar: big(r.totalClaimedFstar !== void 0 ? r.totalClaimedFstar : r[8]),
+    startDay: num(r.startDay !== void 0 ? r.startDay : r[9]),
+    claimedDays: num(r.claimedDays !== void 0 ? r.claimedDays : r[10]),
+    machineDone: Boolean(r.machineDone !== void 0 ? r.machineDone : r[11]),
+    lockActive: Boolean(r.lockActive !== void 0 ? r.lockActive : r[12])
+  };
+  return p;
+}
+function normalizeLegacyLock(raw) {
+  const r = raw || {};
+  return {
+    channel: "v9-gamelock",
+    lpAmount: big(r.lpAmount !== void 0 ? r.lpAmount : r[0]),
+    usdtLeg: big(r.usdtLeg !== void 0 ? r.usdtLeg : r[1]),
+    ftsLeg: big(r.ftsLeg !== void 0 ? r.ftsLeg : r[2]),
+    active: Boolean(r.active !== void 0 ? r.active : r[3])
+  };
+}
+function normalizeLegacyMachine(raw, { channel = "v9-legacy-machine", startDay = null } = {}) {
+  const r = raw || {};
+  return {
+    channel,
+    quotaUsd: big(r.quotaUsd !== void 0 ? r.quotaUsd : r[0]),
+    releasedUsd: big(r.releasedUsd !== void 0 ? r.releasedUsd : r[1]),
+    startDay: startDay !== null ? num(startDay) : num(r.startDay !== void 0 ? r.startDay : r[2]),
+    claimedDays: num(r.claimedDays !== void 0 ? r.claimedDays : r[3]),
+    active: Boolean(r.active !== void 0 ? r.active : r[4])
+  };
+}
+function positionStatus(pos, { releaseDays = MINER_RELEASE_DAYS, nowMs = Date.now() } = {}) {
+  const nowDay = Math.floor((Math.floor(nowMs / 1e3) + 8 * 3600) / 86400);
+  if (pos.channel === "v9-gamelock") {
+    return {
+      ...pos,
+      hasMiner: Boolean(pos.active),
+      withdrawable: Boolean(pos.active),
+      startDay: pos.startDay || nowDay,
+      releaseEndAt: pos.active ? releaseEndMs(pos.startDay || nowDay, releaseDays) : 0,
+      remainingDays: 0
+    };
+  }
+  const lockActive = pos.lockActive !== void 0 ? Boolean(pos.lockActive) : Boolean(pos.active);
+  const machineDone = pos.machineDone !== void 0 ? Boolean(pos.machineDone) : !lockActive;
+  const hasMiner = lockActive || !machineDone;
+  const endAt = releaseEndMs(pos.startDay || nowDay, releaseDays);
+  const lastDay = (pos.startDay || nowDay) + Math.max(1, releaseDays) - 1;
+  const remainingDays = Math.max(0, lastDay - nowDay + 1);
+  return {
+    ...pos,
+    lockActive,
+    machineDone,
+    hasMiner,
+    withdrawable: lockActive,
+    releaseEndAt: hasMiner ? endAt : 0,
+    remainingDays,
+    releasedPct: pos.quotaUsd && pos.quotaUsd > 0n ? Math.min(100, Number((pos.releasedUsd || 0n) * 100n / pos.quotaUsd)) : 0
+  };
+}
+function summarizeMinerScan({ address, v9Positions = [], fstarPositions = [], gameLocks = [], machines = [], errors = [], releaseDays = MINER_RELEASE_DAYS, nowMs = Date.now() } = {}) {
+  const items = [];
+  for (const raw of v9Positions) items.push(positionStatus(raw.channel ? raw : normalizeV9Position(raw.id, raw), { releaseDays, nowMs }));
+  for (const raw of fstarPositions) items.push(positionStatus(raw.channel ? raw : normalizeFstarPosition(raw.id, raw), { releaseDays, nowMs }));
+  for (const raw of gameLocks) {
+    const g = raw.channel ? raw : normalizeLegacyLock(raw);
+    if (g.active || g.lpAmount > 0n) items.push(positionStatus(Object.assign({ id: "gamelock" }, g), { releaseDays, nowMs }));
+  }
+  for (const raw of machines) {
+    const m = raw.channel ? raw : normalizeLegacyMachine(raw);
+    if (m.active || !m.machineDone && m.quotaUsd > 0n) items.push(positionStatus(Object.assign({ id: raw.id || "legacy-machine" }, m), { releaseDays, nowMs }));
+  }
+  const active = items.filter((x) => x.hasMiner);
+  const until = active.reduce((mx, x) => Math.max(mx, x.releaseEndAt || 0), 0);
+  const ok = !(errors && errors.length);
+  return {
+    address,
+    ok,
+    error: ok ? null : errors.join("; ").slice(0, 240),
+    hasMiner: active.length > 0,
+    positions: items,
+    activePositions: active,
+    releaseEndAt: until,
+    protectedUntil: until ? new Date(until).toISOString() : null,
+    channels: {
+      v9: active.some((x) => String(x.channel).startsWith("v9")),
+      fstar: active.some((x) => String(x.channel).startsWith("fstar"))
+    }
+  };
+}
+function hasActiveMiner(scan) {
+  return !!(scan && (scan.hasMiner || scan.activePositions && scan.activePositions.length));
+}
+function minerProtectionUntil(scan) {
+  if (!scan) return 0;
+  return Number(scan.releaseEndAt || (scan.protectedUntil ? Date.parse(scan.protectedUntil) : 0) || 0);
+}
+function buildFstarWithdrawMins({ lpAmount, totalSupply, reserveFts, reserveFstar, slippageBps = 200 } = {}) {
+  const lp = big(lpAmount), ts = big(totalSupply);
+  if (ts <= 0n || lp <= 0n) return { minFtsOut: 1n, minFstarOut: 1n };
+  const bps = BigInt(Math.max(0, Math.min(9e3, Math.floor(num(slippageBps, 200)))));
+  const calc = (reserve) => {
+    const share = lp * big(reserve) / ts;
+    return share > 100n ? share * (10000n - bps) / 10000n : 1n;
+  };
+  return { minFtsOut: calc(reserveFts), minFstarOut: calc(reserveFstar) };
+}
+function buildV9WithdrawMins({ lpAmount, totalSupply, reserveUsdt, reserveFts, slippageBps = 500 } = {}) {
+  const lp = big(lpAmount), ts = big(totalSupply);
+  if (ts <= 0n || lp <= 0n) return { minUsdt: 1n, minFts: 1n };
+  const bps = BigInt(Math.max(0, Math.min(9e3, Math.floor(num(slippageBps, 500)))));
+  const calc = (reserve) => {
+    const share = lp * big(reserve) / ts;
+    return share > 100n ? share * (10000n - bps) / 10000n : 1n;
+  };
+  return { minUsdt: calc(reserveUsdt), minFts: calc(reserveFts) };
+}
+function planMinerWithdraw(scan) {
+  const steps = [];
+  for (const pos of scan && scan.positions || []) {
+    if (!pos.withdrawable) continue;
+    if (pos.channel === "fstar-position") {
+      steps.push({ kind: "contract", channel: pos.channel, positionId: String(pos.id), contract: "fstar-position", method: "withdrawPosition", args: [String(pos.id)], needMins: "fstar", lpAmount: pos.lpAmount });
+    } else if (pos.channel === "v9-position") {
+      steps.push({ kind: "contract", channel: pos.channel, positionId: String(pos.id), contract: "v9-position", method: "withdrawPosition", args: [String(pos.id)], needMins: "v9", lpAmount: pos.lpAmount });
+    } else if (pos.channel === "v9-gamelock") {
+      steps.push({ kind: "contract", channel: pos.channel, contract: "game-lock", contractAddr: pos.contractAddr || null, method: "withdrawGameLP", args: [], lpAmount: pos.lpAmount });
+    }
+  }
+  return steps;
+}
+
 // src/v9/entry.mjs
 var CAPTCHA_MODES = /* @__PURE__ */ new Set(["manual", "local-command", "external", "disabled"]);
 var EXTENSION_MODES = /* @__PURE__ */ new Set(["auto", "on", "off"]);
@@ -5462,7 +6161,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : "manual";
   const out = {
     root,
-    version: String(raw.version || "1.13.0"),
+    version: String(raw.version || "1.14.0"),
     gameUrl: String(raw.gameUrl || "https://fatris.fans/dapp/game"),
     permitApiBase: String(raw.permitApiBase || "https://fatris.fans/api/entry-permit").replace(/\/+$/, ""),
     fstarGameUrl: String(raw.fstarGameUrl || "https://fatris.fans/fstar/"),

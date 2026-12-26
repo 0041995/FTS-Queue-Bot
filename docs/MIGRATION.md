@@ -1,4 +1,18 @@
-# 迁移指南：v1.8.6 / v1.9.0 / v1.10.0 / v1.11.0 / v1.12.0 → v1.13.0
+# 迁移指南：v1.8.6 / v1.9.0 / v1.10.0 / v1.11.0 / v1.12.0 / v1.13.0 → v1.14.0
+
+## 0. 从 v1.13.0 升到 v1.14.0（2026-12-26，最短路径）
+
+- **原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1`；旧 `config.json` / `wallets.json` 自动兼容、无需手工改文件。
+- **行为变化（务必先读）**：
+  1. **每日限制也标记一天**：达到 V9/FStar 官方每日限制（不只是封号）时钱包标为 `STATUS=daily_limited`，默认到次日 UTC+8 00:00 自动取消（`WALLET_DAILY_LIMIT_MARK=true`、`WALLET_DAILY_LIMIT_TTL_MS=0`）；不会转出/删除资金。不想标记设 `WALLET_DAILY_LIMIT_MARK=false`。
+  2. **默认储备 1000 个钱包账号**：`WALLET_RESERVE_COUNT=1000`（不会调用/注资，`ENABLED=false`/`STATUS=reserve`）；首次启动会向 `wallets.json` 生成并加密追加账号，耗时取决于本机随机数速度；保留 `WALLET_RESERVE_REFILL=true` 自动补足。不想储备设 `WALLET_RESERVE_COUNT=0`。
+  3. **自动安全清理默认开启**：`WALLET_AUTO_DELETE=true`，只删除链上确认无矿机/无币/已无法参加游戏的生成钱包；列表/储备/矿机保护期内账号永不删除；删除记录写 `logs/alerts.jsonl`。可设 `false`，手动用 `--cleanup --dry-run` → `--cleanup` 或向导 [12]→[4]。
+  4. **IP 被封立即换 IP 默认开启**：`IP_ROTATE_ENABLED=true`、`IP_ROTATE_MODE=auto`；没有代理 rotateUrl/VPN 命令时会告警并停用出口，不会默认回退直连（`PROXY_FALLBACK_DIRECT=false`）。要同代理换 IP，在向导 [11]→[3] 编辑代理填 `rotateUrl` 或 [11]→[2] 添加时填写；要 VPN 换 IP，在 [11]→[8] 填 `VPN_ROTATE_COMMAND`。
+  5. **矿机保护默认开启**：`MINER_TRACK=true`、`MINER_RELEASE_DAYS=100`；有矿机/保护期内的钱包会被拒绝删除；可在向导 [12]→[5] 调整，或用 `--miners scan` / `--miners list` / `--miners withdraw --select ...` 查看与提前撤仓。
+  6. **默认抢位区间放宽**：新默认 `SNIPE_MIN_COUNT=0` / `SNIPE_MAX_COUNT=220`（旧 `config.json` 里的 30/60 会保留原值，想放宽到新默认请在向导 [2]→[2] 修改或删除这两项）。
+  7. **新向导入口**：[11] 代理管理（查看/添加/编辑/删除/清空/体检/代理池设置/换 IP 设置/RPC 地域映射）、[12] 矿机与钱包守护（扫描/选择账号提前撤仓/选择账号转出/安全清理/守护设置）；主菜单既有 1–10 编号保持不变。
+- **新增命令**：`--cleanup [--dry-run]`、`--miners scan|list|withdraw --select ...|sweep --select ...`、`--proxy-test`；`wadmin proxy-list/proxy-list-text/proxy-add/proxy-edit/proxy-del/proxy-clear`。
+- **回滚**：覆盖回 v1.13.0 脚本即可；`wallets.json` 中新增的储备/每日限制/矿机字段对旧版是未知字段但会保留；旧版可能把 `STATUS=reserve` 当普通账号处理，如需严格回滚请先备份并在 v1.13.0 启动前把储备账号移出或设 `WALLET_RESERVE_COUNT=0`。
 
 ## 0. 从 v1.12.0 升到 v1.13.0（2026-12-26，最短路径）
 

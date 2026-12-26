@@ -9,6 +9,7 @@
 
     模式与 autofts.sh 完全一致:
       --probe / --selftest / --dry-run / --run / --init / --settings / --stop / --help
+      v1.14.0 新增: --cleanup(安全清理) / --miners(矿机扫描·撤仓·转出) / --proxy-test(代理体检) / --sweep
 
     说明: 引擎逻辑内嵌在本文件里(core.js / probe.js)，运行时释放到同目录。
           config.json / wallets.json 与 Linux 版通用，可直接互相拷贝。
@@ -133,13 +134,16 @@ function Show-Usage {
     Write-Host @'
 用法: powershell -ExecutionPolicy Bypass -File autofts.ps1 [模式]
 
-模式(共 9 个):
+模式(共 12 个):
   --install    仅安装/修复依赖(自动依次尝试多个国内镜像，禁用官方源)，装完退出
   --probe      先探测网页合约，再链上只读探测: 验证合约地址/函数在不在(不需要私钥)
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
   --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出（--init 向导 [10] 一键转回 同效）
+  --cleanup    安全清理不可用生成钱包: 链上确认无矿机/无币/已无法参加游戏后才删除(先 --cleanup --dry-run 预览；向导 [12]→[4] 同效)
+  --miners     矿机管理: scan 扫描全部游戏钱包(V9+FStar) / list 列表 / withdraw --select 1,3|all 提前撤仓 / sweep --select 同上转出（向导 [12] 同效）
+  --proxy-test 代理体检: 逐代理测试连通、延迟与出口 IP（不打印凭据/换IP地址；向导 [11]→[6] 同效）
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -155,7 +159,7 @@ function Show-Usage {
 
 常用可调项(都在 --init 向导里，也可直接改 config.json):
   ROOMS              参与房间 0=10U 1=50U 2=100U
-  SNIPE_MIN_COUNT / SNIPE_MAX_COUNT  抢单人数区间，默认 30/60
+  SNIPE_MIN_COUNT / SNIPE_MAX_COUNT  抢单人数区间，默认 0/220（尽量不因人数区间错过入场）
   SNIPE_DELAY_MS     抢单延迟(毫秒)，默认 0
   GAS_GWEI           固定 gas 价，默认 0.05；写 null 则改为自动(按链上价 x GAS_MULT)
   CLAIM_INTERVAL_MS  领取返利扫描间隔，默认 20000
@@ -253,6 +257,8 @@ $Mode      = 'run'
 $DoInit    = $false
 $DoWizard  = $false
 $ProbeArgs = @()
+$CleanupArgs = @()
+$MinerArgs   = @()
 
 $Script:OrigArgs = @($args)
 $env:FTS_APP_VERSION = '@@VERSION@@'
@@ -263,6 +269,17 @@ for ($i = 0; $i -lt $args.Count; $i++) {
         if ($i + 1 -lt $args.Count) { $ProbeArgs = @($args[($i + 1)..($args.Count - 1)]) }
         break
     }
+    elseif ($a -eq '--cleanup') {
+        $Mode = 'cleanup'
+        if ($i + 1 -lt $args.Count) { $CleanupArgs = @($args[($i + 1)..($args.Count - 1)]) }
+        break
+    }
+    elseif ($a -eq '--miners') {
+        $Mode = 'miners'
+        if ($i + 1 -lt $args.Count) { $MinerArgs = @($args[($i + 1)..($args.Count - 1)]) }
+        break
+    }
+    elseif ($a -eq '--proxy-test') { $Mode = 'proxy-test' }
     elseif ($a -eq '--install')  { $Mode = 'install' }
     elseif ($a -eq '--selftest') { $Mode = 'selftest' }
     elseif ($a -eq '--dry-run')  { $Mode = 'dry-run' }
@@ -554,7 +571,7 @@ if ($Mode -eq 'update') {
 #          授权默认无限额度 / 每日场次 0 就是 0 场 / 验证码只有一个开关；
 #          网站只填 GAME_URL 自动探测子母币合约与许可方式；GitHub Token 只加密保存。
 
-$Script:WizRooms = '0,1,2,3'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
+$Script:WizRooms = '0,1,2,3'; $Script:WizMin = '0'; $Script:WizMax = '220'; $Script:WizDelay = '0'
 $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
 $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
 $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
@@ -592,8 +609,32 @@ $Script:WizFstarRooms = '0,1,2'
 # 站点(GAME_URL)与自动探测
 $Script:WizGameUrl = ''
 $Script:WizSiteDiscovery = '1'
+# v1.14.0: 代理池 / 换 IP / RPC 地域映射
+$Script:WizProxyCapacityC = '6'; $Script:WizProxyWindowMs = '600000'; $Script:WizProxyCooldownMs = '300000'; $Script:WizProxyBanCooldownMs = '3600000'
+$Script:WizProxyStrict = '0'; $Script:WizProxyFallbackDirect = '0'; $Script:WizProxyHealthcheck = '1'; $Script:WizProxyHealthTimeoutMs = '8000'
+$Script:WizProxyAttribution = '1'; $Script:WizProxyBanMinWallets = '2'; $Script:WizProxyWalletBanProxies = '2'; $Script:WizProxyAttributionWindowMs = '900000'
+$Script:WizProxyBindingsFile = 'proxy-bindings.json'; $Script:WizCapacityPolicy = 'warn'; $Script:WizCapacityAck = '0'; $Script:WizRpcRegionMap = '{}'
+$Script:WizIpRotateEnabled = '1'; $Script:WizIpRotateMode = 'auto'; $Script:WizIpRotateCheckUrl = 'https://api.ipify.org?format=json'
+$Script:WizIpRotateTimeoutMs = '8000'; $Script:WizIpRotateDelayMs = '1500'; $Script:WizIpRotateMinIntervalMs = '30000'; $Script:WizIpRotateMaxAttempts = '2'; $Script:WizIpRotateVerify = '1'
+$Script:WizVpnRotateCommand = ''; $Script:WizVpnRotateTimeoutMs = '30000'
+# v1.14.0: 钱包守护 / 矿机 / 次日补转出
+$Script:WizWalletDailyLimitMark = '1'; $Script:WizWalletDailyLimitTtlMs = '0'; $Script:WizWalletReserveCount = '1000'; $Script:WizWalletReserveRefill = '1'
+$Script:WizWalletAutoDelete = '1'; $Script:WizWalletCleanupMs = '600000'; $Script:WizWalletCleanupInitialDelayMs = '60000'
+$Script:WizSweepIdleRetry = '1'; $Script:WizSweepRetryMs = '60000'; $Script:WizTransferBusyTimeoutMs = '120000'
+$Script:WizMinerTrack = '1'; $Script:WizMinerScanMs = '900000'; $Script:WizMinerScanConcurrency = '4'; $Script:WizMinerReleaseDays = '100'; $Script:WizMinerWithdrawSlippageBps = '200'
 
 function Test-IsNum { param([string]$v) return ($v -match '^[0-9]+([.][0-9]+)?$') }
+function Test-IntRange {
+    param([string]$v, [int]$Lo, [int]$Hi)
+    $n = [long]0
+    return ([long]::TryParse("$v", [ref]$n) -and $n -ge $Lo -and $n -le $Hi)
+}
+function Normalize-WizBool {
+    param([string]$v, [string]$Cur)
+    if ($v -eq '1') { return '1' }
+    if ($v -eq '0') { return '0' }
+    return $Cur
+}
 
 # 调用 core.js 子命令(经 stdin 传敏感内容，不放进环境变量/命令行参数)
 function Invoke-Core {
@@ -676,6 +717,49 @@ put("FSTAR_ENABLED",c.FSTAR_ENABLED);
 put("FSTAR_ROOMS",c.FSTAR_ROOMS);
 put("GAME_URL",c.GAME_URL);
 console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===null||c.SITE_DISCOVERY===""?"1":(truthy(c.SITE_DISCOVERY)?"1":"0")));
+// v1.14.0: 代理池 / 换 IP / 钱包守护 / 矿机
+const bv=(v,d)=>{ if(v===undefined||v===null||v==="") return d; return truthy(v)?"1":"0"; };
+put("PROXY_CAPACITY_C",c.PROXY_CAPACITY_C);
+put("PROXY_WINDOW_MS",c.PROXY_WINDOW_MS);
+put("PROXY_COOLDOWN_MS",c.PROXY_COOLDOWN_MS);
+put("PROXY_BAN_COOLDOWN_MS",c.PROXY_BAN_COOLDOWN_MS);
+console.log("PROXY_STRICT="+bv(c.PROXY_STRICT,"0"));
+console.log("PROXY_FALLBACK_DIRECT="+bv(c.PROXY_FALLBACK_DIRECT,"0"));
+console.log("PROXY_HEALTHCHECK="+bv(c.PROXY_HEALTHCHECK,"1"));
+put("PROXY_HEALTH_TIMEOUT_MS",c.PROXY_HEALTH_TIMEOUT_MS);
+console.log("PROXY_ATTRIBUTION="+bv(c.PROXY_ATTRIBUTION,"1"));
+put("PROXY_BAN_MIN_WALLETS",c.PROXY_BAN_MIN_WALLETS);
+put("PROXY_WALLET_BAN_PROXIES",c.PROXY_WALLET_BAN_PROXIES);
+put("PROXY_ATTRIBUTION_WINDOW_MS",c.PROXY_ATTRIBUTION_WINDOW_MS);
+put("PROXY_BINDINGS_FILE",c.PROXY_BINDINGS_FILE);
+put("CAPACITY_POLICY",c.CAPACITY_POLICY);
+console.log("CAPACITY_ACK="+bv(c.CAPACITY_ACK,"0"));
+if (c.RPC_REGION_MAP && typeof c.RPC_REGION_MAP === "object" && !Array.isArray(c.RPC_REGION_MAP)) console.log("RPC_REGION_MAP="+JSON.stringify(c.RPC_REGION_MAP));
+console.log("IP_ROTATE_ENABLED="+bv(c.IP_ROTATE_ENABLED,"1"));
+put("IP_ROTATE_MODE",c.IP_ROTATE_MODE);
+put("IP_ROTATE_CHECK_URL",c.IP_ROTATE_CHECK_URL);
+put("IP_ROTATE_TIMEOUT_MS",c.IP_ROTATE_TIMEOUT_MS);
+put("IP_ROTATE_DELAY_MS",c.IP_ROTATE_DELAY_MS);
+put("IP_ROTATE_MIN_INTERVAL_MS",c.IP_ROTATE_MIN_INTERVAL_MS);
+put("IP_ROTATE_MAX_ATTEMPTS",c.IP_ROTATE_MAX_ATTEMPTS);
+console.log("IP_ROTATE_VERIFY="+bv(c.IP_ROTATE_VERIFY,"1"));
+put("VPN_ROTATE_COMMAND",c.VPN_ROTATE_COMMAND);
+put("VPN_ROTATE_TIMEOUT_MS",c.VPN_ROTATE_TIMEOUT_MS);
+console.log("WALLET_DAILY_LIMIT_MARK="+bv(c.WALLET_DAILY_LIMIT_MARK,"1"));
+put("WALLET_DAILY_LIMIT_TTL_MS",c.WALLET_DAILY_LIMIT_TTL_MS);
+put("WALLET_RESERVE_COUNT",c.WALLET_RESERVE_COUNT);
+console.log("WALLET_RESERVE_REFILL="+bv(c.WALLET_RESERVE_REFILL,"1"));
+console.log("WALLET_AUTO_DELETE="+bv(c.WALLET_AUTO_DELETE,"1"));
+put("WALLET_CLEANUP_MS",c.WALLET_CLEANUP_MS);
+put("WALLET_CLEANUP_INITIAL_DELAY_MS",c.WALLET_CLEANUP_INITIAL_DELAY_MS);
+console.log("SWEEP_IDLE_RETRY="+bv(c.SWEEP_IDLE_RETRY,"1"));
+put("SWEEP_RETRY_MS",c.SWEEP_RETRY_MS);
+put("TRANSFER_BUSY_TIMEOUT_MS",c.TRANSFER_BUSY_TIMEOUT_MS);
+console.log("MINER_TRACK="+bv(c.MINER_TRACK,"1"));
+put("MINER_SCAN_MS",c.MINER_SCAN_MS);
+put("MINER_SCAN_CONCURRENCY",c.MINER_SCAN_CONCURRENCY);
+put("MINER_RELEASE_DAYS",c.MINER_RELEASE_DAYS);
+put("MINER_WITHDRAW_SLIPPAGE_BPS",c.MINER_WITHDRAW_SLIPPAGE_BPS);
 '@
     $lines = Invoke-NodeJs 'cfg-read' $code
     foreach ($l in $lines) {
@@ -755,6 +839,47 @@ console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===
                 'FSTAR_ROOMS'          { if ($v -match '^[0-5](,[0-5])*$') { $Script:WizFstarRooms = $v } }
                 'GAME_URL'             { $Script:WizGameUrl = $v }
                 'SITE_DISCOVERY'       { if ($v -eq '1') { $Script:WizSiteDiscovery = '1' } else { $Script:WizSiteDiscovery = '0' } }
+                'PROXY_CAPACITY_C'     { if (Test-IntRange $v 1 100) { $Script:WizProxyCapacityC = $v } }
+                'PROXY_WINDOW_MS'      { if (Test-IntRange $v 1000 86400000) { $Script:WizProxyWindowMs = $v } }
+                'PROXY_COOLDOWN_MS'    { if (Test-IntRange $v 0 86400000) { $Script:WizProxyCooldownMs = $v } }
+                'PROXY_BAN_COOLDOWN_MS' { if (Test-IntRange $v 1000 86400000) { $Script:WizProxyBanCooldownMs = $v } }
+                'PROXY_STRICT'         { $Script:WizProxyStrict = Normalize-WizBool $v $Script:WizProxyStrict }
+                'PROXY_FALLBACK_DIRECT' { $Script:WizProxyFallbackDirect = Normalize-WizBool $v $Script:WizProxyFallbackDirect }
+                'PROXY_HEALTHCHECK'    { $Script:WizProxyHealthcheck = Normalize-WizBool $v $Script:WizProxyHealthcheck }
+                'PROXY_HEALTH_TIMEOUT_MS' { if (Test-IntRange $v 500 60000) { $Script:WizProxyHealthTimeoutMs = $v } }
+                'PROXY_ATTRIBUTION'    { $Script:WizProxyAttribution = Normalize-WizBool $v $Script:WizProxyAttribution }
+                'PROXY_BAN_MIN_WALLETS' { if (Test-IntRange $v 2 100) { $Script:WizProxyBanMinWallets = $v } }
+                'PROXY_WALLET_BAN_PROXIES' { if (Test-IntRange $v 2 100) { $Script:WizProxyWalletBanProxies = $v } }
+                'PROXY_ATTRIBUTION_WINDOW_MS' { if (Test-IntRange $v 1000 86400000) { $Script:WizProxyAttributionWindowMs = $v } }
+                'PROXY_BINDINGS_FILE'  { if ($v.Trim()) { $Script:WizProxyBindingsFile = $v.Trim() } }
+                'CAPACITY_POLICY'      { if ($v -in @('warn','throttle','block')) { $Script:WizCapacityPolicy = $v.ToLowerInvariant() } }
+                'CAPACITY_ACK'         { $Script:WizCapacityAck = Normalize-WizBool $v $Script:WizCapacityAck }
+                'RPC_REGION_MAP'       { if ($v -match '^\{.*\}$') { $Script:WizRpcRegionMap = $v } }
+                'IP_ROTATE_ENABLED'    { $Script:WizIpRotateEnabled = Normalize-WizBool $v $Script:WizIpRotateEnabled }
+                'IP_ROTATE_MODE'       { if ($v -in @('auto','same','switch','vpn')) { $Script:WizIpRotateMode = $v.ToLowerInvariant() } }
+                'IP_ROTATE_CHECK_URL'  { if ($v -match '^https?://') { $Script:WizIpRotateCheckUrl = $v } }
+                'IP_ROTATE_TIMEOUT_MS' { if (Test-IntRange $v 500 60000) { $Script:WizIpRotateTimeoutMs = $v } }
+                'IP_ROTATE_DELAY_MS'   { if (Test-IntRange $v 0 60000) { $Script:WizIpRotateDelayMs = $v } }
+                'IP_ROTATE_MIN_INTERVAL_MS' { if (Test-IntRange $v 0 3600000) { $Script:WizIpRotateMinIntervalMs = $v } }
+                'IP_ROTATE_MAX_ATTEMPTS' { if (Test-IntRange $v 1 10) { $Script:WizIpRotateMaxAttempts = $v } }
+                'IP_ROTATE_VERIFY'     { $Script:WizIpRotateVerify = Normalize-WizBool $v $Script:WizIpRotateVerify }
+                'VPN_ROTATE_COMMAND'   { $Script:WizVpnRotateCommand = $v }
+                'VPN_ROTATE_TIMEOUT_MS' { if (Test-IntRange $v 1000 600000) { $Script:WizVpnRotateTimeoutMs = $v } }
+                'WALLET_DAILY_LIMIT_MARK' { $Script:WizWalletDailyLimitMark = Normalize-WizBool $v $Script:WizWalletDailyLimitMark }
+                'WALLET_DAILY_LIMIT_TTL_MS' { if (Test-IntRange $v 0 86400000) { $Script:WizWalletDailyLimitTtlMs = $v } }
+                'WALLET_RESERVE_COUNT' { if (Test-IntRange $v 0 5000) { $Script:WizWalletReserveCount = $v } }
+                'WALLET_RESERVE_REFILL' { $Script:WizWalletReserveRefill = Normalize-WizBool $v $Script:WizWalletReserveRefill }
+                'WALLET_AUTO_DELETE'   { $Script:WizWalletAutoDelete = Normalize-WizBool $v $Script:WizWalletAutoDelete }
+                'WALLET_CLEANUP_MS'    { if (Test-IntRange $v 5000 86400000) { $Script:WizWalletCleanupMs = $v } }
+                'WALLET_CLEANUP_INITIAL_DELAY_MS' { if (Test-IntRange $v 0 86400000) { $Script:WizWalletCleanupInitialDelayMs = $v } }
+                'SWEEP_IDLE_RETRY'     { $Script:WizSweepIdleRetry = Normalize-WizBool $v $Script:WizSweepIdleRetry }
+                'SWEEP_RETRY_MS'       { if (Test-IntRange $v 1000 3600000) { $Script:WizSweepRetryMs = $v } }
+                'TRANSFER_BUSY_TIMEOUT_MS' { if (Test-IntRange $v 5000 3600000) { $Script:WizTransferBusyTimeoutMs = $v } }
+                'MINER_TRACK'          { $Script:WizMinerTrack = Normalize-WizBool $v $Script:WizMinerTrack }
+                'MINER_SCAN_MS'        { if (Test-IntRange $v 10000 86400000) { $Script:WizMinerScanMs = $v } }
+                'MINER_SCAN_CONCURRENCY' { if (Test-IntRange $v 1 32) { $Script:WizMinerScanConcurrency = $v } }
+                'MINER_RELEASE_DAYS'   { if (Test-IntRange $v 1 365) { $Script:WizMinerReleaseDays = $v } }
+                'MINER_WITHDRAW_SLIPPAGE_BPS' { if (Test-IntRange $v 0 5000) { $Script:WizMinerWithdrawSlippageBps = $v } }
             }
         }
     }
@@ -1171,6 +1296,61 @@ function Get-ProxyText {
     return '已配置（隐藏）'
 }
 
+function Get-ProxyCount {
+    $out = Invoke-Core @('wadmin','proxy-list')
+    $json = (@($out | ForEach-Object { "$_" }) -join "`n").Trim()
+    try {
+        $arr = @($json | ConvertFrom-Json)
+        $n = @($arr | Where-Object { $_ -and $_.valid }).Count
+        return [string]$n
+    } catch { return '0' }
+}
+
+function Get-VpnText {
+    if ([string]::IsNullOrWhiteSpace($Script:WizVpnRotateCommand)) { return '未配置' }
+    return '已配置（隐藏）'
+}
+
+function Get-IpRotateModeText {
+    switch ($Script:WizIpRotateMode) {
+        'same'   { return 'same(仅同代理换IP)' }
+        'switch' { return 'switch(仅切换其他代理)' }
+        'vpn'    { return 'vpn(仅 VPN/本机重拨)' }
+        default  { return 'auto(同代理换IP→切换代理→VPN重拨)' }
+    }
+}
+
+function Get-IpRotateText {
+    return "换IP=$(Get-OnOff $Script:WizIpRotateEnabled) · 模式=$(Get-IpRotateModeText) · 出口校验=$(Get-OnOff $Script:WizIpRotateVerify) · VPN=$(Get-VpnText)"
+}
+
+function Get-CapacityPolicyText {
+    switch ($Script:WizCapacityPolicy) {
+        'throttle' { return 'throttle(放慢排队)' }
+        'block'    { return 'block(拒绝新绑定)' }
+        default    { return 'warn(只告警继续)' }
+    }
+}
+
+function Get-RpcMapText {
+    $m = "$($Script:WizRpcRegionMap)"
+    if ([string]::IsNullOrWhiteSpace($m) -or $m -eq '{}') { return '未设置(按延迟自动)' }
+    if ($m.Length -gt 60) { return $m.Substring(0, 57) + '...' }
+    return $m
+}
+
+function Get-ProxyPoolSettingsText {
+    return "C=$($Script:WizProxyCapacityC)/$($Script:WizProxyWindowMs)ms · 冷却=$($Script:WizProxyCooldownMs)ms · 封禁冷却=$($Script:WizProxyBanCooldownMs)ms · 严格=$(Get-OnOff $Script:WizProxyStrict) · 回退直连=$(Get-OnOff $Script:WizProxyFallbackDirect) · 策略=$(Get-CapacityPolicyText)"
+}
+
+function Get-GuardText {
+    return "储备=$($Script:WizWalletReserveCount)(补足 $(Get-OnOff $Script:WizWalletReserveRefill)) · 每日限制标记=$(Get-OnOff $Script:WizWalletDailyLimitMark) · 安全删除=$(Get-OnOff $Script:WizWalletAutoDelete) · 矿机守护=$(Get-OnOff $Script:WizMinerTrack) · 隔日补转出=$(Get-OnOff $Script:WizSweepIdleRetry)"
+}
+
+function Pause-Wiz {
+    if (-not [Console]::IsInputRedirected) { $null = Read-Host "    按回车继续..." }
+}
+
 function Get-BrowserText {
     $sw = '关闭'
     if ($Script:WizBrowserAuto -eq '1') { $sw = '自动' }
@@ -1230,6 +1410,8 @@ function Show-WizHeader {
     Write-Host "               扩展 $(Get-ExtensionText) · 验证码 $(Get-CaptchaText)"
     Write-Host "    其它     : 网页同步 $(Get-WebText)"
     Write-Host "               自动更新 $(Get-UpdateText)"
+    Write-Host "    代理/换IP: 有效代理 $(Get-ProxyCount) 个 · $(Get-IpRotateText)"
+    Write-Host "    守护     : $(Get-GuardText)"
     Write-Host "  ----------------------------------------------------"
 }
 
@@ -1271,6 +1453,15 @@ function Ask-Bool {
         if ($v -match '^[Nn]') { return '0' }
         Write-WarnMsg "请输入 y 或 n"
     }
+}
+
+function Ask-Str {
+    param([string]$Prompt, [string]$Default = '')
+    $hint = ''
+    if ($Default) { $hint = " [$Default]" }
+    $v = Read-Menu "    $Prompt$hint"
+    if ([string]::IsNullOrWhiteSpace($v)) { return $Default }
+    return "$v".Trim()
 }
 
 function Read-SecretMenu {
@@ -1582,11 +1773,396 @@ function Show-Accounts {
     }
 }
 
+
+# ---------------- v1.14.0 [11] 代理管理 ----------------
+function Show-ProxyList {
+    $out = Invoke-Core @('wadmin','proxy-list-text')
+    foreach ($l in $out) { Write-Host "$l" }
+}
+
+function Add-Proxy {
+    Show-WizHeader
+    Write-Host "    ---- 添加代理 ----"
+    Write-Host "      支持 http:// https:// socks5:// socks5h://（可带 user:pass@ 凭据，界面不显示、不写日志）"
+    Write-Host "      住宅/机房/移动代理均可用；实际钱包数按【有效代理数 × GAME_WALLETS_PER_PROXY】生成，"
+    Write-Host "      每代理安全容量由 PROXY_CAPACITY_C 控制，延迟越低越优先，同地域可绑定对应 RPC。"
+    while ($true) {
+        $url = "$(Read-SecretMenu '    代理 URL (如 http://user:pass@host:port，输入不显示): ')".Trim() -replace '\s',''
+        if ($url -match '^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$') { break }
+        Write-WarnMsg "代理 URL 格式不支持(需包含 scheme://host:port)"
+    }
+    $typ = (Ask-Str "代理类型 residential/datacenter/mobile/unknown" "unknown").ToLowerInvariant()
+    if ($typ -notin @('residential','datacenter','mobile')) { $typ = 'unknown' }
+    $region = ((Ask-Str "地域标记(如 jp/us/hk，留空=自动)" "").ToLowerInvariant() -replace '\s','')
+    $name = Ask-Str "名称(仅展示用，可留空)" ""
+    $rpc = Ask-Str "绑定 RPC 节点 URL(逗号分隔，留空=按地域自动)" ""
+    $timeout = Ask-Str "单请求超时毫秒(留空=默认)" ""
+    if ($timeout -and -not (Test-IntRange $timeout 100 3600000)) { Write-WarnMsg "超时毫秒无效，已忽略"; $timeout = '' }
+    $tls = Ask-Bool "跳过 TLS 证书校验?(一般选 n)" "0"
+    $sni = Ask-Str "TLS SNI(可留空)" ""
+    Write-Host "    同代理换 IP 接口: 住宅/移动代理常提供 http://.../rotate 链接，调用一次换一次出口 IP。"
+    Write-Host "    （可选；不填也能在 IP 被封时自动切换其他代理。输入不显示）"
+    $rot = "$(Read-SecretMenu '    同代理换 IP URL (可选，输入不显示): ')".Trim()
+    $rotd = Ask-Str "换 IP 后等待毫秒(留空=默认)" ""
+    if ($rotd -and -not (Test-IntRange $rotd 0 600000)) { Write-WarnMsg "等待毫秒无效，已忽略"; $rotd = '' }
+    $obj = [ordered]@{ url = $url; type = $typ }
+    if ($region) { $obj['region'] = $region }
+    if ($name) { $obj['name'] = $name.Substring(0, [Math]::Min(40, $name.Length)) }
+    if ($rpc) { $obj['rpcNodes'] = @($rpc -split ',' | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+    if ($timeout) { $obj['timeoutMs'] = [int]$timeout }
+    if ($tls -eq '1') { $obj['tlsInsecure'] = $true }
+    if ($sni) { $obj['sni'] = $sni }
+    if ($rot) { $obj['rotateUrl'] = $rot }
+    if ($rotd) { $obj['rotateDelayMs'] = [int]$rotd }
+    try { $json = $obj | ConvertTo-Json -Compress -Depth 5 } catch { Write-WarnMsg "代理配置构造失败，未写入"; Start-Sleep -Seconds 1; return }
+    $out = Invoke-Core @('wadmin','proxy-add') ($json + "`n")
+    $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+    if ($Script:LastNodeExit -eq 0) { Write-Ok "$(if ($msg) { $msg } else { '已添加代理' })" }
+    else { Write-WarnMsg "添加失败: $(if ($msg) { $msg } else { '未知错误' })" }
+    Start-Sleep -Seconds 1
+}
+
+function Edit-Proxy {
+    Show-WizHeader
+    Write-Host "    ---- 编辑代理 ----"
+    Show-ProxyList
+    $idx = "$(Read-Menu '    要编辑的代理序号(留空取消)')".Trim()
+    if (-not $idx) { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    if ($idx -notmatch '^[1-9][0-9]*$') { Write-WarnMsg "序号无效"; Start-Sleep -Seconds 1; return }
+    Write-Host "      [1] 类型 type (residential/datacenter/mobile/unknown)"
+    Write-Host "      [2] 地域 region (留空=清除)"
+    Write-Host "      [3] 名称 name (留空=清除)"
+    Write-Host "      [4] 同代理换 IP URL rotateUrl (留空保持；- 清除；输入不显示)"
+    Write-Host "      [5] 换 IP 后等待毫秒 rotateDelayMs (留空=清除)"
+    Write-Host "      [6] 超时毫秒 timeoutMs (留空=清除)"
+    Write-Host "      [7] 绑定 RPC 节点 rpcNodes (逗号分隔；留空=清除)"
+    Write-Host "      [8] 跳过 TLS 证书校验 tlsInsecure"
+    Write-Host "      [9] TLS SNI (留空=清除)"
+    Write-Host "      [0] 取消"
+    $ch = Read-Menu "    请选择要修改的字段"
+    $field = ''; $val = ''
+    switch ($ch) {
+        '1' { $field = 'type'; $val = "$(Read-Menu '    代理类型 [unknown]')".Trim(); if (-not $val) { $val = 'unknown' } }
+        '2' { $field = 'region'; $val = "$(Read-Menu '    地域(留空=清除)')".Trim() }
+        '3' { $field = 'name'; $val = "$(Read-Menu '    名称(留空=清除)')".Trim() }
+        '4' {
+            $field = 'rotateUrl'
+            $v = "$(Read-SecretMenu '    新 rotateUrl (输入不显示；留空=保持；输入 - =清除): ')".Trim()
+            if ($v -eq '-') { $val = '' }
+            elseif (-not $v) { Write-Host "    已保持原值"; Start-Sleep -Seconds 1; return }
+            else { $val = $v }
+        }
+        '5' { $field = 'rotateDelayMs'; $val = "$(Read-Menu '    换 IP 后等待毫秒(留空=清除)')".Trim() }
+        '6' { $field = 'timeoutMs'; $val = "$(Read-Menu '    超时毫秒(留空=清除)')".Trim() }
+        '7' { $field = 'rpcNodes'; $val = "$(Read-Menu '    RPC 节点 URL(逗号分隔；留空=清除)')".Trim() }
+        '8' { $field = 'tlsInsecure'; $b = Ask-Bool "跳过 TLS 证书校验?" "0"; if ($b -eq '1') { $val = 'true' } else { $val = 'false' } }
+        '9' { $field = 'sni'; $val = "$(Read-Menu '    TLS SNI(留空=清除)')".Trim() }
+        default { return }
+    }
+    $out = Invoke-Core @('wadmin','proxy-edit',$idx,$field,$val)
+    $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+    if ($Script:LastNodeExit -eq 0) { Write-Ok "$(if ($msg) { $msg } else { '已更新代理' })" }
+    else { Write-WarnMsg "修改失败: $(if ($msg) { $msg } else { '未知错误' })" }
+    Start-Sleep -Seconds 1
+}
+
+function Remove-Proxy {
+    Show-WizHeader
+    Write-Host "    ---- 删除代理 ----"
+    Show-ProxyList
+    $idx = "$(Read-Menu '    要删除的代理序号(留空取消)')".Trim()
+    if (-not $idx) { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    $a = Read-Menu "    确认删除第 $idx 个代理? 不可恢复 (y/N)"
+    if ($a -notmatch '^[Yy]') { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    $out = Invoke-Core @('wadmin','proxy-del',$idx)
+    $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+    if ($Script:LastNodeExit -eq 0) { Write-Ok "已删除代理: $(if ($msg) { $msg } else { "第 $idx 个" })" }
+    else { Write-WarnMsg "删除失败: $(if ($msg) { $msg } else { '未知错误' })" }
+    Start-Sleep -Seconds 1
+}
+
+function Clear-ProxyPool {
+    Show-WizHeader
+    Write-Host "    ---- 清空代理池 ----"
+    $a = Read-Menu "    确认清空全部代理? 不可恢复(清空后为直连单出口) (y/N)"
+    if ($a -notmatch '^[Yy]') { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    $out = Invoke-Core @('wadmin','proxy-clear')
+    $msg = (@($out | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) -join ' ')
+    if ($Script:LastNodeExit -eq 0) { Write-Ok "$(if ($msg) { $msg } else { '已清空代理池' })" }
+    else { Write-WarnMsg "清空失败: $(if ($msg) { $msg } else { '未知错误' })" }
+    Start-Sleep -Seconds 1
+}
+
+function Invoke-ProxyTest {
+    Show-WizHeader
+    Write-Host "    ---- 代理体检与出口 IP ----"
+    Write-Host "      逐代理测试 HTTPS 隧道连通、延迟与出口 IP（用于速度优先排序；不打印凭据/换IP地址）。"
+    Write-Host ""
+    & $Script:NodeExe 'core.js' 'proxy-test'
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) { Write-WarnMsg "有代理不通或全部不可用(退出码 $rc)，请检查代理 URL/网络/超时设置" }
+    else { Write-Ok "代理体检完成" }
+    Pause-Wiz
+}
+
+function Edit-ProxyPoolSettings {
+    Show-WizHeader
+    Write-Host "    ---- 代理池与调度设置 ----"
+    Write-Host "      钱包数量 = 有效代理数 × 每代理钱包数(默认1)，储备钱包另计；延迟越低越优先调度，"
+    Write-Host "      同地域可绑定对应 RPC，达到容量后按策略排队/拒绝，避免把单代理打爆或触发风控。"
+    Write-Host "      （逐项修改，每项都有提示。修改后 [0] 返回代理管理）"
+    $Script:WizProxyCapacityC = Ask-Int "每代理安全容量 C (1~100，每个时间窗最多同时承载几个钱包)" $Script:WizProxyCapacityC 1 100
+    $Script:WizProxyWindowMs = Ask-Int "容量统计时间窗毫秒 (1000~86400000，默认600000=10分钟)" $Script:WizProxyWindowMs 1000 86400000
+    $Script:WizProxyCooldownMs = Ask-Int "普通冷却毫秒 (0~86400000，默认300000=5分钟)" $Script:WizProxyCooldownMs 0 86400000
+    $Script:WizProxyBanCooldownMs = Ask-Int "代理被封冷却毫秒 (1000~86400000，默认3600000=1小时)" $Script:WizProxyBanCooldownMs 1000 86400000
+    Write-Host "      严格模式: 开=没有可用代理时停止/等待，绝不回退直连；关=允许按下面规则处理(默认关)。"
+    $Script:WizProxyStrict = Ask-Bool "开启严格代理模式(严禁直连)?" $Script:WizProxyStrict
+    Write-Host "      回退直连: 开=代理全部不可用时退回本机直连(会暴露真实 IP，默认关，建议保持关)。"
+    $Script:WizProxyFallbackDirect = Ask-Bool "允许代理全部不可用时回退直连?(不建议)" $Script:WizProxyFallbackDirect
+    Write-Host "      健康检查: 定期探测代理连通与延迟，用于速度优先调度(默认开)。"
+    $Script:WizProxyHealthcheck = Ask-Bool "开启代理健康检查?" $Script:WizProxyHealthcheck
+    $Script:WizProxyHealthTimeoutMs = Ask-Int "代理健康检查超时毫秒 (500~60000)" $Script:WizProxyHealthTimeoutMs 500 60000
+    Write-Host "      封禁归因: 多钱包共用同一代理时，若达到阈值则整段代理进入封禁冷却(默认开)。"
+    $Script:WizProxyAttribution = Ask-Bool "开启 IP/代理封禁归因?" $Script:WizProxyAttribution
+    $Script:WizProxyBanMinWallets = Ask-Int "同一代理至少几个钱包异常才判代理被封 (2~100)" $Script:WizProxyBanMinWallets 2 100
+    $Script:WizProxyWalletBanProxies = Ask-Int "同一钱包在几个代理异常才判钱包被封 (2~100)" $Script:WizProxyWalletBanProxies 2 100
+    $Script:WizProxyAttributionWindowMs = Ask-Int "封禁归因统计窗口毫秒 (1000~86400000)" $Script:WizProxyAttributionWindowMs 1000 86400000
+    $bf = (Ask-Str "代理绑定记录文件(相对脚本目录，默认 proxy-bindings.json)" $Script:WizProxyBindingsFile) -replace '\s',''
+    if (-not $bf -or $bf -match '\.\.' -or $bf -match '^[/\\]' -or $bf -match '\\') { Write-WarnMsg "文件名无效，保持原值" }
+    else { $Script:WizProxyBindingsFile = $bf }
+    Write-Host "      容量策略: warn=只告警继续(默认) / throttle=放慢排队 / block=拒绝新绑定。"
+    $v = Read-Menu "    容量策略 [1=warn 2=throttle 3=block，回车保持]"
+    switch ($v.Trim()) {
+        '1' { $Script:WizCapacityPolicy = 'warn' }
+        'warn' { $Script:WizCapacityPolicy = 'warn' }
+        '2' { $Script:WizCapacityPolicy = 'throttle' }
+        'throttle' { $Script:WizCapacityPolicy = 'throttle' }
+        '3' { $Script:WizCapacityPolicy = 'block' }
+        'block' { $Script:WizCapacityPolicy = 'block' }
+        '' { }
+        default { Write-WarnMsg "无效选择，保持原值" }
+    }
+    Write-Host "      容量风险确认: 设为开表示你已了解每代理容量上限与平台风控限制。"
+    $Script:WizCapacityAck = Ask-Bool "确认已了解容量/风控风险?" $Script:WizCapacityAck
+    Write-Ok "代理池设置已更新(尚未保存)"; Start-Sleep -Seconds 1
+}
+
+function Edit-IpRotate {
+    Show-WizHeader
+    Write-Host "    ---- 换 IP 设置（IP 被封立即换） ----"
+    Write-Host "      检测到 IP/出口被封(HTTP 403/429/451 或出口 IP 变化)时立即换 IP："
+    Write-Host "      1) 同代理换 IP: 调用代理的 rotateUrl；2) 切换到其他可用代理；3) 执行 VPN 重拨命令；"
+    Write-Host "      4) 都不可用则停用该出口并提示。钱包被封同样会触发换 IP/切换出口。"
+    $Script:WizIpRotateEnabled = Ask-Bool "开启自动换 IP?" $Script:WizIpRotateEnabled
+    Write-Host "      模式: 1 auto=自动按 同代理换IP→切换代理→VPN 顺序 / 2 same=只用同代理换IP / 3 switch=只切换其他代理 / 4 vpn=只执行 VPN 命令"
+    $v = Read-Menu "    换 IP 模式 [1/2/3/4，回车保持]"
+    switch ($v.Trim()) {
+        '1' { $Script:WizIpRotateMode = 'auto' }
+        'auto' { $Script:WizIpRotateMode = 'auto' }
+        '2' { $Script:WizIpRotateMode = 'same' }
+        'same' { $Script:WizIpRotateMode = 'same' }
+        '3' { $Script:WizIpRotateMode = 'switch' }
+        'switch' { $Script:WizIpRotateMode = 'switch' }
+        '4' { $Script:WizIpRotateMode = 'vpn' }
+        'vpn' { $Script:WizIpRotateMode = 'vpn' }
+        '' { }
+        default { Write-WarnMsg "无效选择，保持原值" }
+    }
+    $u = (Ask-Str "出口 IP 检测 URL" $Script:WizIpRotateCheckUrl) -replace '\s',''
+    if ($u -match '^https?://') { $Script:WizIpRotateCheckUrl = $u } else { Write-WarnMsg "URL 需以 http:// 或 https:// 开头，保持原值" }
+    $Script:WizIpRotateTimeoutMs = Ask-Int "IP 检测/换 IP 超时毫秒 (500~60000)" $Script:WizIpRotateTimeoutMs 500 60000
+    $Script:WizIpRotateDelayMs = Ask-Int "换 IP 后等待毫秒 (0~60000)" $Script:WizIpRotateDelayMs 0 60000
+    $Script:WizIpRotateMinIntervalMs = Ask-Int "两次换 IP 最小间隔毫秒 (0~3600000)" $Script:WizIpRotateMinIntervalMs 0 3600000
+    $Script:WizIpRotateMaxAttempts = Ask-Int "单次封禁最大换 IP 尝试次数 (1~10)" $Script:WizIpRotateMaxAttempts 1 10
+    $Script:WizIpRotateVerify = Ask-Bool "换 IP 后校验出口 IP 确实变化(推荐开)?" $Script:WizIpRotateVerify
+    Write-Host "      VPN 重拨命令: 例如路由器/系统 VPN 的断开重连命令；留空=未配置。当前: $(Get-VpnText)"
+    Write-Host "      命令可能含密码，输入不显示；留空=保持，输入 - =清除。"
+    $vpn = "$(Read-SecretMenu '    VPN 重拨命令 (输入不显示): ')".Trim()
+    if ($vpn -eq '-') { $Script:WizVpnRotateCommand = '' }
+    elseif ($vpn) { $Script:WizVpnRotateCommand = $vpn }
+    $Script:WizVpnRotateTimeoutMs = Ask-Int "VPN 重拨命令超时毫秒 (1000~600000)" $Script:WizVpnRotateTimeoutMs 1000 600000
+    Write-Ok "换 IP 设置已更新(尚未保存)"; Start-Sleep -Seconds 1
+}
+
+function Edit-RpcRegionMap {
+    Show-WizHeader
+    Write-Host "    ---- RPC 地域映射（RPC 与代理配合提速） ----"
+    Write-Host "      把离代理地域近的 RPC 节点标上地域，调度时同地域代理优先走对应 RPC，降低延迟。"
+    Write-Host "      格式: URL=region，多个用英文逗号分隔；例: https://bsc-dataseed.binance.org=jp,https://rpc.ankr.com/bsc=us"
+    Write-Host "      当前: $(Get-RpcMapText)"
+    Write-Host "      留空=保持不变；输入 - =清空映射（所有 RPC 按实测延迟自动排序）。"
+    $v = "$(Read-Menu '    RPC 地域映射')".Trim()
+    if (-not $v) { Write-Host "    已保持"; Start-Sleep -Seconds 1; return }
+    if ($v -eq '-') { $Script:WizRpcRegionMap = '{}'; Write-Ok "已清空 RPC 地域映射(尚未保存)"; Start-Sleep -Seconds 1; return }
+    $map = [ordered]@{}; $ok = $true
+    foreach ($part in ($v -split ',')) {
+        $s = "$part".Trim(); if (-not $s) { continue }
+        $i = $s.IndexOf('=')
+        if ($i -le 0) { $ok = $false; break }
+        $u = $s.Substring(0, $i).Trim(); $r = $s.Substring($i + 1).Trim().ToLowerInvariant()
+        if ($u -notmatch '^https?://\S+$' -or $r -notmatch '^[a-z0-9_-]{1,20}$') { $ok = $false; break }
+        $map[$u] = $r
+    }
+    if (-not $ok -or $map.Count -eq 0) { Write-WarnMsg "格式错误：每个条目需为 http(s)://RPC=region，用英文逗号分隔"; Start-Sleep -Seconds 1; return }
+    try { $Script:WizRpcRegionMap = ($map | ConvertTo-Json -Compress) } catch { Write-WarnMsg "映射序列化失败，保持原值"; Start-Sleep -Seconds 1; return }
+    Write-Ok "已更新 RPC 地域映射(尚未保存)"; Start-Sleep -Seconds 1
+}
+
+function Show-MenuProxy {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 代理管理 ----"
+        Write-Host "      有效代理: $(Get-ProxyCount) 个 · 换IP: $(Get-IpRotateText)"
+        Write-Host "      [1] 查看代理列表     显示类型/地域/绑定RPC/同代理换IP/超时（凭据隐藏）"
+        Write-Host "      [2] 添加代理         引导填写 URL、类型、地域、RPC、换IP接口等"
+        Write-Host "      [3] 编辑代理         按序号修改单个代理字段"
+        Write-Host "      [4] 删除代理         按序号删除"
+        Write-Host "      [5] 清空代理池"
+        Write-Host "      [6] 代理体检与出口IP 测试连通/延迟/出口IP，结果用于速度优先调度"
+        Write-Host "      [7] 代理池设置       $(Get-ProxyPoolSettingsText)"
+        Write-Host "      [8] 换 IP 设置       $(Get-IpRotateText)"
+        Write-Host "      [9] RPC 地域映射     $(Get-RpcMapText)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Show-WizHeader; Write-Host "    ---- 代理列表 ----"; Show-ProxyList; Pause-Wiz }
+            '2' { Add-Proxy }
+            '3' { Edit-Proxy }
+            '4' { Remove-Proxy }
+            '5' { Clear-ProxyPool }
+            '6' { Invoke-ProxyTest }
+            '7' { Edit-ProxyPoolSettings }
+            '8' { Edit-IpRotate }
+            '9' { Edit-RpcRegionMap }
+            '0' { return }
+        }
+    }
+}
+
+# ---------------- v1.14.0 [12] 矿机与钱包守护 ----------------
+function Edit-GuardSettings {
+    Show-WizHeader
+    Write-Host "    ---- 矿机与钱包守护设置 ----"
+    Write-Host "      储备钱包: 自动生成并保持固定数量(默认1000)，暂不调用、不注资；在岗钱包被封/删除时按需启用并补足。"
+    Write-Host "      每日限制: 达到官方每日限制(不仅是封号)也标记该钱包一天，次日 UTC+8 自动取消。"
+    Write-Host "      安全删除: 仅删除【链上确认无矿机、无任何币、已无法参加游戏】的生成钱包；列表/储备/列表资金账户永不删除。"
+    Write-Host "      隔日补转出: 当天未转出的钱包次日空闲时补转出，与转入互斥，避免转入后又立刻被转走。"
+    $Script:WizWalletDailyLimitMark = Ask-Bool "达到官方每日限制时标记钱包(次日自动取消)?" $Script:WizWalletDailyLimitMark
+    $Script:WizWalletDailyLimitTtlMs = Ask-Int "每日限制标记最长有效毫秒 (0=到当天 UTC+8 24:00；最大86400000)" $Script:WizWalletDailyLimitTtlMs 0 86400000
+    $Script:WizWalletReserveCount = Ask-Int "储备钱包数量 (0~5000，默认1000；只储备不调用)" $Script:WizWalletReserveCount 0 5000
+    $Script:WizWalletReserveRefill = Ask-Bool "储备被消耗后自动补足保持稳定?" $Script:WizWalletReserveRefill
+    $Script:WizWalletAutoDelete = Ask-Bool "自动安全清理不可用钱包?" $Script:WizWalletAutoDelete
+    $Script:WizWalletCleanupMs = Ask-Int "安全清理周期毫秒 (5000~86400000)" $Script:WizWalletCleanupMs 5000 86400000
+    $Script:WizWalletCleanupInitialDelayMs = Ask-Int "启动后首次安全清理延迟毫秒 (0~86400000)" $Script:WizWalletCleanupInitialDelayMs 0 86400000
+    $Script:WizSweepIdleRetry = Ask-Bool "隔日未转出在空闲时自动补转出?" $Script:WizSweepIdleRetry
+    $Script:WizSweepRetryMs = Ask-Int "补转出重试间隔毫秒 (1000~3600000)" $Script:WizSweepRetryMs 1000 3600000
+    $Script:WizTransferBusyTimeoutMs = Ask-Int "转入/转出互斥等待超时毫秒 (5000~3600000)" $Script:WizTransferBusyTimeoutMs 5000 3600000
+    $Script:WizMinerTrack = Ask-Bool "开启矿机扫描与保护(子母币矿机都扫描，保护期内严禁删号)?" $Script:WizMinerTrack
+    $Script:WizMinerScanMs = Ask-Int "自动矿机扫描间隔毫秒 (10000~86400000)" $Script:WizMinerScanMs 10000 86400000
+    $Script:WizMinerScanConcurrency = Ask-Int "矿机扫描并发数 (1~32)" $Script:WizMinerScanConcurrency 1 32
+    $Script:WizMinerReleaseDays = Ask-Int "矿机释放保护天数 (1~365，默认100)" $Script:WizMinerReleaseDays 1 365
+    $Script:WizMinerWithdrawSlippageBps = Ask-Int "撤仓最小成交滑点容忍 bps (0~5000，默认200=2%)" $Script:WizMinerWithdrawSlippageBps 0 5000
+    Write-Ok "矿机与钱包守护设置已更新(尚未保存)"; Start-Sleep -Seconds 1
+}
+
+function Invoke-MinersScan {
+    Show-WizHeader
+    Write-Host "    ---- 扫描全部游戏钱包矿机 ----"
+    Write-Host "      同时检查 V9 母币与 FStar 子币的矿机仓位/游戏锁仓/旧版矿机，并写入保护期(结束前严禁删除)。"
+    Write-Host ""
+    & $Script:NodeExe 'core.js' 'miners' 'scan'
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) { Write-WarnMsg "矿机扫描失败(退出码 $rc)" } else { Write-Ok "矿机扫描完成" }
+    Pause-Wiz
+}
+
+function Invoke-MinersSelect {
+    param([string]$Action)
+    Show-WizHeader
+    if ($Action -eq 'withdraw') {
+        Write-Host "    ---- 选择账号提前撤仓 ----"
+        Write-Host "      提前撤回所选游戏钱包的矿机仓位（V9/FStar 母币子币矿机/游戏锁仓/旧版矿机）。"
+        Write-Host "      撤仓后链上仓位关闭；在矿机释放期结束前该账号仍受保护、严禁删除。"
+        Write-Host "      列表账号/资金账户只出资、不参与，不会出现在可选列表里。"
+    } else {
+        Write-Host "    ---- 选择账号转出 ----"
+        Write-Host "      将所选游戏钱包的可用资产转回各自的列表账户(先代币后 BNB，预留 gas)。"
+        Write-Host "      转出规则与每日归集一致，且与转入互斥；列表/资金账户永不被转出。"
+    }
+    Write-Host "      可多选（如 1,3）、全选（all）或留空取消。"
+    Write-Host ""
+    $listOut = & $Script:NodeExe 'core.js' 'miners' 'list'
+    foreach ($l in $listOut) { Write-Host "$l" }
+    if ($LASTEXITCODE -ne 0) { Write-WarnMsg "读取账号列表失败"; Start-Sleep -Seconds 2; return }
+    Write-Host ""
+    $sel = "$(Read-Menu '    请选择账号编号 (如 1,3 或 all；留空取消)')".Trim() -replace '\s',''
+    if (-not $sel) { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    if ($sel -notmatch '^(all|\*|[0-9]+(,[0-9]+)*)$') { Write-WarnMsg "选择格式无效(例: 1,3 或 all)"; Start-Sleep -Seconds 1; return }
+    $margs = @('miners', $Action, '--select', $sel)
+    if ($Action -eq 'withdraw') {
+        $dry = Ask-Bool "只演练不发送交易(dry-run)?" "0"
+        if ($dry -eq '1') { $margs += '--dry-run'; $ok = Ask-Bool "确认执行撤仓演练(不发交易)?" "1" }
+        else { $ok = Ask-Bool "确认对所选账号真实发送提前撤仓交易? 不可撤销" "0" }
+    } else {
+        $ok = Ask-Bool "确认对所选账号执行转出交易? 请先确认没有正在进行的转入" "0"
+    }
+    if ($ok -ne '1') { Write-Host "    已取消"; Start-Sleep -Seconds 1; return }
+    Write-Host "    正在执行，请稍候..."
+    $out = & $Script:NodeExe 'core.js' @margs 2>&1
+    $rc = $LASTEXITCODE
+    foreach ($l in $out) { Write-Host "$l" }
+    if ($rc -ne 0) { Write-WarnMsg "执行未完全成功(退出码 $rc)，请查看上方日志" } else { Write-Ok "执行完成" }
+    Pause-Wiz
+}
+
+function Invoke-CleanupWallets {
+    Show-WizHeader
+    Write-Host "    ---- 安全清理不可用生成钱包 ----"
+    Write-Host "      每个钱包删除前都会链上核实: 无任何矿机仓位(子母币+旧矿机/游戏锁仓)、无任何代币/BNB 余额、"
+    Write-Host "      且已无法参加游戏(隔离/受限/失效)；列表资金账户、储备账号、矿机保护期内账号永不删除。"
+    Write-Host "      写入日志 alerts.jsonl 留痕。先执行预览(--dry-run)，不会删除任何账号。"
+    Write-Host ""
+    & $Script:NodeExe 'core.js' 'cleanup' '--dry-run'
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) { Write-WarnMsg "预览失败(退出码 $rc)"; Pause-Wiz; return }
+    $ok = Ask-Bool "确认执行真实安全清理?(只删除链上核实通过的不可用钱包)" "0"
+    if ($ok -ne '1') { Write-Host "    已取消（未删除任何账号）"; Start-Sleep -Seconds 1; return }
+    Write-Host "    正在执行安全清理..."
+    & $Script:NodeExe 'core.js' 'cleanup'
+    $rc = $LASTEXITCODE
+    if ($rc -ne 0) { Write-WarnMsg "安全清理未完全成功(退出码 $rc)，请查看上方日志" } else { Write-Ok "安全清理完成" }
+    Pause-Wiz
+}
+
+function Show-MenuMiners {
+    while ($true) {
+        Show-WizHeader
+        Write-Host "    ---- 矿机与钱包守护 ----"
+        Write-Host "      当前: $(Get-GuardText)"
+        Write-Host "      说明: 游戏钱包入场；子母币矿机都会扫描，有矿机/保护期内账号严禁删除；可提前撤仓或按账号转出。"
+        Write-Host "      [1] 扫描全部游戏钱包矿机   (V9 母币 + FStar 子币，写入保护期)"
+        Write-Host "      [2] 选择账号提前撤仓       (可多选/全选，可选择先演练)"
+        Write-Host "      [3] 选择账号转出资金       (转回列表账户；与转入互斥)"
+        Write-Host "      [4] 安全清理不可用生成钱包 (先预览；链上无矿机/无币/不可参加才删)"
+        Write-Host "      [5] 矿机与钱包守护设置     (储备/每日限制/安全删除/补转出/矿机保护)"
+        Write-Host "      [0] 返回"
+        $ch = Read-Menu "    请选择"
+        switch ($ch) {
+            '1' { Invoke-MinersScan }
+            '2' { Invoke-MinersSelect 'withdraw' }
+            '3' { Invoke-MinersSelect 'sweep' }
+            '4' { Invoke-CleanupWallets }
+            '5' { Edit-GuardSettings }
+            '0' { return }
+        }
+    }
+}
+
 function Reset-Defaults {
     Show-WizHeader
     $a = Read-Menu "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N)"
     if ($a -match '^[Yy]') {
-        $Script:WizRooms = '0,1,2,3'; $Script:WizMin = '30'; $Script:WizMax = '60'; $Script:WizDelay = '0'
+        $Script:WizRooms = '0,1,2,3'; $Script:WizMin = '0'; $Script:WizMax = '220'; $Script:WizDelay = '0'
         $Script:WizGasMode = 'fixed'; $Script:WizGasFixed = '0.05'; $Script:WizGasMax = '10'; $Script:WizGasMult = '1.25'
         $Script:WizClaim = '20'; $Script:WizBnb = '0.005'
         $Script:WizMiner = '0'; $Script:WizMinerUsd = '100'; $Script:WizMinerMode = 'old'; $Script:WizClaimWin = '1'
@@ -1603,6 +2179,17 @@ function Reset-Defaults {
         $Script:WizCaptchaAuto = '1'; $Script:WizCaptchaMaxAttempts = '3'; $Script:WizCaptchaPauseMs = '300000'
         $Script:WizFstarEnabled = '1'; $Script:WizFstarRooms = '0,1,2'
         $Script:WizGameUrl = ''; $Script:WizSiteDiscovery = '1'
+        $Script:WizProxyCapacityC = '6'; $Script:WizProxyWindowMs = '600000'; $Script:WizProxyCooldownMs = '300000'; $Script:WizProxyBanCooldownMs = '3600000'
+        $Script:WizProxyStrict = '0'; $Script:WizProxyFallbackDirect = '0'; $Script:WizProxyHealthcheck = '1'; $Script:WizProxyHealthTimeoutMs = '8000'
+        $Script:WizProxyAttribution = '1'; $Script:WizProxyBanMinWallets = '2'; $Script:WizProxyWalletBanProxies = '2'; $Script:WizProxyAttributionWindowMs = '900000'
+        $Script:WizProxyBindingsFile = 'proxy-bindings.json'; $Script:WizCapacityPolicy = 'warn'; $Script:WizCapacityAck = '0'; $Script:WizRpcRegionMap = '{}'
+        $Script:WizIpRotateEnabled = '1'; $Script:WizIpRotateMode = 'auto'; $Script:WizIpRotateCheckUrl = 'https://api.ipify.org?format=json'
+        $Script:WizIpRotateTimeoutMs = '8000'; $Script:WizIpRotateDelayMs = '1500'; $Script:WizIpRotateMinIntervalMs = '30000'; $Script:WizIpRotateMaxAttempts = '2'; $Script:WizIpRotateVerify = '1'
+        $Script:WizVpnRotateCommand = ''; $Script:WizVpnRotateTimeoutMs = '30000'
+        $Script:WizWalletDailyLimitMark = '1'; $Script:WizWalletDailyLimitTtlMs = '0'; $Script:WizWalletReserveCount = '1000'; $Script:WizWalletReserveRefill = '1'
+        $Script:WizWalletAutoDelete = '1'; $Script:WizWalletCleanupMs = '600000'; $Script:WizWalletCleanupInitialDelayMs = '60000'
+        $Script:WizSweepIdleRetry = '1'; $Script:WizSweepRetryMs = '60000'; $Script:WizTransferBusyTimeoutMs = '120000'
+        $Script:WizMinerTrack = '1'; $Script:WizMinerScanMs = '900000'; $Script:WizMinerScanConcurrency = '4'; $Script:WizMinerReleaseDays = '100'; $Script:WizMinerWithdrawSlippageBps = '200'
         $Script:WizTokenAction = 'keep'; $Script:WizUpdateToken = ''
         Write-Ok "已恢复默认(尚未保存)"
     } else {
@@ -1664,6 +2251,47 @@ function Save-Wiz {
     $env:WIZ_FSTAR_ROOMS = $Script:WizFstarRooms
     $env:WIZ_GAME_URL = $Script:WizGameUrl
     $env:WIZ_SITE_DISCOVERY = $Script:WizSiteDiscovery
+    $env:WIZ_PROXY_CAPACITY_C = $Script:WizProxyCapacityC
+    $env:WIZ_PROXY_WINDOW_MS = $Script:WizProxyWindowMs
+    $env:WIZ_PROXY_COOLDOWN_MS = $Script:WizProxyCooldownMs
+    $env:WIZ_PROXY_BAN_COOLDOWN_MS = $Script:WizProxyBanCooldownMs
+    $env:WIZ_PROXY_STRICT = $Script:WizProxyStrict
+    $env:WIZ_PROXY_FALLBACK_DIRECT = $Script:WizProxyFallbackDirect
+    $env:WIZ_PROXY_HEALTHCHECK = $Script:WizProxyHealthcheck
+    $env:WIZ_PROXY_HEALTH_TIMEOUT_MS = $Script:WizProxyHealthTimeoutMs
+    $env:WIZ_PROXY_ATTRIBUTION = $Script:WizProxyAttribution
+    $env:WIZ_PROXY_BAN_MIN_WALLETS = $Script:WizProxyBanMinWallets
+    $env:WIZ_PROXY_WALLET_BAN_PROXIES = $Script:WizProxyWalletBanProxies
+    $env:WIZ_PROXY_ATTRIBUTION_WINDOW_MS = $Script:WizProxyAttributionWindowMs
+    $env:WIZ_PROXY_BINDINGS_FILE = $Script:WizProxyBindingsFile
+    $env:WIZ_CAPACITY_POLICY = $Script:WizCapacityPolicy
+    $env:WIZ_CAPACITY_ACK = $Script:WizCapacityAck
+    $env:WIZ_RPC_REGION_MAP = $Script:WizRpcRegionMap
+    $env:WIZ_IP_ROTATE_ENABLED = $Script:WizIpRotateEnabled
+    $env:WIZ_IP_ROTATE_MODE = $Script:WizIpRotateMode
+    $env:WIZ_IP_ROTATE_CHECK_URL = $Script:WizIpRotateCheckUrl
+    $env:WIZ_IP_ROTATE_TIMEOUT_MS = $Script:WizIpRotateTimeoutMs
+    $env:WIZ_IP_ROTATE_DELAY_MS = $Script:WizIpRotateDelayMs
+    $env:WIZ_IP_ROTATE_MIN_INTERVAL_MS = $Script:WizIpRotateMinIntervalMs
+    $env:WIZ_IP_ROTATE_MAX_ATTEMPTS = $Script:WizIpRotateMaxAttempts
+    $env:WIZ_IP_ROTATE_VERIFY = $Script:WizIpRotateVerify
+    $env:WIZ_VPN_ROTATE_COMMAND = $Script:WizVpnRotateCommand
+    $env:WIZ_VPN_ROTATE_TIMEOUT_MS = $Script:WizVpnRotateTimeoutMs
+    $env:WIZ_WALLET_DAILY_LIMIT_MARK = $Script:WizWalletDailyLimitMark
+    $env:WIZ_WALLET_DAILY_LIMIT_TTL_MS = $Script:WizWalletDailyLimitTtlMs
+    $env:WIZ_WALLET_RESERVE_COUNT = $Script:WizWalletReserveCount
+    $env:WIZ_WALLET_RESERVE_REFILL = $Script:WizWalletReserveRefill
+    $env:WIZ_WALLET_AUTO_DELETE = $Script:WizWalletAutoDelete
+    $env:WIZ_WALLET_CLEANUP_MS = $Script:WizWalletCleanupMs
+    $env:WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS = $Script:WizWalletCleanupInitialDelayMs
+    $env:WIZ_SWEEP_IDLE_RETRY = $Script:WizSweepIdleRetry
+    $env:WIZ_SWEEP_RETRY_MS = $Script:WizSweepRetryMs
+    $env:WIZ_TRANSFER_BUSY_TIMEOUT_MS = $Script:WizTransferBusyTimeoutMs
+    $env:WIZ_MINER_TRACK = $Script:WizMinerTrack
+    $env:WIZ_MINER_SCAN_MS = $Script:WizMinerScanMs
+    $env:WIZ_MINER_SCAN_CONCURRENCY = $Script:WizMinerScanConcurrency
+    $env:WIZ_MINER_RELEASE_DAYS = $Script:WizMinerReleaseDays
+    $env:WIZ_MINER_WITHDRAW_SLIPPAGE_BPS = $Script:WizMinerWithdrawSlippageBps
 
     $code = @'
 const fs=require("fs");
@@ -1741,6 +2369,50 @@ c.SITE_DISCOVERY=String(e.WIZ_SITE_DISCOVERY)==="1";
 c.FSTAR_ENABLED=String(e.WIZ_FSTAR_ENABLED)==="1";
 c.FSTAR_ROOMS=String(e.WIZ_FSTAR_ROOMS||"0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n)&&n>=0&&n<=5);
 delete c.FSTAR_QUEUE_ADDR;delete c.FSTAR_API_BASE;delete c.FSTAR_GAME_URL;
+// v1.14.0: 代理池 / 换 IP / 钱包守护 / 矿机 / 每日限制标记(不触碰 PROXY_POOL 本身)
+const boolEnv=k=>String(e[k])==="1";
+c.PROXY_CAPACITY_C=wizInt(e.WIZ_PROXY_CAPACITY_C,6,1,100);
+c.PROXY_WINDOW_MS=wizInt(e.WIZ_PROXY_WINDOW_MS,600000,1000,86400000);
+c.PROXY_COOLDOWN_MS=wizInt(e.WIZ_PROXY_COOLDOWN_MS,300000,0,86400000);
+c.PROXY_BAN_COOLDOWN_MS=wizInt(e.WIZ_PROXY_BAN_COOLDOWN_MS,3600000,1000,86400000);
+c.PROXY_STRICT=boolEnv("WIZ_PROXY_STRICT");
+c.PROXY_FALLBACK_DIRECT=boolEnv("WIZ_PROXY_FALLBACK_DIRECT");
+c.PROXY_HEALTHCHECK=boolEnv("WIZ_PROXY_HEALTHCHECK");
+c.PROXY_HEALTH_TIMEOUT_MS=wizInt(e.WIZ_PROXY_HEALTH_TIMEOUT_MS,8000,500,60000);
+c.PROXY_ATTRIBUTION=boolEnv("WIZ_PROXY_ATTRIBUTION");
+c.PROXY_BAN_MIN_WALLETS=wizInt(e.WIZ_PROXY_BAN_MIN_WALLETS,2,2,100);
+c.PROXY_WALLET_BAN_PROXIES=wizInt(e.WIZ_PROXY_WALLET_BAN_PROXIES,2,2,100);
+c.PROXY_ATTRIBUTION_WINDOW_MS=wizInt(e.WIZ_PROXY_ATTRIBUTION_WINDOW_MS,900000,1000,86400000);
+c.PROXY_BINDINGS_FILE=String(e.WIZ_PROXY_BINDINGS_FILE||"").trim()||"proxy-bindings.json";
+const capPolicy=["warn","throttle","block"].indexOf(String(e.WIZ_CAPACITY_POLICY||"").toLowerCase())>=0?String(e.WIZ_CAPACITY_POLICY).toLowerCase():"warn";
+c.CAPACITY_POLICY=capPolicy;
+c.CAPACITY_ACK=boolEnv("WIZ_CAPACITY_ACK");
+try{const m=JSON.parse(String(e.WIZ_RPC_REGION_MAP||"{}"));c.RPC_REGION_MAP=(m&&typeof m==="object"&&!Array.isArray(m))?m:{};}catch(x){c.RPC_REGION_MAP={};}
+c.IP_ROTATE_ENABLED=boolEnv("WIZ_IP_ROTATE_ENABLED");
+c.IP_ROTATE_MODE=["auto","same","switch","vpn"].indexOf(String(e.WIZ_IP_ROTATE_MODE||"").toLowerCase())>=0?String(e.WIZ_IP_ROTATE_MODE).toLowerCase():"auto";
+c.IP_ROTATE_CHECK_URL=String(e.WIZ_IP_ROTATE_CHECK_URL||"").trim()||"https://api.ipify.org?format=json";
+c.IP_ROTATE_TIMEOUT_MS=wizInt(e.WIZ_IP_ROTATE_TIMEOUT_MS,8000,500,60000);
+c.IP_ROTATE_DELAY_MS=wizInt(e.WIZ_IP_ROTATE_DELAY_MS,1500,0,60000);
+c.IP_ROTATE_MIN_INTERVAL_MS=wizInt(e.WIZ_IP_ROTATE_MIN_INTERVAL_MS,30000,0,3600000);
+c.IP_ROTATE_MAX_ATTEMPTS=wizInt(e.WIZ_IP_ROTATE_MAX_ATTEMPTS,2,1,10);
+c.IP_ROTATE_VERIFY=boolEnv("WIZ_IP_ROTATE_VERIFY");
+c.VPN_ROTATE_COMMAND=String(e.WIZ_VPN_ROTATE_COMMAND||"").trim();
+c.VPN_ROTATE_TIMEOUT_MS=wizInt(e.WIZ_VPN_ROTATE_TIMEOUT_MS,30000,1000,600000);
+c.WALLET_DAILY_LIMIT_MARK=boolEnv("WIZ_WALLET_DAILY_LIMIT_MARK");
+c.WALLET_DAILY_LIMIT_TTL_MS=wizInt(e.WIZ_WALLET_DAILY_LIMIT_TTL_MS,0,0,86400000);
+c.WALLET_RESERVE_COUNT=wizInt(e.WIZ_WALLET_RESERVE_COUNT,1000,0,5000);
+c.WALLET_RESERVE_REFILL=boolEnv("WIZ_WALLET_RESERVE_REFILL");
+c.WALLET_AUTO_DELETE=boolEnv("WIZ_WALLET_AUTO_DELETE");
+c.WALLET_CLEANUP_MS=wizInt(e.WIZ_WALLET_CLEANUP_MS,600000,5000,86400000);
+c.WALLET_CLEANUP_INITIAL_DELAY_MS=wizInt(e.WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS,60000,0,86400000);
+c.SWEEP_IDLE_RETRY=boolEnv("WIZ_SWEEP_IDLE_RETRY");
+c.SWEEP_RETRY_MS=wizInt(e.WIZ_SWEEP_RETRY_MS,60000,1000,3600000);
+c.TRANSFER_BUSY_TIMEOUT_MS=wizInt(e.WIZ_TRANSFER_BUSY_TIMEOUT_MS,120000,5000,3600000);
+c.MINER_TRACK=boolEnv("WIZ_MINER_TRACK");
+c.MINER_SCAN_MS=wizInt(e.WIZ_MINER_SCAN_MS,900000,10000,86400000);
+c.MINER_SCAN_CONCURRENCY=wizInt(e.WIZ_MINER_SCAN_CONCURRENCY,4,1,32);
+c.MINER_RELEASE_DAYS=wizInt(e.WIZ_MINER_RELEASE_DAYS,100,1,365);
+c.MINER_WITHDRAW_SLIPPAGE_BPS=wizInt(e.WIZ_MINER_WITHDRAW_SLIPPAGE_BPS,200,0,5000);
 // Token 不写明文: 保存后经 wadmin set-update-token 用 secret.key 加密为 UPDATE_TOKEN_ENC
 delete c.UPDATE_TOKEN;
 const tmp="config.json.tmp";
@@ -1749,7 +2421,7 @@ try { fs.renameSync(tmp,"config.json"); } finally { if (fs.existsSync(tmp)) { tr
 '@
     $null = Invoke-NodeJs 'cfg-write' $code
     $rc = $Script:LastNodeExit
-    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_FSTAR_WEB_ROUNDS','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT_ON','WIZ_DAILY_LIMIT','WIZ_FSTAR_DAILY_LIMIT_ON','WIZ_FSTAR_DAILY_ENTRY_LIMIT','WIZ_BROWSER_AUTO','WIZ_BROWSER_AUTO_INSTALL','WIZ_BROWSER_HEADLESS','WIZ_BROWSER_PATH','WIZ_BROWSER_PROXY','WIZ_BROWSER_ENV_VARY','WIZ_BROWSER_STAGGER_MS','WIZ_EXTENSION_MODE','WIZ_EXTENSION_DIR','WIZ_CAPTCHA_AUTO','WIZ_CAPTCHA_MAX_ATTEMPTS','WIZ_CAPTCHA_PAUSE_MS','WIZ_FSTAR_ENABLED','WIZ_FSTAR_ROOMS','WIZ_GAME_URL','WIZ_SITE_DISCOVERY') {
+    foreach ($k in 'WIZ_ROOMS','WIZ_MIN','WIZ_MAX','WIZ_DELAY','WIZ_GAS_MODE','WIZ_GAS_FIXED','WIZ_GAS_MAX','WIZ_GAS_MULT','WIZ_CLAIM','WIZ_BNB','WIZ_MINER','WIZ_MINER_USD','WIZ_MINER_MODE','WIZ_CLAIM_WIN','WIZ_FLEX','WIZ_BUY_ON','WIZ_BUY_MAX_PRICE','WIZ_BUY_MAX_TOTAL','WIZ_SELL_ON','WIZ_SELL_MODE','WIZ_SELL_PRICE','WIZ_SELL_AMOUNT','WIZ_APPROVE_MODE','WIZ_APPROVE_ROUNDS','WIZ_APPROVE_USD','WIZ_FSTAR_WEB_ROUNDS','WIZ_AUTO_UPDATE','WIZ_WEB_SYNC','WIZ_WEB_FUNDS','WIZ_DAILY_LIMIT_ON','WIZ_DAILY_LIMIT','WIZ_FSTAR_DAILY_LIMIT_ON','WIZ_FSTAR_DAILY_ENTRY_LIMIT','WIZ_BROWSER_AUTO','WIZ_BROWSER_AUTO_INSTALL','WIZ_BROWSER_HEADLESS','WIZ_BROWSER_PATH','WIZ_BROWSER_PROXY','WIZ_BROWSER_ENV_VARY','WIZ_BROWSER_STAGGER_MS','WIZ_EXTENSION_MODE','WIZ_EXTENSION_DIR','WIZ_CAPTCHA_AUTO','WIZ_CAPTCHA_MAX_ATTEMPTS','WIZ_CAPTCHA_PAUSE_MS','WIZ_FSTAR_ENABLED','WIZ_FSTAR_ROOMS','WIZ_GAME_URL','WIZ_SITE_DISCOVERY','WIZ_PROXY_CAPACITY_C','WIZ_PROXY_WINDOW_MS','WIZ_PROXY_COOLDOWN_MS','WIZ_PROXY_BAN_COOLDOWN_MS','WIZ_PROXY_STRICT','WIZ_PROXY_FALLBACK_DIRECT','WIZ_PROXY_HEALTHCHECK','WIZ_PROXY_HEALTH_TIMEOUT_MS','WIZ_PROXY_ATTRIBUTION','WIZ_PROXY_BAN_MIN_WALLETS','WIZ_PROXY_WALLET_BAN_PROXIES','WIZ_PROXY_ATTRIBUTION_WINDOW_MS','WIZ_PROXY_BINDINGS_FILE','WIZ_CAPACITY_POLICY','WIZ_CAPACITY_ACK','WIZ_RPC_REGION_MAP','WIZ_IP_ROTATE_ENABLED','WIZ_IP_ROTATE_MODE','WIZ_IP_ROTATE_CHECK_URL','WIZ_IP_ROTATE_TIMEOUT_MS','WIZ_IP_ROTATE_DELAY_MS','WIZ_IP_ROTATE_MIN_INTERVAL_MS','WIZ_IP_ROTATE_MAX_ATTEMPTS','WIZ_IP_ROTATE_VERIFY','WIZ_VPN_ROTATE_COMMAND','WIZ_VPN_ROTATE_TIMEOUT_MS','WIZ_WALLET_DAILY_LIMIT_MARK','WIZ_WALLET_DAILY_LIMIT_TTL_MS','WIZ_WALLET_RESERVE_COUNT','WIZ_WALLET_RESERVE_REFILL','WIZ_WALLET_AUTO_DELETE','WIZ_WALLET_CLEANUP_MS','WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS','WIZ_SWEEP_IDLE_RETRY','WIZ_SWEEP_RETRY_MS','WIZ_TRANSFER_BUSY_TIMEOUT_MS','WIZ_MINER_TRACK','WIZ_MINER_SCAN_MS','WIZ_MINER_SCAN_CONCURRENCY','WIZ_MINER_RELEASE_DAYS','WIZ_MINER_WITHDRAW_SLIPPAGE_BPS') {
         Remove-Item "Env:$k" -ErrorAction SilentlyContinue
     }
     if ($rc -ne 0) { Write-WarnMsg "写入 config.json 失败"; Start-Sleep -Seconds 1; return $false }
@@ -1840,6 +2512,8 @@ function Show-MainMenu {
     Write-Host "    [8] 恢复默认值"
     Write-Host "    [9] 保存并退出"
     Write-Host "    [10] 一键转回    新建游戏钱包 → 列表账户（立即执行归集: 先代币后 BNB，预留 gas）"
+    Write-Host "    [11] 代理管理    代理池增删改查 / 体检与出口IP / 代理与换IP设置 / RPC地域映射"
+    Write-Host "    [12] 矿机与钱包守护 矿机扫描·选号撤仓·转出 / 安全清理不可用钱包 / 储备与次日补转出设置"
     Write-Host "    [0] 不保存退出"
     Write-Host "  ----------------------------------------------------"
 }
@@ -1963,6 +2637,8 @@ function Invoke-Wizard {
             '8' { Reset-Defaults }
             '9' { if (Save-Wiz) { return $true } }
             '10' { Invoke-SweepBack }
+            '11' { Show-MenuProxy }
+            '12' { Show-MenuMiners }
             '0' { Write-Host ""; Write-Host "  已退出，未做任何修改"; return $false }
         }
     }
@@ -2003,6 +2679,27 @@ if ($Mode -eq 'sweep') {
     Write-Step "[5/8] 运行日终归集 (模式: sweep)..."
     Write-Host "--------------------------------------------------------"
     & $Script:NodeExe core.js sweep
+    exit $LASTEXITCODE
+}
+
+if ($Mode -eq 'cleanup') {
+    Write-Step "[5/8] 安全清理不可用钱包 (模式: cleanup)..."
+    Write-Host "--------------------------------------------------------"
+    & $Script:NodeExe core.js cleanup @CleanupArgs
+    exit $LASTEXITCODE
+}
+
+if ($Mode -eq 'miners') {
+    Write-Step "[5/8] 矿机管理 (模式: miners)..."
+    Write-Host "--------------------------------------------------------"
+    & $Script:NodeExe core.js miners @MinerArgs
+    exit $LASTEXITCODE
+}
+
+if ($Mode -eq 'proxy-test') {
+    Write-Step "[5/8] 代理体检 (模式: proxy-test)..."
+    Write-Host "--------------------------------------------------------"
+    & $Script:NodeExe core.js proxy-test
     exit $LASTEXITCODE
 }
 

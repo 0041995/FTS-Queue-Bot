@@ -46,6 +46,13 @@ const ADDR = {
   // v1.11.0: PancakeSwap V2 Router(官网 claimWin 最小输出报价 getAmountsOut) + FStar 推荐关系适配器
   ROUTER: '0x10ED43C718714eb63d5aA57B78B54704E256024E',
   FSTAR_ADAPTER: '0x61773098E9aF2e1a979bF30eCf83dB2915BC48c6',
+  // v1.14.0: 矿机/仓位金库(与 core.js 默认值一致；2026-12-26 官网 bundle 核对)
+  V9_POSITION_VAULT: '0x5eA94E38D6ea83AC95871990052Edb91126c50bc',
+  V9_GAME_LOCK_V7: '0x2bb05FAD64c64d827051Cdf863E5f3cFeB8aA4d3',
+  V9_LEGACY_GAME_LOCK_V7: '0x8f25C66c047E76b3567B917dA0Dad5B6a512073B',
+  FSTAR_POSITION_VAULT: '0x747988547359E82e1D4F4c1800625f52F1bFa999',
+  FSTAR_MINING_VAULT: '0x1690449c616d6cB66dbcA558553551d020572A4b',
+  FSTAR_PAIR: '0x15aec9d0803be8205585B072E2cE5026730753D8',
   ZERO: '0x0000000000000000000000000000000000000000'
 };
 
@@ -118,7 +125,8 @@ const USDT_ABI = [
 const MINING_V8_ABI = [
   'function pendingOf(address) view returns (uint256)',
   'function trancheCount(address) view returns (uint256)',
-  'function claim() returns (uint256)'
+  'function claim() returns (uint256)',
+  'function machineOf(address) view returns ((uint256 quotaUsd, uint256 releasedUsd, uint256 startDay, uint256 claimedDays, bool done)[] list, bool isActive)'
 ];
 const MINING_LEGACY_ABI = [
   'function pendingReward(address) view returns (uint256)',
@@ -138,7 +146,39 @@ const MARKET_ABI = [
 const PAIR_ABI = [
   'function getReserves() view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast)',
   'function token0() view returns (address)',
-  'function token1() view returns (address)'
+  'function token1() view returns (address)',
+  'function totalSupply() view returns (uint256)'
+];
+// ---- v1.14.0: 矿机相关合约 ABI(与 core.js 一致) ----
+const V9_POSITION_VAULT_ABI = [
+  'function activePositionCount(address) view returns (uint256)',
+  'function activePositionIdsOf(address, uint256) view returns (uint256)',
+  'function positionIdsOf(address, uint256) view returns (uint256)',
+  'function positions(uint256) view returns (address account, uint256 lpAmount, uint256 initialUsdtLeg, uint256 initialFtsLeg, uint256 quotaUsd, uint256 releasedUsd, uint256 startDay, uint256 claimedDays, bool machineDone, bool lockActive, uint8 source, address offeredTo, uint256 transferCount)',
+  'function pendingPosition(uint256) view returns (uint256)',
+  'function claimPosition(uint256)',
+  'function claimAllPositions()',
+  'function withdrawPosition(uint256 id, uint256 minUsdt, uint256 minFts)'
+];
+const FSTAR_POSITION_VAULT_ABI = [
+  'function activePositionCount(address) view returns (uint256)',
+  'function userPositionIds(address, uint256) view returns (uint256)',
+  'function positions(uint256) view returns (uint256 id, address owner, uint256 room, uint256 lpAmount, uint256 initialFtsLeg, uint256 initialFstarLeg, uint256 totalQuotaUsd, uint256 releasedUsd, uint256 totalClaimedFstar, uint256 startDay, uint256 claimedDays, bool machineDone, bool lockActive)',
+  'function pendingPositionReward(uint256) view returns (uint256 pendingUsd, uint256 estimatedFstar, uint256 claimableDaysCount)',
+  'function claimPosition(uint256)',
+  'function claimAllPositions()',
+  'function withdrawPosition(uint256 id, uint256 minFtsOut, uint256 minFstarOut)'
+];
+const GAME_LOCK_V7_ABI = [
+  'function gameLockOf(address) view returns (uint256 lpAmount, uint256 usdtLeg, uint256 ftsLeg, bool active)',
+  'function withdrawGameLP()'
+];
+const FSTAR_MINING_VAULT_ABI = [
+  'function machineOf(address) view returns (uint256 quotaUsd, uint256 releasedUsd, uint256 startDay, uint256 claimedDays, bool active)',
+  'function pendingOf(address) view returns (uint256)'
+];
+const LEGACY_MACHINE_ABI = [
+  'function machineOf(address) view returns (uint256 quotaUsd, uint256 releasedUsd, uint256 startDay, uint256 claimedDays, bool active)'
 ];
 
 const IF = {
@@ -152,7 +192,12 @@ const IF = {
   market: new Interface(MARKET_ABI),
   pair: new Interface(PAIR_ABI),
   router: new Interface(ROUTER_ABI),
-  adapter: new Interface(REFERRAL_ADAPTER_ABI)
+  adapter: new Interface(REFERRAL_ADAPTER_ABI),
+  v9PositionVault: new Interface(V9_POSITION_VAULT_ABI),
+  fstarPositionVault: new Interface(FSTAR_POSITION_VAULT_ABI),
+  gameLockV7: new Interface(GAME_LOCK_V7_ABI),
+  fstarMiningVault: new Interface(FSTAR_MINING_VAULT_ABI),
+  legacyMachine: new Interface(LEGACY_MACHINE_ABI)
 };
 const coder = AbiCoder.defaultAbiCoder();
 const lc = a => String(a).toLowerCase();
@@ -176,7 +221,13 @@ const CODE = {
   [lc(ADDR.TOKEN)]: fakeCode(IF.usdt),
   [lc(ADDR.FSTAR_TOKEN)]: fakeCode(IF.usdt),
   [lc(ADDR.ROUTER)]: fakeCode(IF.router),
-  [lc(ADDR.FSTAR_ADAPTER)]: fakeCode(IF.adapter)
+  [lc(ADDR.FSTAR_ADAPTER)]: fakeCode(IF.adapter),
+  [lc(ADDR.V9_POSITION_VAULT)]: fakeCode(IF.v9PositionVault),
+  [lc(ADDR.V9_GAME_LOCK_V7)]: fakeCode(IF.gameLockV7),
+  [lc(ADDR.V9_LEGACY_GAME_LOCK_V7)]: fakeCode(IF.gameLockV7),
+  [lc(ADDR.FSTAR_POSITION_VAULT)]: fakeCode(IF.fstarPositionVault),
+  [lc(ADDR.FSTAR_MINING_VAULT)]: fakeCode(IF.fstarMiningVault),
+  [lc(ADDR.FSTAR_PAIR)]: fakeCode(IF.pair)
 };
 
 // v1.12.0: expectedRound(uint8) 的 selector（staleState 夹具按它识别调用）
@@ -259,7 +310,96 @@ class World {
     this.fstarPrice = 50n;                         // 模拟报价: 1 FTS = 50 FSTAR
     this.approveRejectInfinite = new Set();        // 这些代币地址拒绝 MaxUint256 无限授权(触发回落官网金额)
     this.approveRejectAll = new Set();             // 这些代币地址拒绝一切授权
+    this.failTransferFrom = new Set();             // v1.14.0: 这些地址发起的 ERC20 transfer 一律 revert(模拟转出失败)
     this.adapterReferrers = new Map();             // FStar referralAdapter.referrerOf 独立映射(不设则回落到 referrers)
+    // ---- v1.14.0: 矿机/仓位金库 + DEX LP 供应量 ----
+    this.v9Positions = new Map();                  // id(string) -> V9 PositionVault 仓位
+    this.fstarPositions = new Map();               // id(string) -> FStar PositionVault 仓位
+    this.nextV9PositionId = 1;
+    this.nextFstarPositionId = 1;
+    this.gameLocks = new Map();                    // `${lc(contract)}|${lc(account)}` -> {lpAmount, usdtLeg, ftsLeg, active}
+    this.legacyMachines = new Map();               // addr -> {quotaUsd, releasedUsd, startDay, claimedDays, active}
+    this.v8Machines = new Map();                   // addr -> {list:[...], isActive}
+    this.fstarMachines = new Map();                // addr -> {quotaUsd, releasedUsd, startDay, claimedDays, active}
+    this.pairSupply = parseUnits('1000000', 18);   // V9 pair LP totalSupply
+    this.fstarPair = { r0: parseUnits('100000', 18), r1: parseUnits('5000000', 18), token0: ADDR.FSTAR_FTS, token1: ADDR.FSTAR_TOKEN, supply: parseUnits('500000', 18), totalSupply: parseUnits('500000', 18) };
+  }
+  // ---- v1.14.0: 测试布置辅助 ----
+  addV9Position(account, opts = {}) {
+    const id = String(opts.id !== undefined ? opts.id : this.nextV9PositionId++);
+    if (opts.id !== undefined) this.nextV9PositionId = Math.max(this.nextV9PositionId, Number(opts.id) + 1);
+    this.v9Positions.set(id, {
+      id, account: lc(account),
+      lpAmount: opts.lpAmount !== undefined ? BigInt(opts.lpAmount) : parseUnits('10', 18),
+      initialUsdtLeg: opts.initialUsdtLeg !== undefined ? BigInt(opts.initialUsdtLeg) : parseUnits('50', 18),
+      initialFtsLeg: opts.initialFtsLeg !== undefined ? BigInt(opts.initialFtsLeg) : parseUnits('107', 18),
+      quotaUsd: opts.quotaUsd !== undefined ? BigInt(opts.quotaUsd) : parseUnits('100', 18),
+      releasedUsd: opts.releasedUsd !== undefined ? BigInt(opts.releasedUsd) : 0n,
+      startDay: opts.startDay !== undefined ? Number(opts.startDay) : dayKeyCn(),
+      claimedDays: opts.claimedDays !== undefined ? Number(opts.claimedDays) : 0,
+      machineDone: opts.machineDone !== undefined ? Boolean(opts.machineDone) : false,
+      lockActive: opts.lockActive !== undefined ? Boolean(opts.lockActive) : true,
+      source: opts.source !== undefined ? Number(opts.source) : 0,
+      offeredTo: opts.offeredTo || ADDR.ZERO,
+      transferCount: opts.transferCount !== undefined ? Number(opts.transferCount) : 0,
+    });
+    return id;
+  }
+  addFstarPosition(account, opts = {}) {
+    const id = String(opts.id !== undefined ? opts.id : this.nextFstarPositionId++);
+    if (opts.id !== undefined) this.nextFstarPositionId = Math.max(this.nextFstarPositionId, Number(opts.id) + 1);
+    this.fstarPositions.set(id, {
+      id, owner: lc(account), room: opts.room !== undefined ? Number(opts.room) : 0,
+      lpAmount: opts.lpAmount !== undefined ? BigInt(opts.lpAmount) : parseUnits('5', 18),
+      initialFtsLeg: opts.initialFtsLeg !== undefined ? BigInt(opts.initialFtsLeg) : parseUnits('30', 18),
+      initialFstarLeg: opts.initialFstarLeg !== undefined ? BigInt(opts.initialFstarLeg) : parseUnits('1500', 18),
+      totalQuotaUsd: opts.totalQuotaUsd !== undefined ? BigInt(opts.totalQuotaUsd) : parseUnits('100', 18),
+      releasedUsd: opts.releasedUsd !== undefined ? BigInt(opts.releasedUsd) : 0n,
+      totalClaimedFstar: opts.totalClaimedFstar !== undefined ? BigInt(opts.totalClaimedFstar) : 0n,
+      startDay: opts.startDay !== undefined ? Number(opts.startDay) : dayKeyCn(),
+      claimedDays: opts.claimedDays !== undefined ? Number(opts.claimedDays) : 0,
+      machineDone: opts.machineDone !== undefined ? Boolean(opts.machineDone) : false,
+      lockActive: opts.lockActive !== undefined ? Boolean(opts.lockActive) : true,
+    });
+    return id;
+  }
+  setGameLock(account, opts = {}, contractAddr = ADDR.V9_GAME_LOCK_V7) {
+    this.gameLocks.set(lc(contractAddr) + '|' + lc(account), {
+      lpAmount: opts.lpAmount !== undefined ? BigInt(opts.lpAmount) : parseUnits('2', 18),
+      usdtLeg: opts.usdtLeg !== undefined ? BigInt(opts.usdtLeg) : parseUnits('80', 18),
+      ftsLeg: opts.ftsLeg !== undefined ? BigInt(opts.ftsLeg) : parseUnits('40', 18),
+      active: opts.active !== undefined ? Boolean(opts.active) : true,
+    });
+  }
+  setLegacyMachine(account, opts = {}) {
+    this.legacyMachines.set(lc(account), {
+      quotaUsd: opts.quotaUsd !== undefined ? BigInt(opts.quotaUsd) : parseUnits('100', 18),
+      releasedUsd: opts.releasedUsd !== undefined ? BigInt(opts.releasedUsd) : 0n,
+      startDay: opts.startDay !== undefined ? Number(opts.startDay) : dayKeyCn(),
+      claimedDays: opts.claimedDays !== undefined ? Number(opts.claimedDays) : 0,
+      active: opts.active !== undefined ? Boolean(opts.active) : true,
+    });
+  }
+  setV8Machine(account, list = [], isActive = true) {
+    this.v8Machines.set(lc(account), {
+      list: list.map(m => ({
+        quotaUsd: m.quotaUsd !== undefined ? BigInt(m.quotaUsd) : parseUnits('100', 18),
+        releasedUsd: m.releasedUsd !== undefined ? BigInt(m.releasedUsd) : 0n,
+        startDay: m.startDay !== undefined ? Number(m.startDay) : dayKeyCn(),
+        claimedDays: m.claimedDays !== undefined ? Number(m.claimedDays) : 0,
+        done: Boolean(m.done),
+      })),
+      isActive: Boolean(isActive),
+    });
+  }
+  setFstarMachine(account, opts = {}) {
+    this.fstarMachines.set(lc(account), {
+      quotaUsd: opts.quotaUsd !== undefined ? BigInt(opts.quotaUsd) : parseUnits('100', 18),
+      releasedUsd: opts.releasedUsd !== undefined ? BigInt(opts.releasedUsd) : 0n,
+      startDay: opts.startDay !== undefined ? Number(opts.startDay) : dayKeyCn(),
+      claimedDays: opts.claimedDays !== undefined ? Number(opts.claimedDays) : 0,
+      active: opts.active !== undefined ? Boolean(opts.active) : true,
+    });
   }
   acct(addr) {
     const k = lc(addr);
@@ -396,6 +536,7 @@ class World {
       }
       if (fn === 'transfer') {
         const amt = BigInt(args[1]); const src = this.acct(from); const dst = this.acct(args[0]);
+        if (this.failTransferFrom.has(lc(from))) return fail('transfer disabled (test fixture)');
         if (balOf(src) < amt) return fail('transfer amount exceeds balance');
         if (apply) {
           if (isFts) { src.fts -= amt; dst.fts += amt; }
@@ -756,6 +897,11 @@ class World {
       if (!parsed) return fail('unknown selector');
       if (parsed.name === 'pendingOf') return okR(coder.encode(['uint256'], [this.miningPending.get(lc(parsed.args[0])) || 0n]));
       if (parsed.name === 'trancheCount') return okR(coder.encode(['uint256'], [0n]));
+      if (parsed.name === 'machineOf') {
+        const m = this.v8Machines.get(lc(parsed.args[0]));
+        const list = (m && m.list) || [];
+        return okR(coder.encode(['tuple(uint256 quotaUsd,uint256 releasedUsd,uint256 startDay,uint256 claimedDays,bool done)[]', 'bool'], [list.map(x => [x.quotaUsd, x.releasedUsd, x.startDay, x.claimedDays, x.done]), !!(m && m.isActive)]));
+      }
       if (parsed.name === 'claim') {
         const p = this.miningPending.get(lc(from)) || 0n;
         if (p <= 0n) return fail('nothing to claim');
@@ -776,6 +922,17 @@ class World {
         if (p <= 0n) return fail('nothing to claim');
         if (apply) { this.legacyMiningPending.set(lc(from), 0n); this.acct(from).fts += p; }
         return okR(coder.encode(['uint256'], [p]));
+      }
+      return fail('unknown fn');
+    }
+    // ---- v1.14.0: 老矿机 machineOf(无记录 → revert no machine, 与真链一致) ----
+    if (to === lc(ADDR.LEGACY_MINING)) {
+      parsed = tryParse(IF.legacyMachine);
+      if (!parsed) return fail('unknown selector');
+      if (parsed.name === 'machineOf') {
+        const m = this.legacyMachines.get(lc(parsed.args[0]));
+        if (!m) return { ok: false, reason: 'no machine', data: '0x' };
+        return okR(coder.encode(['uint256', 'uint256', 'uint256', 'uint256', 'bool'], [m.quotaUsd, m.releasedUsd, m.startDay, m.claimedDays, m.active]));
       }
       return fail('unknown fn');
     }
@@ -824,6 +981,123 @@ class World {
       if (parsed.name === 'getReserves') return okR(coder.encode(['uint112', 'uint112', 'uint32'], [this.pair.r0, this.pair.r1, BigInt(this.timestamp)]));
       if (parsed.name === 'token0') return okR(coder.encode(['address'], [this.pair.token0]));
       if (parsed.name === 'token1') return okR(coder.encode(['address'], [this.pair.token0 === ADDR.TOKEN ? ADDR.USDT : ADDR.TOKEN]));
+      if (parsed.name === 'totalSupply') return okR(coder.encode(['uint256'], [this.pairSupply]));
+      return fail('unknown fn');
+    }
+    if (to === lc(ADDR.FSTAR_PAIR)) {
+      parsed = tryParse(IF.pair);
+      if (!parsed) return fail('unknown selector');
+      const fp = this.fstarPair;
+      if (parsed.name === 'getReserves') return okR(coder.encode(['uint112', 'uint112', 'uint32'], [fp.r0, fp.r1, BigInt(this.timestamp)]));
+      if (parsed.name === 'token0') return okR(coder.encode(['address'], [fp.token0]));
+      if (parsed.name === 'token1') return okR(coder.encode(['address'], [fp.token1]));
+      if (parsed.name === 'totalSupply') return okR(coder.encode(['uint256'], [fp.supply]));
+      return fail('unknown fn');
+    }
+    // ---- v1.14.0: V9 新版仓位金库(矿机) ----
+    if (to === lc(ADDR.V9_POSITION_VAULT)) {
+      parsed = tryParse(IF.v9PositionVault);
+      if (!parsed) return fail('unknown selector');
+      const fn = parsed.name, args = parsed.args;
+      const ZERO_POS = [ADDR.ZERO, 0n, 0n, 0n, 0n, 0n, 0n, 0n, true, false, 0, ADDR.ZERO, 0n];
+      const activeIdsOf = (addr) => Array.from(this.v9Positions.values()).filter(p => p.account === lc(addr) && p.lockActive).map(p => BigInt(p.id));
+      const allIdsOf = (addr) => Array.from(this.v9Positions.values()).filter(p => p.account === lc(addr)).map(p => BigInt(p.id));
+      if (fn === 'activePositionCount') return okR(coder.encode(['uint256'], [BigInt(activeIdsOf(args[0]).length)]));
+      if (fn === 'activePositionIdsOf') { const ids = activeIdsOf(args[0]); return okR(coder.encode(['uint256'], [ids[Number(args[1])] ?? 0n])); }
+      if (fn === 'positionIdsOf') { const ids = allIdsOf(args[0]); return okR(coder.encode(['uint256'], [ids[Number(args[1])] ?? 0n])); }
+      if (fn === 'positions') {
+        const p = this.v9Positions.get(String(args[0]));
+        if (!p) return okR(coder.encode(['address', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool', 'bool', 'uint8', 'address', 'uint256'], ZERO_POS));
+        return okR(coder.encode(['address', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool', 'bool', 'uint8', 'address', 'uint256'],
+          [p.account, p.lpAmount, p.initialUsdtLeg, p.initialFtsLeg, p.quotaUsd, p.releasedUsd, p.startDay, p.claimedDays, p.machineDone, p.lockActive, p.source, p.offeredTo, p.transferCount]));
+      }
+      if (fn === 'pendingPosition') return okR(coder.encode(['uint256'], [0n]));
+      if (fn === 'claimPosition' || fn === 'claimAllPositions') return okR();
+      if (fn === 'withdrawPosition') {
+        const p = this.v9Positions.get(String(args[0]));
+        if (!p) return fail('position not found');
+        if (p.account !== lc(from)) return fail('not position owner');
+        if (!p.lockActive) return fail('position not active');
+        if (this.pairSupply <= 0n) return fail('pair supply zero');
+        const outUsdt = (p.lpAmount * this.pair.r1) / this.pairSupply;
+        const outFts = (p.lpAmount * this.pair.r0) / this.pairSupply;
+        if (outUsdt < BigInt(args[1])) return fail('slippage: USDT below min');
+        if (outFts < BigInt(args[2])) return fail('slippage: FTS below min');
+        if (apply) {
+          const a = this.acct(from); a.usdt += outUsdt; a.fts += outFts;
+          p.lockActive = false; p.machineDone = true; p.lpAmount = 0n; p.releasedUsd = p.quotaUsd;
+        }
+        return okR();
+      }
+      return fail('unknown fn');
+    }
+    // ---- v1.14.0: V9 老版游戏锁仓 ----
+    if (to === lc(ADDR.V9_GAME_LOCK_V7) || to === lc(ADDR.V9_LEGACY_GAME_LOCK_V7)) {
+      parsed = tryParse(IF.gameLockV7);
+      if (!parsed) return fail('unknown selector');
+      const key = to + '|' + lc(from);
+      if (parsed.name === 'gameLockOf') {
+        const g = this.gameLocks.get(to + '|' + lc(parsed.args[0]));
+        if (!g) return okR(coder.encode(['uint256', 'uint256', 'uint256', 'bool'], [0n, 0n, 0n, false]));
+        return okR(coder.encode(['uint256', 'uint256', 'uint256', 'bool'], [g.lpAmount, g.usdtLeg, g.ftsLeg, g.active]));
+      }
+      if (parsed.name === 'withdrawGameLP') {
+        const g = this.gameLocks.get(key);
+        if (!g || !g.active) return fail('no active game lock');
+        if (apply) {
+          const a = this.acct(from); a.usdt += g.usdtLeg; a.fts += g.ftsLeg;
+          g.active = false; g.lpAmount = 0n;
+        }
+        return okR();
+      }
+      return fail('unknown fn');
+    }
+    // ---- v1.14.0: FStar 仓位金库(子币矿机) ----
+    if (to === lc(ADDR.FSTAR_POSITION_VAULT)) {
+      parsed = tryParse(IF.fstarPositionVault);
+      if (!parsed) return fail('unknown selector');
+      const fn = parsed.name, args = parsed.args;
+      const allIdsOf = (addr) => Array.from(this.fstarPositions.values()).filter(p => p.owner === lc(addr)).map(p => BigInt(p.id));
+      if (fn === 'activePositionCount') return okR(coder.encode(['uint256'], [BigInt(Array.from(this.fstarPositions.values()).filter(p => p.owner === lc(args[0]) && p.lockActive).length)]));
+      if (fn === 'userPositionIds') { const ids = allIdsOf(args[0]); return okR(coder.encode(['uint256'], [ids[Number(args[1])] ?? 0n])); }
+      if (fn === 'positions') {
+        const p = this.fstarPositions.get(String(args[0]));
+        if (!p) return okR(coder.encode(['uint256', 'address', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool', 'bool'],
+          [args[0], ADDR.ZERO, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, true, false]));
+        return okR(coder.encode(['uint256', 'address', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'uint256', 'bool', 'bool'],
+          [p.id, p.owner, p.room, p.lpAmount, p.initialFtsLeg, p.initialFstarLeg, p.totalQuotaUsd, p.releasedUsd, p.totalClaimedFstar, p.startDay, p.claimedDays, p.machineDone, p.lockActive]));
+      }
+      if (fn === 'pendingPositionReward') return okR(coder.encode(['uint256', 'uint256', 'uint256'], [0n, 0n, 0n]));
+      if (fn === 'claimPosition' || fn === 'claimAllPositions') return okR();
+      if (fn === 'withdrawPosition') {
+        const p = this.fstarPositions.get(String(args[0]));
+        if (!p) return fail('position not found');
+        if (p.owner !== lc(from)) return fail('not position owner');
+        if (!p.lockActive) return fail('position not active');
+        const fp = this.fstarPair;
+        if (fp.supply <= 0n) return fail('pair supply zero');
+        const outFts = (p.lpAmount * fp.r0) / fp.supply;
+        const outFstar = (p.lpAmount * fp.r1) / fp.supply;
+        if (outFts < BigInt(args[1])) return fail('slippage: FTS below min');
+        if (outFstar < BigInt(args[2])) return fail('slippage: FSTAR below min');
+        if (apply) {
+          const a = this.acct(from); a.fts += outFts; a.fstar = (a.fstar || 0n) + outFstar;
+          p.lockActive = false; p.machineDone = true; p.lpAmount = 0n; p.releasedUsd = p.totalQuotaUsd;
+        }
+        return okR();
+      }
+      return fail('unknown fn');
+    }
+    // ---- v1.14.0: FStar 矿机金库(可选数据源) ----
+    if (to === lc(ADDR.FSTAR_MINING_VAULT)) {
+      parsed = tryParse(IF.fstarMiningVault);
+      if (!parsed) return fail('unknown selector');
+      if (parsed.name === 'pendingOf') return okR(coder.encode(['uint256'], [0n]));
+      if (parsed.name === 'machineOf') {
+        const m = this.fstarMachines.get(lc(parsed.args[0]));
+        if (!m) return okR(coder.encode(['uint256', 'uint256', 'uint256', 'uint256', 'bool'], [0n, 0n, 0n, 0n, false]));
+        return okR(coder.encode(['uint256', 'uint256', 'uint256', 'uint256', 'bool'], [m.quotaUsd, m.releasedUsd, m.startDay, m.claimedDays, m.active]));
+      }
       return fail('unknown fn');
     }
     return fail('no such contract');
@@ -911,8 +1185,11 @@ class World {
 const CAPTCHA_PNG_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
 
 class MockPermitApi {
-  constructor(world, { captcha = null, raceSessions = 0, expireSessionOnPermit = 0, permitDelayMs = 0, rejectWallet = null } = {}) {
+  constructor(world, { captcha = null, raceSessions = 0, expireSessionOnPermit = 0, permitDelayMs = 0, rejectWallet = null, nginx403First = 0 } = {}) {
     this.world = world;
+    // v1.14.0: 接下来 N 个 HTTP 请求原样返回 nginx 裸 403 HTML(模拟直连/代理 IP 被封) → 触发换 IP
+    this.nginx403Left = Math.max(0, Number(nginx403First) || 0);
+    this.stats = this.stats || {};
     // v1.12.0: 合成夹具 —— 这些钱包在 /permit 一律收到应用层 JSON 403(用于验证“多干净代理仍被拒 → 钱包受限”归因; 非 fatris 已验证错误码)
     this.rejectWallets = new Set(Array.from(rejectWallet || [], (x) => String(x).toLowerCase()));
     // captcha 配置: null=不需要验证码；{ answer:'ABCD', mode:'always'|'after', after:N }
@@ -967,6 +1244,14 @@ class MockPermitApi {
       let raw = '';
       req.on('data', c => raw += c);
       req.on('end', async () => {
+        if (this.nginx403Left > 0) {
+          this.nginx403Left--;
+          this.stats.nginx403 = (this.stats.nginx403 || 0) + 1;
+          this.stats.requests.push({ method: req.method, path: req.url, nginx403: true });
+          res.writeHead(403, { 'Content-Type': 'text/html' });
+          res.end('<html><head><title>403 Forbidden</title></head><body><center><h1>403 Forbidden</h1></center><hr><center>nginx</center></body></html>');
+          return;
+        }
         let out;
         const isPermit = /\/permit$/.test(String(req.url || '').split('?')[0]);
         if (isPermit) {
@@ -1395,17 +1680,70 @@ class MockNode {
 // ---------- v1.12.0: 模拟 HTTP 代理（多代理调度/封禁归因 e2e 用） ----------
 // mode: forward(正向转发, 绝对 URI 请求) | nginx403(nginx 裸 403 HTML) | app403(应用层 JSON 403) | blackhole(永不响应)
 class MockProxy {
-  constructor({ name = 'proxy', mode = 'forward' } = {}) {
+  constructor({ name = 'proxy', mode = 'forward', exitIp = '10.0.0.1', rotateNoChange = false, rotateToMode = 'forward', ipCheckHost = 'ip-check.local', latencyMs = 0 } = {}) {
     this.name = name;
     this.mode = mode;
+    this.latencyMs = Math.max(0, Number(latencyMs) || 0);   // v1.14.0: CONNECT 隧道延迟仿真(体检延迟排序)
+    this.stats = { requests: 0, forwarded: 0, blocked: 0, ipChecks: 0, rotations: 0, lastRotatedAt: 0 };
+    this.exitIp = exitIp;                 // v1.14.0: 模拟代理出口 IP(同代理换 IP 验证用)
+    this.rotateNoChange = rotateNoChange; // true: /__rotate 返回 200 但不换 IP(测试"换 IP 未生效"分支)
+    this.rotateToMode = rotateToMode;     // 换 IP 成功后代理恢复可转发
+    this.ipCheckHost = ipCheckHost;       // 经代理访问该主机的请求由代理本地返回 {"ip": exitIp}
     this.server = null;
     this.url = null;
-    this.stats = { requests: 0, forwarded: 0, blocked: 0 };
+    this.stats = { requests: 0, forwarded: 0, blocked: 0, ipChecks: 0, rotations: 0, lastRotatedAt: 0 };
   }
   setMode(m) { this.mode = m; }
+  setExitIp(ip) { this.exitIp = ip; }
+  rotate() {
+    this.stats.rotations++;
+    this.stats.lastRotatedAt = Date.now();
+    if (!this.rotateNoChange) {
+      this.exitIp = '10.0.0.' + (1 + ((Number(String(this.exitIp).split('.').pop()) || 1) % 250));
+      if (this.rotateToMode) this.mode = this.rotateToMode;
+    }
+    return this.exitIp;
+  }
+  _control(req, res) {
+    const rawUrl = String(req.url || '');
+    if (/^https?:\/\//i.test(rawUrl)) {
+      let abs = null;
+      try { abs = new URL(rawUrl); } catch (e) { }
+      if (abs && abs.hostname === this.ipCheckHost) {
+        if (this.mode === 'blackhole') return true;   // 黑洞代理不响应任何请求
+        this.stats.ipChecks++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ip: this.exitIp }));
+        return true;
+      }
+      return false;
+    }
+    let u = null;
+    try { u = new URL(rawUrl, 'http://127.0.0.1'); } catch (e) { }
+    if (u && u.pathname === '/__rotate') {
+      const ip = this.rotate();
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('OK ' + ip);
+      return true;
+    }
+    if (u && u.pathname === '/__set-ip') {
+      if (u.searchParams.get('ip')) this.exitIp = u.searchParams.get('ip');
+      if (u.searchParams.get('mode')) this.mode = u.searchParams.get('mode');
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end(this.exitIp);
+      return true;
+    }
+    if (u && u.pathname === '/__state') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ mode: this.mode, exitIp: this.exitIp, stats: this.stats }));
+      return true;
+    }
+    return false;
+  }
   async listen() {
     this.server = http.createServer((req, res) => {
       this.stats.requests++;
+      if (this._control(req, res)) return;
       if (this.mode === 'nginx403') {
         this.stats.blocked++;
         res.writeHead(403, { 'Content-Type': 'text/html' });
@@ -1456,16 +1794,20 @@ class MockProxy {
       if (this.mode === 'blackhole') return;   // 永不响应
       const m = /^([^:]+):(\d+)$/.exec(String(req.url || ''));
       if (!m) { try { clientSocket.end('HTTP/1.1 400 Bad Request\r\n\r\n'); } catch (e) { } return; }
-      const up = net.connect(Number(m[2]), m[1], () => {
-        this.stats.forwarded++;
-        this.sockets.add(up);
-        up.on('close', () => this.sockets.delete(up));
-        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-        if (head && head.length) up.write(head);
-        up.pipe(clientSocket);
-        clientSocket.pipe(up);
-      });
-      up.on('error', () => { try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch (e) { } });
+      const startConnect = () => {
+        if (clientSocket.destroyed) return;
+        const up = net.connect(Number(m[2]), m[1], () => {
+          this.stats.forwarded++;
+          this.sockets.add(up);
+          up.on('close', () => this.sockets.delete(up));
+          clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+          if (head && head.length) up.write(head);
+          up.pipe(clientSocket);
+          clientSocket.pipe(up);
+        });
+        up.on('error', () => { try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch (e) { } });
+      };
+      if (this.latencyMs > 0) setTimeout(startConnect, this.latencyMs); else startConnect();
     });
     await new Promise((r) => this.server.listen(0, '127.0.0.1', r));
     this.url = 'http://127.0.0.1:' + this.server.address().port;
@@ -1482,7 +1824,48 @@ class MockProxy {
 // 动态注入合约代码(网页同步场景: 让"新地址"也能通过 getCode 校验)
 function injectCode(addr, code) { CODE[lc(addr)] = code || '0x608060'; }
 
+// ---------- v1.14.0: 本机出口 IP 探测服务(直连/VPN 换 IP 验证用) ----------
+class MockIpCheck {
+  constructor({ ip = '203.0.113.10' } = {}) {
+    this.ip = ip;
+    this.server = null;
+    this.url = null;
+    this.stats = { probes: 0, rotations: 0 };
+  }
+  setIp(ip) { this.ip = ip; }
+  async listen() {
+    this.server = http.createServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/__rotate') {
+        this.stats.rotations++;
+        const last = Number(String(this.ip).split('.').pop()) || 10;
+        this.ip = '198.51.100.' + (last % 250 + 1);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ip: this.ip }));
+        return;
+      }
+      if (u.pathname === '/__set') {
+        this.ip = u.searchParams.get('ip') || this.ip;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ip: this.ip }));
+        return;
+      }
+      this.stats.probes++;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ip: this.ip }));
+    });
+    await new Promise(r => this.server.listen(0, '127.0.0.1', r));
+    this.url = 'http://127.0.0.1:' + this.server.address().port;
+    return this;
+  }
+  async close() {
+    try { this.server && this.server.closeAllConnections && this.server.closeAllConnections(); } catch (e) { }
+    if (this.server) await new Promise(r => { const t = setTimeout(r, 1500); try { this.server.close(() => { clearTimeout(t); r(); }); } catch (e) { clearTimeout(t); r(); } });
+    this.server = null;
+  }
+}
+
 module.exports = {
-  World, MockNode, MockPermitApi, MockSite, MockProxy, ADDR, IF, coder, revertData, lc, hex, injectCode, CODE,
+  World, MockNode, MockPermitApi, MockSite, MockProxy, MockIpCheck, ADDR, IF, coder, revertData, lc, hex, injectCode, CODE,
   permitDigest, permitKey, dayKeyCn
 };

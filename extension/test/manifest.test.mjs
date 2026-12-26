@@ -67,9 +67,9 @@ function inspectPng(filePath) {
   return info;
 }
 
-test('manifest.json is a minimal MV3 manifest at version 1.13.0', () => {
+test('manifest.json is a minimal MV3 manifest at version 1.14.0', () => {
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, '1.13.0');
+  assert.equal(manifest.version, '1.14.0');
   assert.equal(typeof manifest.name, 'string');
   assert.ok(manifest.name.length > 0);
   assert.equal(manifest.minimum_chrome_version, '111');

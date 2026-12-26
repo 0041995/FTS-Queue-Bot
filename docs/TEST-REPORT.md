@@ -1,4 +1,55 @@
-# 测试报告 v1.13.0
+# 测试报告 v1.14.0
+
+日期：2026-12-26（Asia/Shanghai）。目标版本：v1.14.0（基于 v1.13.0，原仓库原地升级）。环境：Windows 11 开发机，Node v25.2.1，Git Bash（bash 5.x），PowerShell 7（pwsh），Python 3.14，ethers 6.15.0 / ws 8.18.0 / fflate 0.8.2（node_modules）。
+
+> 原则：**所有自动测试都不发送真实链上交易、不访问真实生产许可接口的写路径、不花真钱**。v1.14.0 新功能全部在本地模拟链（mock 链节点 + mock 许可 API + mock HTTP 代理（含 CONNECT / `rotateUrl` / 出口 IP 检查 / 延迟）+ `MockIpCheck`）、单元测试、向导管道测试与构建/发行一致性检查中验证。标 **推断/待验证** 的内容见 [UNVERIFIED.md](UNVERIFIED.md)。旧的 v1.13.0 及更早报告保留在文末。
+
+## 1. 构建与发行产物（v1.14.0）
+
+| 命令 | 结果 | 说明 |
+|---|---|---|
+| `node --check src/core.js` | **通过** | 语法检查 |
+| `node build/build-v9.mjs` | **成功**：`src/v9.js` 274.6kb | 打入新增 `wallet-lifecycle.mjs` / `ip-rotation.mjs` / `miners.mjs`，`__FTSV9.ops` 导出 |
+| `node build/build-extension.mjs` | **成功**：v1.14.0，固定 ID `ngpbbjlfpnheagpianioeohabfhgheld`；zip 38,213 B、sha256 `4a1b24dc…aded3f9`；crx 38,806 B、sha256 `3a29e15d…e15f8732`；CRX3 自校验通过 | 旧 `autofts-extension-1.13.0.*` 已从 dist 移除；源 `extension/manifest.json` 版本 1.14.0 |
+| `node build/build-extension.mjs --verify` | **OK**：v1.14.0、固定 ID、zip/crx 哈希同上、无私钥材料 | 不需要签名私钥 |
+| `python build/build.py` | **成功**：`autofts.sh` 960,673 B（sha256 `b3edd36c…cbbd0e`）、`autofts.ps1` 994,741 B（`766f072f…2be71`）、`update.sh`（`8bc4f4c2…a0ba170`，未变）、`update.ps1`（`97ff325f…4ef7a`，未变）、`update.js`（`b3fde3d8…092151`，未变）；`README.md` 134,739 B（`c3030e60…696e38`） | 扩展附件 `autofts-extension-1.14.0.crx`（38,806 B，`3a29e15d…e15f8732`）/`.zip`（38,213 B，`4a1b24dc…aded3f9`）、`extension-id.txt/.json`、`extension-public-key.pem`、`SHA256SUMS.txt`（11 项） |
+| `bash -n dist/autofts.sh` | **通过** | 内嵌模板语法 |
+| PowerShell Parser `dist/autofts.ps1` | **通过** | 0 语法错误 |
+| `node --test extension/test/*.test.mjs` | **37/37 通过** | 扩展 background / manifest / protocol / content 断言同步到 v1.14.0 |
+
+## 2. 单元测试与模拟链端到端（v1.14.0）
+
+| 测试 | 结果 | 覆盖 |
+|---|---|---|
+| `node test/ops-modules.test.mjs` | **34/34 通过** | 含 v1.14 新增：wallet-lifecycle（每日限制只标当天/次日取消、储备、安全删除、隔日转出）、ip-rotation（同代理→切换→VPN→放弃、出口 IP 解析、追踪器）、miners（V9/FStar 仓位归一化、100 天释放保护、撤仓最小输出与计划）、ProxyPool/Affinity（体检延迟入库、速度优先排序、同代理换 IP 解封、同区 RPC）、`__FTSV9.ops` 导出 |
+| `node test/ops-sim-e2e.js` | **21/21 场景通过**（S38–S58） | 新增 **S52 储备钱包** 17 项：3 个储备生成/不注资不调用、w1 被拒隔离→提升储备→补足储备→在岗仍 3 个、w1 永不入场；**S53 每日限制标记** 15 项：V9 达到今日上限→`daily_limited` 至次日 UTC+8、零许可请求、`list-text` 标记、重启到期自动清除入场、FStar 同样标记；**S54 时间记录/隔日补转出/互斥** 15 项：昨日已注资未转出+`PENDING_SWEEP` 启动 reactivate 跳过、空闲补转出成功、`wadmin inspect` 时间戳、转出失败保留资金并标 `PENDING_SWEEP`、次日空闲重试成功；**S55 安全清理** 15 项：列表/储备/安全钱包/有余额钱包/FStar 仓位/游戏锁仓，仅删除链上核实安全的钱包并写 `alerts.jsonl`，矿机保护拒删、`wadmin del/clear` 护栏，仓位关闭后重扫可删；**S56 矿机** 20 项：`scan --json` 识别 V9/FStar/旧矿机、非法/空选择校验、`withdraw --dry-run` 零发送、`withdraw --select 1,2` 3 笔撤仓交易且最小额正确、链上仓位关闭、余额回收、重扫解除保护、w3 仍保护拒绝删除、`sweep --select all` 资金守恒转回列表、列表账号零发送；**S57 IP 换 IP** 19 项：同代理 rotate（10.0.0.1→10.0.0.2 解封入场）、rotate 不变→切换代理入场且旧代理保持封禁、直连+VPN 命令+`MockIpCheck`（198.51.100.x 变化入场）、无可用出口放弃且不再请求；**S58 代理管理/速度优先** 23 项：`proxy-add/list/list-text/edit/del/clear`、去重/非法退出码 4、凭据不泄露、延迟 20ms vs 450ms 健康检查写入与业务全部走快代理、`proxy-test` 表格与退出码、黑洞代理失败/未知出口、无凭据泄露 |
+| `node test/rate-limits.js` | **7/7 通过** | 并发/间隔/错峰保护；基线桩补充 v1.14 新配置默认键 |
+| `node test/run-all.js` | **24/24 套通过** | 见下方回归结果 |
+| `node test/release-consistency.js` | **通过** | 版本 1.14.0、源码/模板/发行/文档/示例配置/工作流一致；新增 v1.14 能力标记与默认值断言 |
+| `node test/sim/modes.js --only M14` | **10/10 通过** | bash 向导 [11] 添加/编辑代理、代理池 15 项设置、换 IP 10 项设置、RPC 地域映射、[12] 守护 15 项设置落盘；不泄露 `s3cr3t` 与 `ROTATESECRET`；`--help` 列出 `--cleanup/--miners/--proxy-test` 与 12 个模式 |
+| `node test/sim/modes.js --only M15` | **9/9 通过** | PowerShell 向导 [11]/[12] 同一套流程与配置落盘、凭据不泄露 |
+| `node test/sim/modes.js`（M1–M15） | **116/116 通过**（15 个模式，用时 254s） | 含 M10 24 项、M11 22 项、M12/M13 一键转回、M14 10 项、M15 9 项；v1.11/v1.13 旧向导流程未被破坏 |
+| 真实链只读核对（2026-12-26，BSC publicnode，`eth_getCode`/`eth_call`，零交易） | **通过** | V9 `PositionVault` 14,795B、V9 `gameLockV7` 6,059B、legacy `gameLockV7` 3,232B、FStar `PositionVault` 8,325B、FStar `miningVault` 3,316B、V9/FStar LP pair 各 14,981B 均有链上代码；V9 pair `totalSupply()` 可读（`307875442911769377076252`）；证实默认矿机/交易对地址非空合约（真实撤仓仍属 V14-1 待验证，不发交易） |
+
+## 3. 旧场景回归（v1.13.0 基线）
+
+- `test/sim/scenarios.js` 旧场景（S1–S51）在 `BASE_CONFIG` 显式关闭 v1.14 新默认（`WALLET_DAILY_LIMIT_MARK:false`、`WALLET_RESERVE_COUNT:0`、`WALLET_AUTO_DELETE:false`、`MINER_TRACK:false`、`IP_ROTATE_ENABLED:false`、`SWEEP_IDLE_RETRY:false`）后保持原断言语义；S38–S51 在 `ops-sim-e2e.js` 中全数通过；`run-all.js` 的 v9-engine、v9-sim-e2e、alignment-fatris、wallet-crypto、auto-encrypt、daily-limit、safety-guards 等旧套件全部 PASS。
+- 关键防回归点：旧 `wallets.json` 无新字段时全部默认兼容；`wadmin del/clear` 护栏对旧手工账号不误伤；每日限制清除只恢复 `daily_limited`，不触碰 `quarantined`；清理保护列表/储备/矿机保护期；速度优先与容量约束并存；`PROXY_FALLBACK_DIRECT` 默认仍 false。
+
+## 4. 安全与凭据检查（v1.14.0）
+
+- 向导 [11] 代理 URL、`rotateUrl`、VPN 重拨命令输入不回显；摘要/列表只显示“已配置（隐藏）/已配置”，`wadmin proxy-list` 使用 `***@` 掩码；M14/M15 断言输出不含测试密码 `s3cr3t` 与换 IP token `ROTATESECRET`。
+- `proxy-add` 经 stdin JSON 传入，不进入命令行参数；`VPN_ROTATE_COMMAND`/代理凭据不写日志；`wadmin proxy-edit` 输出对 `rotateUrl` 只打印“已配置(不显示)”。
+- `cleanup` 删除前链上核实无矿机/无币/不可参加游戏，写 `logs/alerts.jsonl`；矿机保护/列表/储备/资金账户永不删除。
+- 本轮未使用任何真实私钥、真实资金钱包或真实生产许可写接口；不打印/不保存 GitHub Token；`test/e2e/` 为本地证据不入库。
+
+## 5. 未验证/推断项
+
+见 [UNVERIFIED.md](UNVERIFIED.md) 的 v1.14.0 新增 V14-1 ~ V14-7（真实链上撤仓 ABI/合约地址是否变化、真实代理 rotateUrl/VPN 换 IP 生效时间、官方每日限制新错误文案、1000 储备首次生成耗时/文件体积、真实清理预览等）。
+
+---
+
+# 历史测试报告：v1.13.0
 
 日期：2026-12-26（Asia/Shanghai）。目标版本：v1.13.0（基于 v1.12.0，原仓库原地升级）。环境：Windows 11 开发机，Node v25.2.1，Git Bash（bash 5.x），Python 3.14，ethers 6.15.0 / ws 8.18.0 / fflate 0.8.2（node_modules）。
 

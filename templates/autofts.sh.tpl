@@ -25,18 +25,23 @@ MODE="run"
 DO_INIT=0
 DO_WIZARD=0
 PROBE_ARGS=""
+CLEANUP_ARGS=""
+MINER_ARGS=""
 
 usage() {
   cat << 'HELP'
 用法: bash autofts.sh [模式]
 
-模式(共 9 个):
+模式(共 12 个):
   --install    仅安装/修复依赖(自动依次尝试多个国内镜像，禁用官方源)，装完退出
   --probe      先探测网页合约，再链上只读探测: 验证合约地址/函数在不在(不需要私钥)
   --init       配置向导(房间/人数/延迟/手续费/账号)，配完即退出；改设置也用它
   --selftest   只读体检: 环境/依赖/RPC/合约/余额/授权 + 交易预演(一分钱不花)
   --dry-run    全流程预演: 走完所有逻辑但交易不上链
   --sweep      日终归集(手动): 把托管工作钱包剩余资产(先代币后 BNB, 预留 gas)转回归集目标账户，完成后退出（--init 向导 [10] 一键转回 同效）
+  --cleanup    安全清理不可用生成钱包: 链上确认无矿机/无币/已无法参加游戏后才删除(先 --cleanup --dry-run 预览；向导 [12]→[4] 同效)
+  --miners     矿机管理: scan 扫描全部游戏钱包(V9+FStar) / list 列表 / withdraw --select 1,3|all 提前撤仓 / sweep --select 同上转出（向导 [12] 同效）
+  --proxy-test 代理体检: 逐代理测试连通、延迟与出口 IP（不打印凭据/换IP地址；向导 [11]→[6] 同效）
   --run        正式运行(默认)
   --update     一键更新到最新版本(原地替换脚本，支持私有仓库)
   --help       查看本帮助
@@ -52,7 +57,7 @@ usage() {
 
 常用可调项(都在 --init 向导里，也可直接改 config.json):
   ROOMS              参与房间 0=10U 1=50U 2=100U 3=10U主房（默认 ROOMS_AUTO 会按链上 roomCount 自动纳入全部房间）
-  SNIPE_MIN_COUNT / SNIPE_MAX_COUNT  抢单人数区间，默认 30/60
+  SNIPE_MIN_COUNT / SNIPE_MAX_COUNT  抢单人数区间，默认 0/220（尽量不因人数区间错过入场）
   SNIPE_DELAY_MS     抢单延迟(毫秒)，默认 0
   GAS_GWEI           固定 gas 价，默认 0.05；写 null 则改为自动(按链上价 × GAS_MULT)
   CLAIM_INTERVAL_MS  领取返利扫描间隔，默认 20000
@@ -190,6 +195,14 @@ while [ $# -gt 0 ]; do
     --probe)
       MODE="probe"; shift
       PROBE_ARGS="$*"; break ;;
+    --cleanup)
+      MODE="cleanup"; shift
+      CLEANUP_ARGS="$*"; break ;;
+    --miners)
+      MODE="miners"; shift
+      MINER_ARGS="$*"; break ;;
+    --proxy-test)
+      MODE="proxy-test" ;;
     --install)  MODE="install" ;;
     --selftest) MODE="selftest" ;;
     --dry-run)  MODE="dry-run" ;;
@@ -478,7 +491,7 @@ fi
 #   · 网站只填 GAME_URL(主域名或域名下任意网页)，子母币合约/市场合约/许可方式自动探测
 #   · GitHub Token 只经 wadmin 加密保存(UPDATE_TOKEN_ENC)，界面与配置都不留明文
 
-WIZ_ROOMS="0,1,2,3"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
+WIZ_ROOMS="0,1,2,3"; WIZ_MIN="0"; WIZ_MAX="220"; WIZ_DELAY="0"
 WIZ_GAS_MODE="fixed"; WIZ_GAS_FIXED="0.05"; WIZ_GAS_MAX="10"; WIZ_GAS_MULT="1.25"
 WIZ_CLAIM="20"; WIZ_BNB="0.005"
 WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
@@ -519,6 +532,19 @@ WIZ_FSTAR_ROOMS="0,1,2"
 # 站点(GAME_URL): 主域名或域名下任意网页；自动探测子母币合约、市场合约与入场许可方式
 WIZ_GAME_URL=""
 WIZ_SITE_DISCOVERY="1"
+# v1.14.0: 代理池 / 换 IP / RPC 地域映射
+WIZ_PROXY_CAPACITY_C="6"; WIZ_PROXY_WINDOW_MS="600000"; WIZ_PROXY_COOLDOWN_MS="300000"; WIZ_PROXY_BAN_COOLDOWN_MS="3600000"
+WIZ_PROXY_STRICT="0"; WIZ_PROXY_FALLBACK_DIRECT="0"; WIZ_PROXY_HEALTHCHECK="1"; WIZ_PROXY_HEALTH_TIMEOUT_MS="8000"
+WIZ_PROXY_ATTRIBUTION="1"; WIZ_PROXY_BAN_MIN_WALLETS="2"; WIZ_PROXY_WALLET_BAN_PROXIES="2"; WIZ_PROXY_ATTRIBUTION_WINDOW_MS="900000"
+WIZ_PROXY_BINDINGS_FILE="proxy-bindings.json"; WIZ_CAPACITY_POLICY="warn"; WIZ_CAPACITY_ACK="0"; WIZ_RPC_REGION_MAP="{}"
+WIZ_IP_ROTATE_ENABLED="1"; WIZ_IP_ROTATE_MODE="auto"; WIZ_IP_ROTATE_CHECK_URL="https://api.ipify.org?format=json"
+WIZ_IP_ROTATE_TIMEOUT_MS="8000"; WIZ_IP_ROTATE_DELAY_MS="1500"; WIZ_IP_ROTATE_MIN_INTERVAL_MS="30000"; WIZ_IP_ROTATE_MAX_ATTEMPTS="2"; WIZ_IP_ROTATE_VERIFY="1"
+WIZ_VPN_ROTATE_COMMAND=""; WIZ_VPN_ROTATE_TIMEOUT_MS="30000"
+# v1.14.0: 钱包守护 / 矿机 / 次日补转出
+WIZ_WALLET_DAILY_LIMIT_MARK="1"; WIZ_WALLET_DAILY_LIMIT_TTL_MS="0"; WIZ_WALLET_RESERVE_COUNT="1000"; WIZ_WALLET_RESERVE_REFILL="1"
+WIZ_WALLET_AUTO_DELETE="1"; WIZ_WALLET_CLEANUP_MS="600000"; WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="60000"
+WIZ_SWEEP_IDLE_RETRY="1"; WIZ_SWEEP_RETRY_MS="60000"; WIZ_TRANSFER_BUSY_TIMEOUT_MS="120000"
+WIZ_MINER_TRACK="1"; WIZ_MINER_SCAN_MS="900000"; WIZ_MINER_SCAN_CONCURRENCY="4"; WIZ_MINER_RELEASE_DAYS="100"; WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="200"
 
 # ---- 读现有 config.json 作为默认值 ----
 wiz_load() {
@@ -582,6 +608,47 @@ wiz_load() {
       FSTAR_ROOMS)           WIZ_FSTAR_ROOMS="$v" ;;
       GAME_URL)              WIZ_GAME_URL="$v" ;;
       SITE_DISCOVERY)        case "${v,,}" in true|1|on) WIZ_SITE_DISCOVERY="1" ;; false|0|off) WIZ_SITE_DISCOVERY="0" ;; esac ;;
+      PROXY_CAPACITY_C)             WIZ_PROXY_CAPACITY_C="$v" ;;
+      PROXY_WINDOW_MS)              WIZ_PROXY_WINDOW_MS="$v" ;;
+      PROXY_COOLDOWN_MS)            WIZ_PROXY_COOLDOWN_MS="$v" ;;
+      PROXY_BAN_COOLDOWN_MS)        WIZ_PROXY_BAN_COOLDOWN_MS="$v" ;;
+      PROXY_STRICT)                 case "${v,,}" in true|1|on) WIZ_PROXY_STRICT="1" ;; *) WIZ_PROXY_STRICT="0" ;; esac ;;
+      PROXY_FALLBACK_DIRECT)        case "${v,,}" in true|1|on) WIZ_PROXY_FALLBACK_DIRECT="1" ;; *) WIZ_PROXY_FALLBACK_DIRECT="0" ;; esac ;;
+      PROXY_HEALTHCHECK)            case "${v,,}" in true|1|on) WIZ_PROXY_HEALTHCHECK="1" ;; *) WIZ_PROXY_HEALTHCHECK="0" ;; esac ;;
+      PROXY_HEALTH_TIMEOUT_MS)      WIZ_PROXY_HEALTH_TIMEOUT_MS="$v" ;;
+      PROXY_ATTRIBUTION)            case "${v,,}" in true|1|on) WIZ_PROXY_ATTRIBUTION="1" ;; *) WIZ_PROXY_ATTRIBUTION="0" ;; esac ;;
+      PROXY_BAN_MIN_WALLETS)        WIZ_PROXY_BAN_MIN_WALLETS="$v" ;;
+      PROXY_WALLET_BAN_PROXIES)     WIZ_PROXY_WALLET_BAN_PROXIES="$v" ;;
+      PROXY_ATTRIBUTION_WINDOW_MS)  WIZ_PROXY_ATTRIBUTION_WINDOW_MS="$v" ;;
+      PROXY_BINDINGS_FILE)          WIZ_PROXY_BINDINGS_FILE="$v" ;;
+      CAPACITY_POLICY)              case "${v,,}" in warn|throttle|block) WIZ_CAPACITY_POLICY="${v,,}" ;; esac ;;
+      CAPACITY_ACK)                 case "${v,,}" in true|1|on) WIZ_CAPACITY_ACK="1" ;; *) WIZ_CAPACITY_ACK="0" ;; esac ;;
+      RPC_REGION_MAP)               WIZ_RPC_REGION_MAP="$v" ;;
+      IP_ROTATE_ENABLED)            case "${v,,}" in true|1|on) WIZ_IP_ROTATE_ENABLED="1" ;; *) WIZ_IP_ROTATE_ENABLED="0" ;; esac ;;
+      IP_ROTATE_MODE)               case "${v,,}" in auto|same|switch|vpn) WIZ_IP_ROTATE_MODE="${v,,}" ;; esac ;;
+      IP_ROTATE_CHECK_URL)          WIZ_IP_ROTATE_CHECK_URL="$v" ;;
+      IP_ROTATE_TIMEOUT_MS)         WIZ_IP_ROTATE_TIMEOUT_MS="$v" ;;
+      IP_ROTATE_DELAY_MS)           WIZ_IP_ROTATE_DELAY_MS="$v" ;;
+      IP_ROTATE_MIN_INTERVAL_MS)    WIZ_IP_ROTATE_MIN_INTERVAL_MS="$v" ;;
+      IP_ROTATE_MAX_ATTEMPTS)       WIZ_IP_ROTATE_MAX_ATTEMPTS="$v" ;;
+      IP_ROTATE_VERIFY)             case "${v,,}" in true|1|on) WIZ_IP_ROTATE_VERIFY="1" ;; *) WIZ_IP_ROTATE_VERIFY="0" ;; esac ;;
+      VPN_ROTATE_COMMAND)           WIZ_VPN_ROTATE_COMMAND="$v" ;;
+      VPN_ROTATE_TIMEOUT_MS)        WIZ_VPN_ROTATE_TIMEOUT_MS="$v" ;;
+      WALLET_DAILY_LIMIT_MARK)      case "${v,,}" in true|1|on) WIZ_WALLET_DAILY_LIMIT_MARK="1" ;; *) WIZ_WALLET_DAILY_LIMIT_MARK="0" ;; esac ;;
+      WALLET_DAILY_LIMIT_TTL_MS)    WIZ_WALLET_DAILY_LIMIT_TTL_MS="$v" ;;
+      WALLET_RESERVE_COUNT)         WIZ_WALLET_RESERVE_COUNT="$v" ;;
+      WALLET_RESERVE_REFILL)        case "${v,,}" in true|1|on) WIZ_WALLET_RESERVE_REFILL="1" ;; *) WIZ_WALLET_RESERVE_REFILL="0" ;; esac ;;
+      WALLET_AUTO_DELETE)           case "${v,,}" in true|1|on) WIZ_WALLET_AUTO_DELETE="1" ;; *) WIZ_WALLET_AUTO_DELETE="0" ;; esac ;;
+      WALLET_CLEANUP_MS)            WIZ_WALLET_CLEANUP_MS="$v" ;;
+      WALLET_CLEANUP_INITIAL_DELAY_MS) WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="$v" ;;
+      SWEEP_IDLE_RETRY)             case "${v,,}" in true|1|on) WIZ_SWEEP_IDLE_RETRY="1" ;; *) WIZ_SWEEP_IDLE_RETRY="0" ;; esac ;;
+      SWEEP_RETRY_MS)               WIZ_SWEEP_RETRY_MS="$v" ;;
+      TRANSFER_BUSY_TIMEOUT_MS)     WIZ_TRANSFER_BUSY_TIMEOUT_MS="$v" ;;
+      MINER_TRACK)                  case "${v,,}" in true|1|on) WIZ_MINER_TRACK="1" ;; *) WIZ_MINER_TRACK="0" ;; esac ;;
+      MINER_SCAN_MS)                WIZ_MINER_SCAN_MS="$v" ;;
+      MINER_SCAN_CONCURRENCY)       WIZ_MINER_SCAN_CONCURRENCY="$v" ;;
+      MINER_RELEASE_DAYS)           WIZ_MINER_RELEASE_DAYS="$v" ;;
+      MINER_WITHDRAW_SLIPPAGE_BPS)  WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="$v" ;;
     esac
   done < <(node -e '
     const fs=require("fs");
@@ -652,6 +719,49 @@ wiz_load() {
     put("FSTAR_ROOMS",c.FSTAR_ROOMS);
     put("GAME_URL",c.GAME_URL);
     console.log("SITE_DISCOVERY="+(c.SITE_DISCOVERY===undefined||c.SITE_DISCOVERY===null||c.SITE_DISCOVERY===""?(truthy(c.SITE_DISCOVERY)?"1":(c.SITE_DISCOVERY===false?"0":"1")):(truthy(c.SITE_DISCOVERY)?"1":"0")));
+    // v1.14.0: 代理池 / 换 IP / 钱包守护 / 矿机
+    const bv=(v,d)=>{ if(v===undefined||v===null||v==="") return d; return truthy(v)?"1":"0"; };
+    put("PROXY_CAPACITY_C",c.PROXY_CAPACITY_C);
+    put("PROXY_WINDOW_MS",c.PROXY_WINDOW_MS);
+    put("PROXY_COOLDOWN_MS",c.PROXY_COOLDOWN_MS);
+    put("PROXY_BAN_COOLDOWN_MS",c.PROXY_BAN_COOLDOWN_MS);
+    console.log("PROXY_STRICT="+bv(c.PROXY_STRICT,"0"));
+    console.log("PROXY_FALLBACK_DIRECT="+bv(c.PROXY_FALLBACK_DIRECT,"0"));
+    console.log("PROXY_HEALTHCHECK="+bv(c.PROXY_HEALTHCHECK,"1"));
+    put("PROXY_HEALTH_TIMEOUT_MS",c.PROXY_HEALTH_TIMEOUT_MS);
+    console.log("PROXY_ATTRIBUTION="+bv(c.PROXY_ATTRIBUTION,"1"));
+    put("PROXY_BAN_MIN_WALLETS",c.PROXY_BAN_MIN_WALLETS);
+    put("PROXY_WALLET_BAN_PROXIES",c.PROXY_WALLET_BAN_PROXIES);
+    put("PROXY_ATTRIBUTION_WINDOW_MS",c.PROXY_ATTRIBUTION_WINDOW_MS);
+    put("PROXY_BINDINGS_FILE",c.PROXY_BINDINGS_FILE);
+    put("CAPACITY_POLICY",c.CAPACITY_POLICY);
+    console.log("CAPACITY_ACK="+bv(c.CAPACITY_ACK,"0"));
+    if (c.RPC_REGION_MAP && typeof c.RPC_REGION_MAP === "object" && !Array.isArray(c.RPC_REGION_MAP)) console.log("RPC_REGION_MAP="+JSON.stringify(c.RPC_REGION_MAP));
+    console.log("IP_ROTATE_ENABLED="+bv(c.IP_ROTATE_ENABLED,"1"));
+    put("IP_ROTATE_MODE",c.IP_ROTATE_MODE);
+    put("IP_ROTATE_CHECK_URL",c.IP_ROTATE_CHECK_URL);
+    put("IP_ROTATE_TIMEOUT_MS",c.IP_ROTATE_TIMEOUT_MS);
+    put("IP_ROTATE_DELAY_MS",c.IP_ROTATE_DELAY_MS);
+    put("IP_ROTATE_MIN_INTERVAL_MS",c.IP_ROTATE_MIN_INTERVAL_MS);
+    put("IP_ROTATE_MAX_ATTEMPTS",c.IP_ROTATE_MAX_ATTEMPTS);
+    console.log("IP_ROTATE_VERIFY="+bv(c.IP_ROTATE_VERIFY,"1"));
+    put("VPN_ROTATE_COMMAND",c.VPN_ROTATE_COMMAND);
+    put("VPN_ROTATE_TIMEOUT_MS",c.VPN_ROTATE_TIMEOUT_MS);
+    console.log("WALLET_DAILY_LIMIT_MARK="+bv(c.WALLET_DAILY_LIMIT_MARK,"1"));
+    put("WALLET_DAILY_LIMIT_TTL_MS",c.WALLET_DAILY_LIMIT_TTL_MS);
+    put("WALLET_RESERVE_COUNT",c.WALLET_RESERVE_COUNT);
+    console.log("WALLET_RESERVE_REFILL="+bv(c.WALLET_RESERVE_REFILL,"1"));
+    console.log("WALLET_AUTO_DELETE="+bv(c.WALLET_AUTO_DELETE,"1"));
+    put("WALLET_CLEANUP_MS",c.WALLET_CLEANUP_MS);
+    put("WALLET_CLEANUP_INITIAL_DELAY_MS",c.WALLET_CLEANUP_INITIAL_DELAY_MS);
+    console.log("SWEEP_IDLE_RETRY="+bv(c.SWEEP_IDLE_RETRY,"1"));
+    put("SWEEP_RETRY_MS",c.SWEEP_RETRY_MS);
+    put("TRANSFER_BUSY_TIMEOUT_MS",c.TRANSFER_BUSY_TIMEOUT_MS);
+    console.log("MINER_TRACK="+bv(c.MINER_TRACK,"1"));
+    put("MINER_SCAN_MS",c.MINER_SCAN_MS);
+    put("MINER_SCAN_CONCURRENCY",c.MINER_SCAN_CONCURRENCY);
+    put("MINER_RELEASE_DAYS",c.MINER_RELEASE_DAYS);
+    put("MINER_WITHDRAW_SLIPPAGE_BPS",c.MINER_WITHDRAW_SLIPPAGE_BPS);
   ' 2>/dev/null)
   # 兼容旧配置里 CLAIM_INTERVAL_MS 直接是毫秒
   [ -n "$WIZ_CLAIM" ] || WIZ_CLAIM=20
@@ -659,8 +769,8 @@ wiz_load() {
   # 手改 config.json 写成 "abc" 时，后面的 [ -ge ] 会报 integer expression expected，
   # 向导的默认值也会变成非法值。这里统一兜一道，非法就回默认。
   _is_num() { [[ "$1" =~ ^[0-9]+([.][0-9]+)?$ ]]; }
-  _is_num "$WIZ_MIN"       || WIZ_MIN=30
-  _is_num "$WIZ_MAX"       || WIZ_MAX=60
+  _is_num "$WIZ_MIN"       || WIZ_MIN=0
+  _is_num "$WIZ_MAX"       || WIZ_MAX=220
   _is_num "$WIZ_DELAY"     || WIZ_DELAY=0
   _is_num "$WIZ_CLAIM"     || WIZ_CLAIM=20
   _is_num "$WIZ_BNB"       || WIZ_BNB=0.005
@@ -693,6 +803,49 @@ wiz_load() {
   if [[ ! "$WIZ_BROWSER_STAGGER_MS" =~ ^[0-9]{1,5}$ ]] || [ "$WIZ_BROWSER_STAGGER_MS" -gt 30000 ]; then WIZ_BROWSER_STAGGER_MS=1200; fi
   if [[ ! "$WIZ_CAPTCHA_MAX_ATTEMPTS" =~ ^[0-9]{1,2}$ ]] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -lt 1 ] || [ "$WIZ_CAPTCHA_MAX_ATTEMPTS" -gt 10 ]; then WIZ_CAPTCHA_MAX_ATTEMPTS=3; fi
   if [[ ! "$WIZ_CAPTCHA_PAUSE_MS" =~ ^[0-9]{1,12}$ ]] || [ "$WIZ_CAPTCHA_PAUSE_MS" -lt 1000 ]; then WIZ_CAPTCHA_PAUSE_MS=300000; fi
+  # v1.14.0: 新增配置统一兜底(手改 config.json 写成非法值时不至于让向导崩掉)
+  _clamp_int() { local val="$1" def="$2" lo="$3" hi="$4"; if [[ ! "$val" =~ ^[0-9]{1,12}$ ]] || [ "$val" -lt "$lo" ] || [ "$val" -gt "$hi" ]; then echo "$def"; else echo "$val"; fi; }
+  _is01() { case "$1" in 0|1) echo "$1" ;; *) echo "$2" ;; esac; }
+  WIZ_PROXY_CAPACITY_C=$(_clamp_int "$WIZ_PROXY_CAPACITY_C" 6 1 100)
+  WIZ_PROXY_WINDOW_MS=$(_clamp_int "$WIZ_PROXY_WINDOW_MS" 600000 1000 86400000)
+  WIZ_PROXY_COOLDOWN_MS=$(_clamp_int "$WIZ_PROXY_COOLDOWN_MS" 300000 0 86400000)
+  WIZ_PROXY_BAN_COOLDOWN_MS=$(_clamp_int "$WIZ_PROXY_BAN_COOLDOWN_MS" 3600000 1000 86400000)
+  WIZ_PROXY_STRICT=$(_is01 "$WIZ_PROXY_STRICT" 0)
+  WIZ_PROXY_FALLBACK_DIRECT=$(_is01 "$WIZ_PROXY_FALLBACK_DIRECT" 0)
+  WIZ_PROXY_HEALTHCHECK=$(_is01 "$WIZ_PROXY_HEALTHCHECK" 1)
+  WIZ_PROXY_HEALTH_TIMEOUT_MS=$(_clamp_int "$WIZ_PROXY_HEALTH_TIMEOUT_MS" 8000 500 60000)
+  WIZ_PROXY_ATTRIBUTION=$(_is01 "$WIZ_PROXY_ATTRIBUTION" 1)
+  WIZ_PROXY_BAN_MIN_WALLETS=$(_clamp_int "$WIZ_PROXY_BAN_MIN_WALLETS" 2 2 100)
+  WIZ_PROXY_WALLET_BAN_PROXIES=$(_clamp_int "$WIZ_PROXY_WALLET_BAN_PROXIES" 2 2 100)
+  WIZ_PROXY_ATTRIBUTION_WINDOW_MS=$(_clamp_int "$WIZ_PROXY_ATTRIBUTION_WINDOW_MS" 900000 1000 86400000)
+  [ -n "$WIZ_PROXY_BINDINGS_FILE" ] || WIZ_PROXY_BINDINGS_FILE="proxy-bindings.json"
+  case "$WIZ_CAPACITY_POLICY" in warn|throttle|block) ;; *) WIZ_CAPACITY_POLICY="warn" ;; esac
+  WIZ_CAPACITY_ACK=$(_is01 "$WIZ_CAPACITY_ACK" 0)
+  [[ "$WIZ_RPC_REGION_MAP" =~ ^\{.*\}$ ]] || WIZ_RPC_REGION_MAP="{}"
+  WIZ_IP_ROTATE_ENABLED=$(_is01 "$WIZ_IP_ROTATE_ENABLED" 1)
+  case "$WIZ_IP_ROTATE_MODE" in auto|same|switch|vpn) ;; *) WIZ_IP_ROTATE_MODE="auto" ;; esac
+  [ -n "$WIZ_IP_ROTATE_CHECK_URL" ] || WIZ_IP_ROTATE_CHECK_URL="https://api.ipify.org?format=json"
+  WIZ_IP_ROTATE_TIMEOUT_MS=$(_clamp_int "$WIZ_IP_ROTATE_TIMEOUT_MS" 8000 500 60000)
+  WIZ_IP_ROTATE_DELAY_MS=$(_clamp_int "$WIZ_IP_ROTATE_DELAY_MS" 1500 0 60000)
+  WIZ_IP_ROTATE_MIN_INTERVAL_MS=$(_clamp_int "$WIZ_IP_ROTATE_MIN_INTERVAL_MS" 30000 0 3600000)
+  WIZ_IP_ROTATE_MAX_ATTEMPTS=$(_clamp_int "$WIZ_IP_ROTATE_MAX_ATTEMPTS" 2 1 10)
+  WIZ_IP_ROTATE_VERIFY=$(_is01 "$WIZ_IP_ROTATE_VERIFY" 1)
+  WIZ_VPN_ROTATE_TIMEOUT_MS=$(_clamp_int "$WIZ_VPN_ROTATE_TIMEOUT_MS" 30000 1000 600000)
+  WIZ_WALLET_DAILY_LIMIT_MARK=$(_is01 "$WIZ_WALLET_DAILY_LIMIT_MARK" 1)
+  WIZ_WALLET_DAILY_LIMIT_TTL_MS=$(_clamp_int "$WIZ_WALLET_DAILY_LIMIT_TTL_MS" 0 0 86400000)
+  WIZ_WALLET_RESERVE_COUNT=$(_clamp_int "$WIZ_WALLET_RESERVE_COUNT" 1000 0 5000)
+  WIZ_WALLET_RESERVE_REFILL=$(_is01 "$WIZ_WALLET_RESERVE_REFILL" 1)
+  WIZ_WALLET_AUTO_DELETE=$(_is01 "$WIZ_WALLET_AUTO_DELETE" 1)
+  WIZ_WALLET_CLEANUP_MS=$(_clamp_int "$WIZ_WALLET_CLEANUP_MS" 600000 5000 86400000)
+  WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS=$(_clamp_int "$WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS" 60000 0 86400000)
+  WIZ_SWEEP_IDLE_RETRY=$(_is01 "$WIZ_SWEEP_IDLE_RETRY" 1)
+  WIZ_SWEEP_RETRY_MS=$(_clamp_int "$WIZ_SWEEP_RETRY_MS" 60000 1000 3600000)
+  WIZ_TRANSFER_BUSY_TIMEOUT_MS=$(_clamp_int "$WIZ_TRANSFER_BUSY_TIMEOUT_MS" 120000 5000 3600000)
+  WIZ_MINER_TRACK=$(_is01 "$WIZ_MINER_TRACK" 1)
+  WIZ_MINER_SCAN_MS=$(_clamp_int "$WIZ_MINER_SCAN_MS" 900000 10000 86400000)
+  WIZ_MINER_SCAN_CONCURRENCY=$(_clamp_int "$WIZ_MINER_SCAN_CONCURRENCY" 4 1 32)
+  WIZ_MINER_RELEASE_DAYS=$(_clamp_int "$WIZ_MINER_RELEASE_DAYS" 100 1 365)
+  WIZ_MINER_WITHDRAW_SLIPPAGE_BPS=$(_clamp_int "$WIZ_MINER_WITHDRAW_SLIPPAGE_BPS" 200 0 5000)
 
   # Token 状态与旧明文迁移(只经 wadmin；界面不回显任何 token 内容)
   WIZ_TOKEN_CONFIGURED="0"; WIZ_LEGACY_UPDATE_TOKEN=""; WIZ_TOKEN_ACTION="keep"; WIZ_UPDATE_TOKEN=""
@@ -750,6 +903,67 @@ wiz_account_count() {
 # 注意: 代理地址可能带 user:pass 凭据，这里只返回状态，绝不返回 $WIZ_BROWSER_PROXY 的内容
 wiz_proxy_text() {
   if [ -n "$WIZ_BROWSER_PROXY" ]; then echo "已配置（隐藏）"; else echo "直连"; fi
+}
+
+wiz_proxy_count() {
+  local n
+  n=$(node core.js wadmin proxy-list 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{const a=JSON.parse(s);process.stdout.write(String(a.filter(x=>x&&x.valid).length))}catch(e){process.stdout.write("0")}})' 2>/dev/null)
+  if [[ "$n" =~ ^[0-9]+$ ]]; then echo "$n"; else echo 0; fi
+}
+
+wiz_vpn_text() {
+  if [ -n "$WIZ_VPN_ROTATE_COMMAND" ]; then echo "已配置（隐藏）"; else echo "未配置"; fi
+}
+
+wiz_ip_rotate_mode_text() {
+  case "$WIZ_IP_ROTATE_MODE" in
+    same) echo "same(仅同代理换IP)" ;;
+    switch) echo "switch(仅切换其他代理)" ;;
+    vpn) echo "vpn(仅 VPN/本机重拨)" ;;
+    *) echo "auto(同代理换IP→切换代理→VPN重拨)" ;;
+  esac
+}
+
+wiz_ip_rotate_text() {
+  echo "换IP=$(wiz_onoff "$WIZ_IP_ROTATE_ENABLED") · 模式=$(wiz_ip_rotate_mode_text) · 出口校验=$(wiz_onoff "$WIZ_IP_ROTATE_VERIFY") · VPN=$(wiz_vpn_text)"
+}
+
+wiz_capacity_policy_text() {
+  case "$WIZ_CAPACITY_POLICY" in
+    throttle) echo "throttle(放慢排队)" ;;
+    block) echo "block(拒绝新绑定)" ;;
+    *) echo "warn(只告警继续)" ;;
+  esac
+}
+
+wiz_rpc_map_text() {
+  if [ -z "$WIZ_RPC_REGION_MAP" ] || [ "$WIZ_RPC_REGION_MAP" = "{}" ]; then echo "未设置(按延迟自动)"; return; fi
+  if [ "${#WIZ_RPC_REGION_MAP}" -gt 60 ]; then echo "${WIZ_RPC_REGION_MAP:0:57}..."; else echo "$WIZ_RPC_REGION_MAP"; fi
+}
+
+wiz_proxy_pool_settings_text() {
+  echo "C=${WIZ_PROXY_CAPACITY_C}/${WIZ_PROXY_WINDOW_MS}ms · 冷却=${WIZ_PROXY_COOLDOWN_MS}ms · 封禁冷却=${WIZ_PROXY_BAN_COOLDOWN_MS}ms · 严格=$(wiz_onoff "$WIZ_PROXY_STRICT") · 回退直连=$(wiz_onoff "$WIZ_PROXY_FALLBACK_DIRECT") · 策略=$(wiz_capacity_policy_text)"
+}
+
+wiz_guard_text() {
+  echo "储备=${WIZ_WALLET_RESERVE_COUNT}(补足 $(wiz_onoff "$WIZ_WALLET_RESERVE_REFILL")) · 每日限制标记=$(wiz_onoff "$WIZ_WALLET_DAILY_LIMIT_MARK") · 安全删除=$(wiz_onoff "$WIZ_WALLET_AUTO_DELETE") · 矿机守护=$(wiz_onoff "$WIZ_MINER_TRACK") · 隔日补转出=$(wiz_onoff "$WIZ_SWEEP_IDLE_RETRY")"
+}
+
+wiz_pause() {
+  if [ -t 0 ]; then read -r -p "    按回车继续..." _ || true; fi
+}
+
+wiz_ask_str() {
+  local p="$1" d="${2:-}" v
+  read -r -p "    $p${d:+ [$d]}: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  if [ -z "$v" ]; then REPLY="$d"; else REPLY="$v"; fi
+}
+
+wiz_ask_secret() {
+  local p="$1" v
+  read -r -s -p "    $p (输入不显示，留空=不设置): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  echo
+  REPLY="$v"
 }
 
 wiz_browser_text() {
@@ -871,6 +1085,8 @@ wiz_header() {
   echo "               扩展 $(wiz_extension_text) · 验证码 $(wiz_captcha_text)"
   echo "    其它     : 网页同步 $(wiz_web_text)"
   echo "               自动更新 $(wiz_update_text)"
+  echo "    代理/换IP: 有效代理 $(wiz_proxy_count) 个 · $(wiz_ip_rotate_text)"
+  echo "    守护     : $(wiz_guard_text)"
   echo "  ────────────────────────────────────────────────────"
 }
 
@@ -1443,13 +1659,387 @@ wiz_edit_account_limit() {
   sleep 1
 }
 
+
+# ---------------- v1.14.0 [11] 代理管理（参照账号管理：查看/添加/编辑/删除/清空/体检/设置） ----------------
+wiz_proxy_list() {
+  local out
+  if out=$(node core.js wadmin proxy-list-text 2>&1); then printf '%s\n' "$out"; else warn_msg "${out:-读取代理列表失败}"; fi
+}
+
+wiz_proxy_add() {
+  local url typ region name rpc timeout tls sni rot rotd json out
+  wiz_header
+  echo "    ---- 添加代理 ----"
+  echo "      支持 http:// https:// socks5:// socks5h://（可带 user:pass@ 凭据，界面不显示、不写日志）"
+  echo "      住宅/机房/移动代理均可用；实际钱包数按【有效代理数 × GAME_WALLETS_PER_PROXY】生成，"
+  echo "      每代理安全容量由 PROXY_CAPACITY_C 控制，延迟越低越优先，同地域可绑定对应 RPC。"
+  while true; do
+    read -r -s -p "    代理 URL (如 http://user:pass@host:port，输入不显示): " url || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    echo
+    url="${url// /}"
+    if [[ "$url" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]]+$ ]]; then break; fi
+    warn_msg "代理 URL 格式不支持(需包含 scheme://host:port)"
+  done
+  wiz_ask_str "代理类型 residential/datacenter/mobile/unknown" "unknown"; typ="${REPLY,,}"
+  case "$typ" in residential|datacenter|mobile) ;; *) typ="unknown" ;; esac
+  wiz_ask_str "地域标记(如 jp/us/hk，留空=自动)" ""; region="${REPLY,,}"; region="${region// /}"
+  wiz_ask_str "名称(仅展示用，可留空)" ""; name="$REPLY"
+  wiz_ask_str "绑定 RPC 节点 URL(逗号分隔，留空=按地域自动)" ""; rpc="$REPLY"
+  wiz_ask_str "单请求超时毫秒(留空=默认)" ""; timeout="$REPLY"
+  if [ -n "$timeout" ] && [[ ! "$timeout" =~ ^[0-9]{3,7}$ ]]; then warn_msg "超时毫秒无效，已忽略"; timeout=""; fi
+  wiz_ask_bool "跳过 TLS 证书校验?(一般选 n)" "0"; [ "$REPLY" = "1" ] && tls="1" || tls=""
+  wiz_ask_str "TLS SNI(可留空)" ""; sni="$REPLY"
+  echo "    同代理换 IP 接口: 住宅/移动代理常提供 http://.../rotate 链接，调用一次换一次出口 IP。"
+  echo "    （可选；不填也能在 IP 被封时自动切换其他代理。输入不显示）"
+  wiz_ask_secret "同代理换 IP URL"; rot="$REPLY"
+  wiz_ask_str "换 IP 后等待毫秒(留空=默认)" ""; rotd="$REPLY"
+  if [ -n "$rotd" ] && [[ ! "$rotd" =~ ^[0-9]{1,6}$ ]]; then warn_msg "等待毫秒无效，已忽略"; rotd=""; fi
+  json=$(P_URL="$url" P_TYPE="$typ" P_REGION="$region" P_NAME="$name" P_RPC="$rpc" P_TIMEOUT="$timeout" P_TLS="$tls" P_SNI="$sni" P_ROT="$rot" P_ROTD="$rotd" node -e '
+    const e=process.env, o={url:e.P_URL, type:e.P_TYPE||"unknown"};
+    if(e.P_REGION) o.region=e.P_REGION;
+    if(e.P_NAME) o.name=String(e.P_NAME).slice(0,40);
+    if(e.P_RPC) o.rpcNodes=String(e.P_RPC).split(",").map(s=>s.trim()).filter(Boolean);
+    if(e.P_TIMEOUT && Number.isFinite(Number(e.P_TIMEOUT))) o.timeoutMs=Math.floor(Number(e.P_TIMEOUT));
+    if(e.P_TLS==="1") o.tlsInsecure=true;
+    if(e.P_SNI) o.sni=e.P_SNI;
+    if(e.P_ROT) o.rotateUrl=e.P_ROT;
+    if(e.P_ROTD && Number.isFinite(Number(e.P_ROTD))) o.rotateDelayMs=Math.floor(Number(e.P_ROTD));
+    process.stdout.write(JSON.stringify(o));
+  ' 2>/dev/null)
+  if [ -z "$json" ]; then warn_msg "代理配置构造失败，未写入"; sleep 1; return; fi
+  if out=$(printf '%s' "$json" | node core.js wadmin proxy-add 2>&1); then
+    ok_msg "${out:-已添加代理}"
+  else
+    warn_msg "添加失败: ${out:-未知错误}"
+  fi
+  sleep 1
+}
+
+wiz_proxy_edit() {
+  local idx ch val field out
+  wiz_header
+  echo "    ---- 编辑代理 ----"
+  wiz_proxy_list
+  wiz_ask_str "要编辑的代理序号(留空取消)" ""; idx="${REPLY// /}"
+  [ -n "$idx" ] || { echo "    已取消"; sleep 1; return; }
+  if [[ ! "$idx" =~ ^[1-9][0-9]*$ ]]; then warn_msg "序号无效"; sleep 1; return; fi
+  echo "      [1] 类型 type (residential/datacenter/mobile/unknown)"
+  echo "      [2] 地域 region (如 jp/us/hk；- 清除)"
+  echo "      [3] 名称 name (- 清除)"
+  echo "      [4] 同代理换 IP URL rotateUrl (留空保持；- 清除；输入不显示)"
+  echo "      [5] 换 IP 后等待毫秒 rotateDelayMs (- 清除)"
+  echo "      [6] 超时毫秒 timeoutMs (- 清除)"
+  echo "      [7] 绑定 RPC 节点 rpcNodes (逗号分隔；- 清除)"
+  echo "      [8] 跳过 TLS 证书校验 tlsInsecure (true/false)"
+  echo "      [9] TLS SNI (- 清除)"
+  echo "      [0] 取消"
+  read -r -p "    请选择要修改的字段: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$ch" in
+    1) field="type"; wiz_ask_str "代理类型" "unknown"; val="$REPLY" ;;
+    2) field="region"; wiz_ask_str "地域(留空或 - = 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    3) field="name"; wiz_ask_str "名称(留空或 - = 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    4) field="rotateUrl"
+       read -r -s -p "    新 rotateUrl (输入不显示；留空=保持；输入 - =清除): " val || { echo; die "输入已结束(EOF)，配置向导退出"; }
+       echo ""
+       if [ "$val" = "-" ]; then val=""; elif [ -z "$val" ]; then echo "    已保持原值"; sleep 1; return; fi ;;
+    5) field="rotateDelayMs"; wiz_ask_str "换 IP 后等待毫秒(- 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    6) field="timeoutMs"; wiz_ask_str "超时毫秒(- 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    7) field="rpcNodes"; wiz_ask_str "RPC 节点 URL(逗号分隔；- 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    8) field="tlsInsecure"; wiz_ask_bool "跳过 TLS 证书校验?" "0"; [ "$REPLY" = "1" ] && val="true" || val="false" ;;
+    9) field="sni"; wiz_ask_str "TLS SNI(留空或 - = 清除)" ""; val="$REPLY"; [ "$val" = "-" ] && val="" ;;
+    0|"") return ;;
+    *) warn_msg "无效选择"; sleep 1; return ;;
+  esac
+  if out=$(node core.js wadmin proxy-edit "$idx" "$field" "$val" 2>&1); then ok_msg "$out"; else warn_msg "修改失败: ${out:-未知错误}"; fi
+  sleep 1
+}
+
+wiz_proxy_delete() {
+  local idx out a
+  wiz_header
+  echo "    ---- 删除代理 ----"
+  wiz_proxy_list
+  wiz_ask_str "要删除的代理序号(留空取消)" ""; idx="${REPLY// /}"
+  [ -n "$idx" ] || { echo "    已取消"; sleep 1; return; }
+  wiz_ask_bool "确认删除第 ${idx} 个代理? 不可恢复" "0"
+  [ "$REPLY" = "1" ] || { echo "    已取消"; sleep 1; return; }
+  if out=$(node core.js wadmin proxy-del "$idx" 2>&1); then ok_msg "已删除代理: ${out:-第 $idx 个}"; else warn_msg "删除失败: ${out:-未知错误}"; fi
+  sleep 1
+}
+
+wiz_proxy_clear() {
+  local out
+  wiz_header
+  echo "    ---- 清空代理池 ----"
+  wiz_ask_bool "确认清空全部代理? 不可恢复(清空后为直连单出口)" "0"
+  if [ "$REPLY" != "1" ]; then echo "    已取消"; sleep 1; return; fi
+  if out=$(node core.js wadmin proxy-clear 2>&1); then ok_msg "${out:-已清空代理池}"; else warn_msg "清空失败: ${out:-未知错误}"; fi
+  sleep 1
+}
+
+wiz_proxy_test() {
+  local rc
+  wiz_header
+  echo "    ---- 代理体检与出口 IP ----"
+  echo "      逐代理测试 HTTPS 隧道连通、延迟与出口 IP（用于速度优先排序；不打印凭据/换IP地址）。"
+  echo ""
+  node core.js proxy-test; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "有代理不通或全部不可用(退出码 $rc)，请检查代理 URL/网络/超时设置"; else ok_msg "代理体检完成"; fi
+  wiz_pause
+}
+
+wiz_edit_proxy_pool_settings() {
+  local v
+  wiz_header
+  echo "    ---- 代理池与调度设置 ----"
+  echo "      钱包数量 = 有效代理数 × 每代理钱包数(默认1)，储备钱包另计；延迟越低越优先调度，"
+  echo "      同地域可绑定对应 RPC，达到容量后按策略排队/拒绝，避免把单代理打爆或触发风控。"
+  echo "      [1] 每代理容量 C · [2] 容量时间窗 · [3] 普通冷却 · [4] 封禁冷却"
+  echo "      [5] 严格模式 · [6] 回退直连 · [7] 健康检查 · [8] 健康超时"
+  echo "      [9] 封禁归因 · [10] 最少钱包数归因 · [11] 钱包切换代理数 · [12] 归因窗口"
+  echo "      [13] 绑定记录文件 · [14] 容量策略 · [15] 容量风险确认"
+  echo "      （回车逐项修改；每项都有提示。修改后 [0] 返回代理管理）"
+  wiz_ask_int "每代理安全容量 C (1~100，每个时间窗最多同时承载几个钱包)" "$WIZ_PROXY_CAPACITY_C" 1 100; WIZ_PROXY_CAPACITY_C="$REPLY"
+  wiz_ask_int "容量统计时间窗毫秒 (1000~86400000，默认600000=10分钟)" "$WIZ_PROXY_WINDOW_MS" 1000 86400000; WIZ_PROXY_WINDOW_MS="$REPLY"
+  wiz_ask_int "普通冷却毫秒 (0~86400000，默认300000=5分钟)" "$WIZ_PROXY_COOLDOWN_MS" 0 86400000; WIZ_PROXY_COOLDOWN_MS="$REPLY"
+  wiz_ask_int "代理被封冷却毫秒 (1000~86400000，默认3600000=1小时)" "$WIZ_PROXY_BAN_COOLDOWN_MS" 1000 86400000; WIZ_PROXY_BAN_COOLDOWN_MS="$REPLY"
+  echo "      严格模式: 开=没有可用代理时停止/等待，绝不回退直连；关=允许按下面规则处理(默认关)。"
+  wiz_ask_bool "开启严格代理模式(严禁直连)?" "$WIZ_PROXY_STRICT"; WIZ_PROXY_STRICT="$REPLY"
+  echo "      回退直连: 开=代理全部不可用时退回本机直连(会暴露真实 IP，默认关，建议保持关)。"
+  wiz_ask_bool "允许代理全部不可用时回退直连?(不建议)" "$WIZ_PROXY_FALLBACK_DIRECT"; WIZ_PROXY_FALLBACK_DIRECT="$REPLY"
+  echo "      健康检查: 定期探测代理连通与延迟，用于速度优先调度(默认开)。"
+  wiz_ask_bool "开启代理健康检查?" "$WIZ_PROXY_HEALTHCHECK"; WIZ_PROXY_HEALTHCHECK="$REPLY"
+  wiz_ask_int "代理健康检查超时毫秒 (500~60000)" "$WIZ_PROXY_HEALTH_TIMEOUT_MS" 500 60000; WIZ_PROXY_HEALTH_TIMEOUT_MS="$REPLY"
+  echo "      封禁归因: 多钱包共用同一代理时，若达到阈值则整段代理进入封禁冷却(默认开)。"
+  wiz_ask_bool "开启 IP/代理封禁归因?" "$WIZ_PROXY_ATTRIBUTION"; WIZ_PROXY_ATTRIBUTION="$REPLY"
+  wiz_ask_int "同一代理至少几个钱包异常才判代理被封 (2~100)" "$WIZ_PROXY_BAN_MIN_WALLETS" 2 100; WIZ_PROXY_BAN_MIN_WALLETS="$REPLY"
+  wiz_ask_int "同一钱包在几个代理异常才判钱包被封 (2~100)" "$WIZ_PROXY_WALLET_BAN_PROXIES" 2 100; WIZ_PROXY_WALLET_BAN_PROXIES="$REPLY"
+  wiz_ask_int "封禁归因统计窗口毫秒 (1000~86400000)" "$WIZ_PROXY_ATTRIBUTION_WINDOW_MS" 1000 86400000; WIZ_PROXY_ATTRIBUTION_WINDOW_MS="$REPLY"
+  wiz_ask_str "代理绑定记录文件(相对脚本目录，默认 proxy-bindings.json)" "$WIZ_PROXY_BINDINGS_FILE"; v="${REPLY// /}"; case "$v" in ""|*..*|/*|*\\*) warn_msg "文件名无效，保持原值";; *) WIZ_PROXY_BINDINGS_FILE="$v";; esac
+  echo "      容量策略: warn=只告警继续(默认) / throttle=放慢排队 / block=拒绝新绑定。"
+  read -r -p "    容量策略 [1=warn 2=throttle 3=block，回车保持]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$v" in 1|warn) WIZ_CAPACITY_POLICY="warn" ;; 2|throttle) WIZ_CAPACITY_POLICY="throttle" ;; 3|block|4) WIZ_CAPACITY_POLICY="block" ;; "") ;; *) warn_msg "无效选择，保持原值" ;; esac
+  echo "      容量风险确认: 设为开表示你已了解每代理容量上限与平台风控限制。"
+  wiz_ask_bool "确认已了解容量/风控风险?" "$WIZ_CAPACITY_ACK"; WIZ_CAPACITY_ACK="$REPLY"
+  ok_msg "代理池设置已更新(尚未保存)"; sleep 1
+}
+
+wiz_edit_ip_rotate() {
+  local v
+  wiz_header
+  echo "    ---- 换 IP 设置（IP 被封立即换） ----"
+  echo "      检测到 IP/出口被封(HTTP 403/429/451 或出口 IP 变化)时立即换 IP："
+  echo "      1) 同代理换 IP: 调用代理的 rotateUrl；2) 切换到其他可用代理；3) 执行 VPN 重拨命令；"
+  echo "      4) 都不可用则停用该出口并提示。钱包被封同样会触发换 IP/切换出口。"
+  echo "      [1] 启用换IP · [2] 换IP模式 · [3] 出口IP检测URL · [4] 检测/换IP超时"
+  echo "      [5] 换IP后等待 · [6] 最小换IP间隔 · [7] 最大尝试次数 · [8] 换后校验出口变化"
+  echo "      [9] VPN重拨命令 · [10] VPN命令超时"
+  wiz_ask_bool "开启自动换 IP?" "$WIZ_IP_ROTATE_ENABLED"; WIZ_IP_ROTATE_ENABLED="$REPLY"
+  echo "      模式: 1 auto=自动按 同代理换IP→切换代理→VPN 顺序 / 2 same=只用同代理换IP / 3 switch=只切换其他代理 / 4 vpn=只执行 VPN 命令"
+  read -r -p "    换 IP 模式 [1/2/3/4，回车保持]: " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  case "$v" in 1|auto) WIZ_IP_ROTATE_MODE="auto" ;; 2|same) WIZ_IP_ROTATE_MODE="same" ;; 3|switch) WIZ_IP_ROTATE_MODE="switch" ;; 4|vpn) WIZ_IP_ROTATE_MODE="vpn" ;; "") ;; *) warn_msg "无效选择，保持原值" ;; esac
+  wiz_ask_str "出口 IP 检测 URL" "$WIZ_IP_ROTATE_CHECK_URL"; v="$REPLY"; if [[ "$v" =~ ^https?:// ]]; then WIZ_IP_ROTATE_CHECK_URL="$v"; else warn_msg "URL 需以 http:// 或 https:// 开头，保持原值"; fi
+  wiz_ask_int "IP 检测/换 IP 超时毫秒 (500~60000)" "$WIZ_IP_ROTATE_TIMEOUT_MS" 500 60000; WIZ_IP_ROTATE_TIMEOUT_MS="$REPLY"
+  wiz_ask_int "换 IP 后等待毫秒 (0~60000)" "$WIZ_IP_ROTATE_DELAY_MS" 0 60000; WIZ_IP_ROTATE_DELAY_MS="$REPLY"
+  wiz_ask_int "两次换 IP 最小间隔毫秒 (0~3600000)" "$WIZ_IP_ROTATE_MIN_INTERVAL_MS" 0 3600000; WIZ_IP_ROTATE_MIN_INTERVAL_MS="$REPLY"
+  wiz_ask_int "单次封禁最大换 IP 尝试次数 (1~10)" "$WIZ_IP_ROTATE_MAX_ATTEMPTS" 1 10; WIZ_IP_ROTATE_MAX_ATTEMPTS="$REPLY"
+  wiz_ask_bool "换 IP 后校验出口 IP 确实变化(推荐开)?" "$WIZ_IP_ROTATE_VERIFY"; WIZ_IP_ROTATE_VERIFY="$REPLY"
+  echo "      VPN 重拨命令: 例如路由器/系统 VPN 的断开重连命令；留空=未配置。当前: $(wiz_vpn_text)"
+  echo "      命令可能含密码，输入不显示；留空=保持，输入 - =清除。"
+  read -r -s -p "    VPN 重拨命令 (输入不显示): " v || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  echo ""
+  if [ "$v" = "-" ]; then WIZ_VPN_ROTATE_COMMAND=""; elif [ -n "$v" ]; then WIZ_VPN_ROTATE_COMMAND="$v"; fi
+  wiz_ask_int "VPN 重拨命令超时毫秒 (1000~600000)" "$WIZ_VPN_ROTATE_TIMEOUT_MS" 1000 600000; WIZ_VPN_ROTATE_TIMEOUT_MS="$REPLY"
+  ok_msg "换 IP 设置已更新(尚未保存)"; sleep 1
+}
+
+wiz_edit_rpc_region_map() {
+  local v norm
+  wiz_header
+  echo "    ---- RPC 地域映射（RPC 与代理配合提速） ----"
+  echo "      把离代理地域近的 RPC 节点标上地域，调度时同地域代理优先走对应 RPC，降低延迟。"
+  echo "      格式: URL=region，多个用英文逗号分隔；例: https://bsc-dataseed.binance.org=jp,https://rpc.ankr.com/bsc=us"
+  echo "      当前: $(wiz_rpc_map_text)"
+  echo "      留空=保持不变；输入 - =清空映射（所有 RPC 按实测延迟自动排序）。"
+  wiz_ask_str "RPC 地域映射" ""; v="$REPLY"
+  [ -n "$v" ] || { echo "    已保持"; sleep 1; return; }
+  if [ "$v" = "-" ]; then WIZ_RPC_REGION_MAP="{}"; ok_msg "已清空 RPC 地域映射(尚未保存)"; sleep 1; return; fi
+  norm=$(RPC_RAW="$v" node -e '
+    const raw=String(process.env.RPC_RAW||"").trim(), out={};
+    for (const part of raw.split(",")) {
+      const s=part.trim(); if(!s) continue;
+      const i=s.indexOf("="); if(i<=0) process.exit(2);
+      const u=s.slice(0,i).trim(), r=s.slice(i+1).trim().toLowerCase();
+      if(!/^https?:\/\/\S+/i.test(u) || !/^[a-z0-9_-]{1,20}$/.test(r)) process.exit(2);
+      out[u]=r;
+    }
+    if(!Object.keys(out).length) process.exit(2);
+    process.stdout.write(JSON.stringify(out));
+  ' 2>/dev/null) || { warn_msg "格式错误：每个条目需为 http(s)://RPC=region，用英文逗号分隔"; sleep 1; return; }
+  WIZ_RPC_REGION_MAP="$norm"; ok_msg "已更新 RPC 地域映射(尚未保存)"; sleep 1
+}
+
+wiz_menu_proxy() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 代理管理 ----"
+    echo "      有效代理: $(wiz_proxy_count) 个 · 换IP: $(wiz_ip_rotate_text)"
+    echo "      [1] 查看代理列表     显示类型/地域/绑定RPC/同代理换IP/超时（凭据隐藏）"
+    echo "      [2] 添加代理         引导填写 URL、类型、地域、RPC、换IP接口等"
+    echo "      [3] 编辑代理         按序号修改单个代理字段"
+    echo "      [4] 删除代理         按序号删除"
+    echo "      [5] 清空代理池"
+    echo "      [6] 代理体检与出口IP 测试连通/延迟/出口IP，结果用于速度优先调度"
+    echo "      [7] 代理池设置       $(wiz_proxy_pool_settings_text)"
+    echo "      [8] 换 IP 设置       $(wiz_ip_rotate_text)"
+    echo "      [9] RPC 地域映射     $(wiz_rpc_map_text)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_header; echo "    ---- 代理列表 ----"; wiz_proxy_list; wiz_pause ;;
+      2) wiz_proxy_add ;;
+      3) wiz_proxy_edit ;;
+      4) wiz_proxy_delete ;;
+      5) wiz_proxy_clear ;;
+      6) wiz_proxy_test ;;
+      7) wiz_edit_proxy_pool_settings ;;
+      8) wiz_edit_ip_rotate ;;
+      9) wiz_edit_rpc_region_map ;;
+      0) return ;;
+    esac
+  done
+}
+
+# ---------------- v1.14.0 [12] 矿机与钱包守护 ----------------
+wiz_edit_guard_settings() {
+  wiz_header
+  echo "    ---- 矿机与钱包守护设置 ----"
+  echo "      储备钱包: 自动生成并保持固定数量(默认1000)，暂不调用、不注资；在岗钱包被封/删除时按需启用并补足。"
+  echo "      每日限制: 达到官方每日限制(不仅是封号)也标记该钱包一天，次日 UTC+8 自动取消。"
+  echo "      安全删除: 仅删除【链上确认无矿机、无任何币、已无法参加游戏】的生成钱包；列表/储备/列表资金账户永不删除。"
+  echo "      隔日补转出: 当天未转出的钱包次日空闲时补转出，与转入互斥，避免转入后又立刻被转走。"
+  wiz_ask_bool "达到官方每日限制时标记钱包(次日自动取消)?" "$WIZ_WALLET_DAILY_LIMIT_MARK"; WIZ_WALLET_DAILY_LIMIT_MARK="$REPLY"
+  wiz_ask_int "每日限制标记最长有效毫秒 (0=到当天 UTC+8 24:00；最大86400000)" "$WIZ_WALLET_DAILY_LIMIT_TTL_MS" 0 86400000; WIZ_WALLET_DAILY_LIMIT_TTL_MS="$REPLY"
+  wiz_ask_int "储备钱包数量 (0~5000，默认1000；只储备不调用)" "$WIZ_WALLET_RESERVE_COUNT" 0 5000; WIZ_WALLET_RESERVE_COUNT="$REPLY"
+  wiz_ask_bool "储备被消耗后自动补足保持稳定?" "$WIZ_WALLET_RESERVE_REFILL"; WIZ_WALLET_RESERVE_REFILL="$REPLY"
+  wiz_ask_bool "自动安全清理不可用钱包?" "$WIZ_WALLET_AUTO_DELETE"; WIZ_WALLET_AUTO_DELETE="$REPLY"
+  wiz_ask_int "安全清理周期毫秒 (5000~86400000)" "$WIZ_WALLET_CLEANUP_MS" 5000 86400000; WIZ_WALLET_CLEANUP_MS="$REPLY"
+  wiz_ask_int "启动后首次安全清理延迟毫秒 (0~86400000)" "$WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS" 0 86400000; WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="$REPLY"
+  wiz_ask_bool "隔日未转出在空闲时自动补转出?" "$WIZ_SWEEP_IDLE_RETRY"; WIZ_SWEEP_IDLE_RETRY="$REPLY"
+  wiz_ask_int "补转出重试间隔毫秒 (1000~3600000)" "$WIZ_SWEEP_RETRY_MS" 1000 3600000; WIZ_SWEEP_RETRY_MS="$REPLY"
+  wiz_ask_int "转入/转出互斥等待超时毫秒 (5000~3600000)" "$WIZ_TRANSFER_BUSY_TIMEOUT_MS" 5000 3600000; WIZ_TRANSFER_BUSY_TIMEOUT_MS="$REPLY"
+  wiz_ask_bool "开启矿机扫描与保护(子母币矿机都扫描，保护期内严禁删号)?" "$WIZ_MINER_TRACK"; WIZ_MINER_TRACK="$REPLY"
+  wiz_ask_int "自动矿机扫描间隔毫秒 (10000~86400000)" "$WIZ_MINER_SCAN_MS" 10000 86400000; WIZ_MINER_SCAN_MS="$REPLY"
+  wiz_ask_int "矿机扫描并发数 (1~32)" "$WIZ_MINER_SCAN_CONCURRENCY" 1 32; WIZ_MINER_SCAN_CONCURRENCY="$REPLY"
+  wiz_ask_int "矿机释放保护天数 (1~365，默认100)" "$WIZ_MINER_RELEASE_DAYS" 1 365; WIZ_MINER_RELEASE_DAYS="$REPLY"
+  wiz_ask_int "撤仓最小成交滑点容忍 bps (0~5000，默认200=2%)" "$WIZ_MINER_WITHDRAW_SLIPPAGE_BPS" 0 5000; WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="$REPLY"
+  ok_msg "矿机与钱包守护设置已更新(尚未保存)"; sleep 1
+}
+
+wiz_miners_scan() {
+  local rc
+  wiz_header
+  echo "    ---- 扫描全部游戏钱包矿机 ----"
+  echo "      同时检查 V9 母币与 FStar 子币的矿机仓位/游戏锁仓/旧版矿机，并写入保护期(结束前严禁删除)。"
+  echo ""
+  node core.js miners scan; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "矿机扫描失败(退出码 $rc)"; else ok_msg "矿机扫描完成"; fi
+  wiz_pause
+}
+
+wiz_miners_select() {
+  local action="$1" sel dry out rc
+  local -a cmd
+  wiz_header
+  if [ "$action" = "withdraw" ]; then
+    echo "    ---- 选择账号提前撤仓 ----"
+    echo "      提前撤回所选游戏钱包的矿机仓位（V9/FStar 母币子币矿机/游戏锁仓/旧版矿机）。"
+    echo "      撤仓后链上仓位关闭；在矿机释放期结束前该账号仍受保护、严禁删除。"
+    echo "      列表账号/资金账户只出资、不参与，不会出现在可选列表里。"
+  else
+    echo "    ---- 选择账号转出 ----"
+    echo "      将所选游戏钱包的可用资产转回各自的列表账户(先代币后 BNB，预留 gas)。"
+    echo "      转出规则与每日归集一致，且与转入互斥；列表/资金账户永不被转出。"
+  fi
+  echo "      可多选（如 1,3）、全选（all）或留空取消。"
+  echo ""
+  node core.js miners list || { warn_msg "读取账号列表失败"; sleep 2; return; }
+  echo ""
+  read -r -p "    请选择账号编号 (如 1,3 或 all；留空取消): " sel || { echo; die "输入已结束(EOF)，配置向导退出"; }
+  sel="${sel// /}"
+  [ -n "$sel" ] || { echo "    已取消"; sleep 1; return; }
+  if [[ ! "$sel" =~ ^(all|\*|[0-9]+(,[0-9]+)*)$ ]]; then warn_msg "选择格式无效(例: 1,3 或 all)"; sleep 1; return; fi
+  cmd=(node core.js miners "$action" --select "$sel")
+  if [ "$action" = "withdraw" ]; then
+    wiz_ask_bool "只演练不发送交易(dry-run)?" "0"
+    [ "$REPLY" = "1" ] && cmd+=("--dry-run") && dry="1" || dry="0"
+    if [ "$dry" = "1" ]; then
+      wiz_ask_bool "确认执行撤仓演练(不发交易)?" "1"
+    else
+      wiz_ask_bool "确认对所选账号真实发送提前撤仓交易? 不可撤销" "0"
+    fi
+  else
+    wiz_ask_bool "确认对所选账号执行转出交易? 请先确认没有正在进行的转入" "0"
+  fi
+  [ "$REPLY" = "1" ] || { echo "    已取消"; sleep 1; return; }
+  echo "    正在执行，请稍候..."
+  out=$("${cmd[@]}" 2>&1); rc=$?
+  [ -n "$out" ] && printf '%s\n' "$out"
+  if [ "$rc" -ne 0 ]; then warn_msg "执行未完全成功(退出码 $rc)，请查看上方日志"; else ok_msg "执行完成"; fi
+  wiz_pause
+}
+
+wiz_cleanup_wallets() {
+  local rc
+  wiz_header
+  echo "    ---- 安全清理不可用生成钱包 ----"
+  echo "      每个钱包删除前都会链上核实: 无任何矿机仓位(子母币+旧矿机/游戏锁仓)、无任何代币/BNB 余额、"
+  echo "      且已无法参加游戏(隔离/受限/失效)；列表资金账户、储备账号、矿机保护期内账号永不删除。"
+  echo "      写入日志 alerts.jsonl 留痕。先执行预览(--dry-run)，不会删除任何账号。"
+  echo ""
+  node core.js cleanup --dry-run; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "预览失败(退出码 $rc)"; wiz_pause; return; fi
+  wiz_ask_bool "确认执行真实安全清理?(只删除链上核实通过的不可用钱包)" "0"
+  if [ "$REPLY" != "1" ]; then echo "    已取消（未删除任何账号）"; sleep 1; return; fi
+  echo "    正在执行安全清理..."
+  node core.js cleanup; rc=$?
+  if [ "$rc" -ne 0 ]; then warn_msg "安全清理未完全成功(退出码 $rc)，请查看上方日志"; else ok_msg "安全清理完成"; fi
+  wiz_pause
+}
+
+wiz_menu_miners() {
+  local ch
+  while true; do
+    wiz_header
+    echo "    ---- 矿机与钱包守护 ----"
+    echo "      当前: $(wiz_guard_text)"
+    echo "      说明: 游戏钱包入场；子母币矿机都会扫描，有矿机/保护期内账号严禁删除；可提前撤仓或按账号转出。"
+    echo "      [1] 扫描全部游戏钱包矿机   (V9 母币 + FStar 子币，写入保护期)"
+    echo "      [2] 选择账号提前撤仓       (可多选/全选，可选择先演练)"
+    echo "      [3] 选择账号转出资金       (转回列表账户；与转入互斥)"
+    echo "      [4] 安全清理不可用生成钱包 (先预览；链上无矿机/无币/不可参加才删)"
+    echo "      [5] 矿机与钱包守护设置     (储备/每日限制/安全删除/补转出/矿机保护)"
+    echo "      [0] 返回"
+    read -r -p "    请选择: " ch || { echo; die "输入已结束(EOF)，配置向导退出"; }
+    case "$ch" in
+      1) wiz_miners_scan ;;
+      2) wiz_miners_select withdraw ;;
+      3) wiz_miners_select sweep ;;
+      4) wiz_cleanup_wallets ;;
+      5) wiz_edit_guard_settings ;;
+      0) return ;;
+    esac
+  done
+}
+
 wiz_defaults() {
   local a
   wiz_header
   read -r -p "    恢复全部设置为默认值? (账号与 Token 不受影响) (y/N): " a || { echo; die "输入已结束(EOF)，配置向导退出"; }
   case "$a" in
     [Yy]*)
-      WIZ_ROOMS="0,1,2,3"; WIZ_MIN="30"; WIZ_MAX="60"; WIZ_DELAY="0"
+      WIZ_ROOMS="0,1,2,3"; WIZ_MIN="0"; WIZ_MAX="220"; WIZ_DELAY="0"
       WIZ_GAS_MODE="fixed"; WIZ_GAS_FIXED="0.05"; WIZ_GAS_MAX="10"; WIZ_GAS_MULT="1.25"
       WIZ_CLAIM="20"; WIZ_BNB="0.005"
       WIZ_MINER="0"; WIZ_MINER_USD="100"; WIZ_MINER_MODE="old"; WIZ_CLAIM_WIN="1"
@@ -1466,6 +2056,17 @@ wiz_defaults() {
       WIZ_CAPTCHA_AUTO="1"; WIZ_CAPTCHA_MAX_ATTEMPTS="3"; WIZ_CAPTCHA_PAUSE_MS="300000"
       WIZ_FSTAR_ENABLED="1"; WIZ_FSTAR_ROOMS="0,1,2"
       WIZ_GAME_URL=""; WIZ_SITE_DISCOVERY="1"
+      WIZ_PROXY_CAPACITY_C="6"; WIZ_PROXY_WINDOW_MS="600000"; WIZ_PROXY_COOLDOWN_MS="300000"; WIZ_PROXY_BAN_COOLDOWN_MS="3600000"
+      WIZ_PROXY_STRICT="0"; WIZ_PROXY_FALLBACK_DIRECT="0"; WIZ_PROXY_HEALTHCHECK="1"; WIZ_PROXY_HEALTH_TIMEOUT_MS="8000"
+      WIZ_PROXY_ATTRIBUTION="1"; WIZ_PROXY_BAN_MIN_WALLETS="2"; WIZ_PROXY_WALLET_BAN_PROXIES="2"; WIZ_PROXY_ATTRIBUTION_WINDOW_MS="900000"
+      WIZ_PROXY_BINDINGS_FILE="proxy-bindings.json"; WIZ_CAPACITY_POLICY="warn"; WIZ_CAPACITY_ACK="0"; WIZ_RPC_REGION_MAP="{}"
+      WIZ_IP_ROTATE_ENABLED="1"; WIZ_IP_ROTATE_MODE="auto"; WIZ_IP_ROTATE_CHECK_URL="https://api.ipify.org?format=json"
+      WIZ_IP_ROTATE_TIMEOUT_MS="8000"; WIZ_IP_ROTATE_DELAY_MS="1500"; WIZ_IP_ROTATE_MIN_INTERVAL_MS="30000"; WIZ_IP_ROTATE_MAX_ATTEMPTS="2"; WIZ_IP_ROTATE_VERIFY="1"
+      WIZ_VPN_ROTATE_COMMAND=""; WIZ_VPN_ROTATE_TIMEOUT_MS="30000"
+      WIZ_WALLET_DAILY_LIMIT_MARK="1"; WIZ_WALLET_DAILY_LIMIT_TTL_MS="0"; WIZ_WALLET_RESERVE_COUNT="1000"; WIZ_WALLET_RESERVE_REFILL="1"
+      WIZ_WALLET_AUTO_DELETE="1"; WIZ_WALLET_CLEANUP_MS="600000"; WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="60000"
+      WIZ_SWEEP_IDLE_RETRY="1"; WIZ_SWEEP_RETRY_MS="60000"; WIZ_TRANSFER_BUSY_TIMEOUT_MS="120000"
+      WIZ_MINER_TRACK="1"; WIZ_MINER_SCAN_MS="900000"; WIZ_MINER_SCAN_CONCURRENCY="4"; WIZ_MINER_RELEASE_DAYS="100"; WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="200"
       WIZ_TOKEN_ACTION="keep"; WIZ_UPDATE_TOKEN=""
       ok_msg "已恢复默认(尚未保存)" ;;
     *) echo "    已取消" ;;
@@ -1501,6 +2102,26 @@ wiz_commit() {
   WIZ_CAPTCHA_AUTO="$WIZ_CAPTCHA_AUTO" WIZ_CAPTCHA_MAX_ATTEMPTS="$WIZ_CAPTCHA_MAX_ATTEMPTS" WIZ_CAPTCHA_PAUSE_MS="$WIZ_CAPTCHA_PAUSE_MS" \
   WIZ_FSTAR_ENABLED="$WIZ_FSTAR_ENABLED" WIZ_FSTAR_ROOMS="$WIZ_FSTAR_ROOMS" \
   WIZ_GAME_URL="$WIZ_GAME_URL" WIZ_SITE_DISCOVERY="$WIZ_SITE_DISCOVERY" \
+  WIZ_PROXY_CAPACITY_C="$WIZ_PROXY_CAPACITY_C" WIZ_PROXY_WINDOW_MS="$WIZ_PROXY_WINDOW_MS" \
+  WIZ_PROXY_COOLDOWN_MS="$WIZ_PROXY_COOLDOWN_MS" WIZ_PROXY_BAN_COOLDOWN_MS="$WIZ_PROXY_BAN_COOLDOWN_MS" \
+  WIZ_PROXY_STRICT="$WIZ_PROXY_STRICT" WIZ_PROXY_FALLBACK_DIRECT="$WIZ_PROXY_FALLBACK_DIRECT" \
+  WIZ_PROXY_HEALTHCHECK="$WIZ_PROXY_HEALTHCHECK" WIZ_PROXY_HEALTH_TIMEOUT_MS="$WIZ_PROXY_HEALTH_TIMEOUT_MS" \
+  WIZ_PROXY_ATTRIBUTION="$WIZ_PROXY_ATTRIBUTION" WIZ_PROXY_BAN_MIN_WALLETS="$WIZ_PROXY_BAN_MIN_WALLETS" \
+  WIZ_PROXY_WALLET_BAN_PROXIES="$WIZ_PROXY_WALLET_BAN_PROXIES" WIZ_PROXY_ATTRIBUTION_WINDOW_MS="$WIZ_PROXY_ATTRIBUTION_WINDOW_MS" \
+  WIZ_PROXY_BINDINGS_FILE="$WIZ_PROXY_BINDINGS_FILE" WIZ_CAPACITY_POLICY="$WIZ_CAPACITY_POLICY" WIZ_CAPACITY_ACK="$WIZ_CAPACITY_ACK" \
+  WIZ_RPC_REGION_MAP="$WIZ_RPC_REGION_MAP" \
+  WIZ_IP_ROTATE_ENABLED="$WIZ_IP_ROTATE_ENABLED" WIZ_IP_ROTATE_MODE="$WIZ_IP_ROTATE_MODE" \
+  WIZ_IP_ROTATE_CHECK_URL="$WIZ_IP_ROTATE_CHECK_URL" WIZ_IP_ROTATE_TIMEOUT_MS="$WIZ_IP_ROTATE_TIMEOUT_MS" \
+  WIZ_IP_ROTATE_DELAY_MS="$WIZ_IP_ROTATE_DELAY_MS" WIZ_IP_ROTATE_MIN_INTERVAL_MS="$WIZ_IP_ROTATE_MIN_INTERVAL_MS" \
+  WIZ_IP_ROTATE_MAX_ATTEMPTS="$WIZ_IP_ROTATE_MAX_ATTEMPTS" WIZ_IP_ROTATE_VERIFY="$WIZ_IP_ROTATE_VERIFY" \
+  WIZ_VPN_ROTATE_COMMAND="$WIZ_VPN_ROTATE_COMMAND" WIZ_VPN_ROTATE_TIMEOUT_MS="$WIZ_VPN_ROTATE_TIMEOUT_MS" \
+  WIZ_WALLET_DAILY_LIMIT_MARK="$WIZ_WALLET_DAILY_LIMIT_MARK" WIZ_WALLET_DAILY_LIMIT_TTL_MS="$WIZ_WALLET_DAILY_LIMIT_TTL_MS" \
+  WIZ_WALLET_RESERVE_COUNT="$WIZ_WALLET_RESERVE_COUNT" WIZ_WALLET_RESERVE_REFILL="$WIZ_WALLET_RESERVE_REFILL" \
+  WIZ_WALLET_AUTO_DELETE="$WIZ_WALLET_AUTO_DELETE" WIZ_WALLET_CLEANUP_MS="$WIZ_WALLET_CLEANUP_MS" \
+  WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS="$WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS" \
+  WIZ_SWEEP_IDLE_RETRY="$WIZ_SWEEP_IDLE_RETRY" WIZ_SWEEP_RETRY_MS="$WIZ_SWEEP_RETRY_MS" WIZ_TRANSFER_BUSY_TIMEOUT_MS="$WIZ_TRANSFER_BUSY_TIMEOUT_MS" \
+  WIZ_MINER_TRACK="$WIZ_MINER_TRACK" WIZ_MINER_SCAN_MS="$WIZ_MINER_SCAN_MS" WIZ_MINER_SCAN_CONCURRENCY="$WIZ_MINER_SCAN_CONCURRENCY" \
+  WIZ_MINER_RELEASE_DAYS="$WIZ_MINER_RELEASE_DAYS" WIZ_MINER_WITHDRAW_SLIPPAGE_BPS="$WIZ_MINER_WITHDRAW_SLIPPAGE_BPS" \
   node -e '
     const fs = require("fs");
     let c = {};
@@ -1594,6 +2215,54 @@ wiz_commit() {
     c.FSTAR_ENABLED = String(e.WIZ_FSTAR_ENABLED) === "1";
     c.FSTAR_ROOMS = String(e.WIZ_FSTAR_ROOMS || "0,1,2").split(",").map(s=>Number(s.trim())).filter(n=>Number.isInteger(n) && n>=0 && n<=5);
     delete c.FSTAR_QUEUE_ADDR; delete c.FSTAR_API_BASE; delete c.FSTAR_GAME_URL;
+    // v1.14.0: 代理池 / 换 IP / 钱包守护 / 矿机 / 每日限制标记(不触碰 PROXY_POOL 本身)
+    const boolEnv = k => String(e[k]) === "1";
+    c.PROXY_CAPACITY_C = wizInt(e.WIZ_PROXY_CAPACITY_C, 6, 1, 100);
+    c.PROXY_WINDOW_MS = wizInt(e.WIZ_PROXY_WINDOW_MS, 600000, 1000, 86400000);
+    c.PROXY_COOLDOWN_MS = wizInt(e.WIZ_PROXY_COOLDOWN_MS, 300000, 0, 86400000);
+    c.PROXY_BAN_COOLDOWN_MS = wizInt(e.WIZ_PROXY_BAN_COOLDOWN_MS, 3600000, 1000, 86400000);
+    c.PROXY_STRICT = boolEnv("WIZ_PROXY_STRICT");
+    c.PROXY_FALLBACK_DIRECT = boolEnv("WIZ_PROXY_FALLBACK_DIRECT");
+    c.PROXY_HEALTHCHECK = boolEnv("WIZ_PROXY_HEALTHCHECK");
+    c.PROXY_HEALTH_TIMEOUT_MS = wizInt(e.WIZ_PROXY_HEALTH_TIMEOUT_MS, 8000, 500, 60000);
+    c.PROXY_ATTRIBUTION = boolEnv("WIZ_PROXY_ATTRIBUTION");
+    c.PROXY_BAN_MIN_WALLETS = wizInt(e.WIZ_PROXY_BAN_MIN_WALLETS, 2, 2, 100);
+    c.PROXY_WALLET_BAN_PROXIES = wizInt(e.WIZ_PROXY_WALLET_BAN_PROXIES, 2, 2, 100);
+    c.PROXY_ATTRIBUTION_WINDOW_MS = wizInt(e.WIZ_PROXY_ATTRIBUTION_WINDOW_MS, 900000, 1000, 86400000);
+    c.PROXY_BINDINGS_FILE = String(e.WIZ_PROXY_BINDINGS_FILE || "").trim() || "proxy-bindings.json";
+    const capPolicy = ["warn","throttle","block"].indexOf(String(e.WIZ_CAPACITY_POLICY || "").toLowerCase()) >= 0 ? String(e.WIZ_CAPACITY_POLICY).toLowerCase() : "warn";
+    c.CAPACITY_POLICY = capPolicy;
+    c.CAPACITY_ACK = boolEnv("WIZ_CAPACITY_ACK");
+    try {
+      const m = JSON.parse(String(e.WIZ_RPC_REGION_MAP || "{}"));
+      c.RPC_REGION_MAP = (m && typeof m === "object" && !Array.isArray(m)) ? m : {};
+    } catch (x) { c.RPC_REGION_MAP = {}; }
+    c.IP_ROTATE_ENABLED = boolEnv("WIZ_IP_ROTATE_ENABLED");
+    const rotMode = ["auto","same","switch","vpn"].indexOf(String(e.WIZ_IP_ROTATE_MODE || "").toLowerCase()) >= 0 ? String(e.WIZ_IP_ROTATE_MODE).toLowerCase() : "auto";
+    c.IP_ROTATE_MODE = rotMode;
+    c.IP_ROTATE_CHECK_URL = String(e.WIZ_IP_ROTATE_CHECK_URL || "").trim() || "https://api.ipify.org?format=json";
+    c.IP_ROTATE_TIMEOUT_MS = wizInt(e.WIZ_IP_ROTATE_TIMEOUT_MS, 8000, 500, 60000);
+    c.IP_ROTATE_DELAY_MS = wizInt(e.WIZ_IP_ROTATE_DELAY_MS, 1500, 0, 60000);
+    c.IP_ROTATE_MIN_INTERVAL_MS = wizInt(e.WIZ_IP_ROTATE_MIN_INTERVAL_MS, 30000, 0, 3600000);
+    c.IP_ROTATE_MAX_ATTEMPTS = wizInt(e.WIZ_IP_ROTATE_MAX_ATTEMPTS, 2, 1, 10);
+    c.IP_ROTATE_VERIFY = boolEnv("WIZ_IP_ROTATE_VERIFY");
+    c.VPN_ROTATE_COMMAND = String(e.WIZ_VPN_ROTATE_COMMAND || "").trim();
+    c.VPN_ROTATE_TIMEOUT_MS = wizInt(e.WIZ_VPN_ROTATE_TIMEOUT_MS, 30000, 1000, 600000);
+    c.WALLET_DAILY_LIMIT_MARK = boolEnv("WIZ_WALLET_DAILY_LIMIT_MARK");
+    c.WALLET_DAILY_LIMIT_TTL_MS = wizInt(e.WIZ_WALLET_DAILY_LIMIT_TTL_MS, 0, 0, 86400000);
+    c.WALLET_RESERVE_COUNT = wizInt(e.WIZ_WALLET_RESERVE_COUNT, 1000, 0, 5000);
+    c.WALLET_RESERVE_REFILL = boolEnv("WIZ_WALLET_RESERVE_REFILL");
+    c.WALLET_AUTO_DELETE = boolEnv("WIZ_WALLET_AUTO_DELETE");
+    c.WALLET_CLEANUP_MS = wizInt(e.WIZ_WALLET_CLEANUP_MS, 600000, 5000, 86400000);
+    c.WALLET_CLEANUP_INITIAL_DELAY_MS = wizInt(e.WIZ_WALLET_CLEANUP_INITIAL_DELAY_MS, 60000, 0, 86400000);
+    c.SWEEP_IDLE_RETRY = boolEnv("WIZ_SWEEP_IDLE_RETRY");
+    c.SWEEP_RETRY_MS = wizInt(e.WIZ_SWEEP_RETRY_MS, 60000, 1000, 3600000);
+    c.TRANSFER_BUSY_TIMEOUT_MS = wizInt(e.WIZ_TRANSFER_BUSY_TIMEOUT_MS, 120000, 5000, 3600000);
+    c.MINER_TRACK = boolEnv("WIZ_MINER_TRACK");
+    c.MINER_SCAN_MS = wizInt(e.WIZ_MINER_SCAN_MS, 900000, 10000, 86400000);
+    c.MINER_SCAN_CONCURRENCY = wizInt(e.WIZ_MINER_SCAN_CONCURRENCY, 4, 1, 32);
+    c.MINER_RELEASE_DAYS = wizInt(e.WIZ_MINER_RELEASE_DAYS, 100, 1, 365);
+    c.MINER_WITHDRAW_SLIPPAGE_BPS = wizInt(e.WIZ_MINER_WITHDRAW_SLIPPAGE_BPS, 200, 0, 5000);
     // Token 不写明文: 保存后经 wadmin set-update-token 用 secret.key 加密为 UPDATE_TOKEN_ENC
     delete c.UPDATE_TOKEN;
     const tmp = "config.json.tmp";
@@ -1655,6 +2324,8 @@ wiz_menu() {
   echo "    [8] 恢复默认值"
   echo "    [9] 保存并退出"
   echo "    [10] 一键转回    新建游戏钱包 → 列表账户（立即执行归集: 先代币后 BNB，预留 gas）"
+  echo "    [11] 代理管理    代理池增删改查 / 体检与出口IP / 代理与换IP设置 / RPC地域映射"
+  echo "    [12] 矿机与钱包守护 矿机扫描·选号撤仓·转出 / 安全清理不可用钱包 / 储备与次日补转出设置"
   echo "    [0] 不保存退出"
   echo "  ────────────────────────────────────────────────────"
 }
@@ -1833,6 +2504,8 @@ wizard_main() {
       8) wiz_defaults ;;
       9) if wiz_commit; then return 0; fi ;;
       10) wiz_sweep_back ;;
+      11) wiz_menu_proxy ;;
+      12) wiz_menu_miners ;;
       0) echo ""; echo "  已退出，未做任何修改"; return 1 ;;
       *) ;;
     esac
@@ -1882,6 +2555,23 @@ fi
 
 if [ "$MODE" = "sweep" ]; then
   node core.js sweep
+  exit $?
+fi
+
+if [ "$MODE" = "cleanup" ]; then
+  # shellcheck disable=SC2086
+  node core.js cleanup $CLEANUP_ARGS
+  exit $?
+fi
+
+if [ "$MODE" = "miners" ]; then
+  # shellcheck disable=SC2086
+  node core.js miners $MINER_ARGS
+  exit $?
+fi
+
+if [ "$MODE" = "proxy-test" ]; then
+  node core.js proxy-test
   exit $?
 fi
 

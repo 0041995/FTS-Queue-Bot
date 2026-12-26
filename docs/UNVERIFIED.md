@@ -1,8 +1,22 @@
-# 未验证项 / 推断项清单（v1.13.0）
+# 未验证项 / 推断项清单（v1.14.0）
 
 最后更新：2026-12-26（Asia/Shanghai）。本表把「直接验证过」「只读静态核对」「推断」「未验证」分开，避免把没有执行过的能力当成事实。它适用于原仓库 FTS-Queue-Bot。
 
 > v1.12.0 的新增未验证项见下面「0. v1.12.0 新增未验证项」；v1.11.0 及更早的清单（V1–V10、#1–#36）保留在后面，仍然有效（与 v1.12.0 变化的部分以本节为准）。
+
+## 0. v1.14.0 新增未验证项（先看这里）
+
+最后更新：2026-12-26（Asia/Shanghai）。v1.14.0 的新功能全部在本地模拟链（`test/sim/mock-chain.js` 扩展了 V9 `PositionVault`/游戏锁仓、FStar `PositionVault`/`miningVault`、旧矿机/legacy lock、LP pair totalSupply、MockIpCheck、MockProxy rotate/IP 检查/延迟、MockPermitApi nginx403First）与单元测试/向导管道测试中验证；**没有在真实 BSC 主网发送任何撤仓/清理/换 IP 写交易，也没有使用真实代理/VPN 做真实换 IP**。以下内容属于推断/待验证。
+
+| 编号 | 项目 | 状态 | 已覆盖内容 | 真实环境建议 |
+|---|---|---|---|---|
+| V14-1 | 真实链上 `withdrawPosition` / `withdrawGameLP` 参数与最小成交额 | **推断/待验证** | S56 覆盖 V9/FStar PositionVault、gameLockV7、legacy 矿机的撤仓调用、min-out 计算与余额回收；ABI 来自官方合约/已入库 ABI | 用一个小额测试号先在 `--miners list`/`--miners scan` 核对仓位，再 `--miners withdraw --select N --dry-run` 后真实撤仓一笔；若合约参数变化，日志会显示 revert |
+| V14-2 | 真实 `PositionVault`/`FStar PositionVault`/旧矿机地址是否持续有效 | **推断/待验证** | 地址默认值全部来自 `config.example.json` 可改；S56 用 mock 验证扫描 | 若官方换合约，从官网 bundle/链上核对后改 `V9_POSITION_VAULT_ADDR`/`FSTAR_POSITION_VAULT_ADDR` 等配置 |
+| V14-3 | 真实代理 `rotateUrl`/VPN 重拨换 IP 行为 | **推断/待验证** | S57 用本地 mock 覆盖同代理 rotate（IP 变化/不变）、切换代理、直连+VPN 命令与出口 IP 校验；核心不打印 rotateUrl/VPN 命令 | 配置真实代理/VPN 后用 `--proxy-test` 核对延迟/出口 IP；先测 `IP_ROTATE_DELAY_MS`/`IP_ROTATE_VERIFY`；不同供应商 rotate 后 IP 生效时间不同 |
+| V14-4 | 官方每日限制错误码/文案覆盖 | **推断/待验证（部分真实观测）** | S53 覆盖 V9 `todayRounds`/`dailyLimit` 与 FStar `roundsRemainingToday=0`；匹配器包含 `daily round limit`、`daily limit`、`rounds remaining`、`limit reached`、`次数`、`每日` 等 | 真实触发一次每日限制后检查 `wallets.json` 的 `DAILY_LIMITED_SCOPE`/`DAILY_LIMITED_UNTIL` 与 `[每日限制]` 日志；如出现新文案可加入 `isDailyLimitMessage` |
+| V14-5 | 真实储备 1000 账号生成耗时与加密文件体积 | **推断/待验证** | S52 用小储备数验证生成、过滤、晋升、补足；纯本地随机钱包 | 启动前确认磁盘与 `wallets.json` 大小（1000 个加密条目远小于 1MB），首次生成在启动时执行一次 |
+| V14-6 | 真实安全删除的“已无法参加游戏”判定 | **推断/待验证** | S55 覆盖隔离/禁用/FStar 仓位/余额/矿机保护/链上重扫解除保护与 `alerts.jsonl`；删除前有链上再核实 | 先在真实环境运行 `node core.js cleanup --dry-run`，只删除预览明确列出的生成钱包 |
+| V14-7 | 真实链上 `CAN_DELETE` 依赖的代币余额查询覆盖 | **推断/待验证** | 清理检查跟踪的 USDT/FTS/FSTAR 与 BNB 余额；若还有其他未跟踪代币，脚本不会知道 | 对生成钱包保持只由脚本下发/回收 USDT/FTS/FSTAR/BNB；不要向其中转入其他代币 |
 
 ## 0. v1.13.0 新增未验证项（先看这里）
 

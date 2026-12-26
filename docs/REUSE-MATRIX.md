@@ -1,4 +1,4 @@
-# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.13.0（含 v1.11.0 基线）
+# 复用矩阵：原 FTS-Queue-Bot 模式 → v1.14.0（含 v1.11.0 基线）
 
 本文件回答一个问题：**v1.11.0 里哪些是原仓库 v1.8.6 已有的模式/代码，哪些是新增或改动的？** v1.11.0 是原仓库的原地升级（基于 v1.10.0），不是新项目：仍然是 `src/core.js` + 新增的 `src/v9.js`（V9 / FStar 入场、浏览器、验证码引擎，构建时内嵌）、`templates/`、`build/build.py`、`dist/` 的旧五个发行产物 + `SHA256SUMS.txt`，运行时仍是一个系统脚本。新增的 V9/FStar 模块是**原仓库的新增源码**，放在 `src/v9/` 并由 `build/build-v9.mjs` 打包成 `src/v9.js` 入库；不是另起一个 CLI、管理面板或仓库。
 
@@ -132,3 +132,19 @@ v1.11.0 仍然只改原仓库源码/模板/构建链/测试，没有新增仓库
 | 被封禁钱包标记不可进行游戏 + 资金转回列表账户 | `src/core.js`（`handleWalletBanVerdict` 调用 `sweepAllWallets({ trigger:'wallet-quarantined', only:[wallet], keepStatus:true })`；`sweepAllWallets` 新增 `only/keepStatus`，隔离记录保持 `STATUS=quarantined` + `QUARANTINE_SWEEP_AT`） | **新增** | 只标记不删除；资金先代币后 BNB 转回列表账户；失败后续归集继续重试；次日不重新注资 | S40、S51、脱敏回归 |
 | 归集前 gas 预补 / 注资不重复下发 / 向导 [10] 一键转回 | `src/core.js`（`topUpSweepGas`、`reactivateSweptGameWallets` 余额判断跳过重复下发、`WALLET_FUND_BNB` 默认 0.005）、`templates/autofts.sh.tpl`（`wiz_sweep_back`）、`templates/autofts.ps1.tpl`（`Invoke-SweepBack`） | **新增** | 钱包有代币但缺归集 gas → 列表账户补 1.5× 所需；一键转回 = `core.js sweep` | S51、M12、M13、`release-consistency.js` |
 | 归因: `CLIENT_FORBIDDEN` → `BUSINESS` + 启动告警 | `src/v9/ops/attribution.mjs`（`BUSINESS_CODES`）、`src/core.js`（`BROWSER_AUTO=false` 且 `FSTAR_ENABLED` 时启动告警） | **改动** | 2026-12-26 真实观测：FStar 许可 API 需浏览器页面上下文（Node 通道 403 CLIENT_FORBIDDEN）；不作封禁证据 | `ops-modules.test.mjs`、`release-consistency.js` |
+
+## 8. v1.14.0 增量（基于 v1.13.0；2026-12-26）
+
+> v1.14.0 继续原地增量：许可签发链、节点池/nonce、验证码、安全护栏、三平台脚本、扩展全部复用；新增逻辑拆为纯模块 `src/v9/ops/wallet-lifecycle.mjs`、`ip-rotation.mjs`、`miners.mjs` 并打包进 `src/v9.js`，由 `src/core.js` 接线。
+
+| v1.14.0 能力 | 去处（文件 / 函数） | 复用 / 改动 / 新增 | 语义与边界 | 对应测试 |
+|---|---|---|---|---|
+| 多代理向导 [11] 代理管理（查看/添加/编辑/删除/清空/体检/代理池设置/换 IP 设置/RPC 地域映射） | `templates/autofts.sh.tpl`、`templates/autofts.ps1.tpl`（`wiz_menu_proxy` / `Show-MenuProxy`、`wiz_proxy_*` / `*‑Proxy*`）；`src/core.js` `cmdWalletAdmin`（`proxy-list*`/`proxy-add`/`proxy-edit`/`proxy-del`/`proxy-clear`）、`cmdProxyTest` | **新增** | 凭据/rotateUrl/VPN 命令输入不回显、不打印、不落日志；添加经 stdin JSON；就地保存 `PROXY_POOL` | M14/M15、S58 |
+| 代理速度优先 + RPC 同地域 + 容量约束 | `src/v9/ops/affinity.mjs`（`speedFirst=true`、延迟排序、同地域 `rpcFor`）、`src/v9/ops/proxy-pool.mjs`（`setLatency`/`setExitIp`/`markRotated`）、`src/core.js`（`healthCheckProxies` 写延迟、`affinityNodeFor`） | **改动** | 低延迟优先，受 `PROXY_CAPACITY_C`/窗口/冷却约束；无地域映射按延迟排序；`PROXY_STRICT` 不回退直连 | S58、ops-modules |
+| 每日限制标记一天 | `src/v9/ops/wallet-lifecycle.mjs`（`isDailyLimitCode/Message/Error`、`dailyLimitPatch`、`isDailyLimitExpired`、`clearDailyLimitFields`）；`src/core.js`（`markWalletDailyLimited`、`clearExpiredDailyLimits` 启动/周期） | **新增** | 只标 `daily_limited` + 到期时间（默认次日 UTC+8 00:00），不是封号；到期自动清除恢复入场 | S53、ops-modules |
+| 1000 个储备钱包（不调用/自动补足） | `wallet-lifecycle.mjs`（`isReserveRecord`、`planReserveTopUp`、`makeReserveRecord`）；`src/core.js`（`ensureReserveWallets`、`promoteReserveWallet`、主循环过滤储备） | **新增** | 储备 `ENABLED=false`/`STATUS=reserve` 不参与调度/注资/统计；在岗被封或删除时提升并补足；实际调用数量仍为在岗数 | S52、S55、ops-modules |
+| 安全删除不可用生成钱包 | `wallet-lifecycle.mjs`（`canDeleteWallet`）；`src/core.js`（`cleanupSafeWallets`、`cmdCleanup`、`minerDeletionBlockReason`、`wadmin del/clear` 护栏） | **新增** | 链上核实无矿机/无币/不可参加才删；列表/储备/矿机保护期永不删；写 `alerts.jsonl` | S55、ops-modules |
+| 时间记录 + 隔日空闲补转出 + 转入/转出互斥 | `wallet-lifecycle.mjs`（`parseTimeMs`、`isPendingSweepRecord`、`findMissedSweeps`、`pendingSweepPatch`、`sweepSuccessPatch`、`fundSuccessPatch`）；`src/core.js`（`beginTransfer/endTransfer`、`retryOverdueSweeps`、`sweepAllWallets` 改造） | **新增/改动** | `LAST_FUNDED_AT`/`SWEPT_AT`/`PENDING_SWEEP`；次日空闲补转出；同钱包转入与转出互斥（`TRANSFER_BUSY_TIMEOUT_MS`） | S54、ops-modules |
+| IP 被封立即换 IP（同代理/切换代理/VPN） | `src/v9/ops/ip-rotation.mjs`（`planIpRotation`、`parseExitIpResponse`、`isExitIpChanged`、`IpRotationTracker`）；`src/core.js`（`rotateProxyIp`、`switchProxyForIp`、`rotateVpnIp`、`handleIpBan`、`probeExitIpViaProxy`） | **新增** | 检测 IP 级封禁/钱包封禁归因到代理；按模式执行并校验出口 IP 变化；失败回退告警不泄露真实 IP | S57、ops-modules |
+| 矿机扫描/保护/选择账号提前撤仓/选择账号转出 | `src/v9/ops/miners.mjs`（`normalizeV9Position`/`normalizeFstarPosition`/`normalizeLegacyLock`/`normalizeLegacyMachine`、`hasActiveMiner`、`minerProtectionUntil`、`buildV9WithdrawMins`/`buildFstarWithdrawMins`、`planMinerWithdraw`）；`src/core.js`（`scanMinerPositions`、`runMinerScanAll`、`cmdMiners`、向导 [12]） | **新增** | 扫描 V9+FStar+旧矿机/游戏锁仓；`MINER_RELEASE_DAYS=100` 保护期严禁删；`--select` 多选/全选；撤仓滑点保护；转出走归集规则且列表账号永不发送 | S56、S55、ops-modules |
+| CLI / 发行 | `templates/autofts.{sh,ps1}.tpl`（`--cleanup`/`--miners`/`--proxy-test`）、`config.example.json`、`README.md`、`RELEASE_NOTES.md`、docs、`test/release-consistency.js`、`test/sim/modes.js` M14/M15 | **扩展** | 产物仍旧五个 + 扩展附件，附件名 `autofts-extension-1.14.0.*` | 24/24 套、M14/M15 |

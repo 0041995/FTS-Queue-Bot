@@ -18,6 +18,13 @@
  *   S49 次日重新注资(2.txt): 昨日已归集的钱包由资金账户重新注资 → 重新进入今日调度并入场
  *   S50 代理体检 + 代理↔RPC 同区亲和 + 钱包→代理绑定持久化 (v1.13.0)
  *   S51 归集安全加固: 钱包有代币缺 BNB gas → 列表账户预补 gas 后转回(资金守恒无损失); quarantined 钱包资金转回但记录保持 quarantined
+ *   S52 储备钱包: 生成并保持储备稳定(ENABLED=false 暂不调用/不注资) + 在岗钱包被封时启用储备替代(调用数量不变)
+ *   S53 官方每日限制标记: daily_limited 只标记当天(至次日 UTC+8) → 次日自动取消恢复入场; FStar 子币同理
+ *   S54 隔日空闲补转出 + 转入/转出互斥: 第一天未转出/失败标记 PENDING_SWEEP → 次日/空闲补转出; 待转出期间暂缓注资
+ *   S55 安全删除生成钱包: 无矿机(V9+FStar)+无币+不可参加游戏才删除; 有矿机/有余额绝不删除并写保护
+ *   S56 矿机扫描 + 多选/全选提前撤仓 + 选择账号转出: 母币/子币矿机都扫描; 释放结束前严禁删除
+ *   S57 IP 被封立即换 IP: 同代理 rotateUrl(验证出口 IP 变化) / 未生效切换代理 / 直连 VPN 重拨 / 无替代保持停用
+ *   S58 代理管理/速度优先: wadmin 代理增删改查(不泄漏凭证) + 延迟入库后低延迟代理优先 + proxy-test 体检
  *
  * 用法: node test/ops-sim-e2e.js [--only S41]
  */
@@ -28,7 +35,7 @@ const path = require('path');
 const ROOT = path.dirname(__dirname);
 const strip = s => String(s || '').replace(/\x1b\[[0-9;]*m/g, '');
 const only = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
-const SCENARIOS = ['S38', 'S39', 'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51'].filter(s => !only || s === only);
+const SCENARIOS = ['S38', 'S39', 'S40', 'S41', 'S42', 'S43', 'S44', 'S45', 'S46', 'S47', 'S48', 'S49', 'S50', 'S51', 'S52', 'S53', 'S54', 'S55', 'S56', 'S57', 'S58'].filter(s => !only || s === only);
 
 let failed = 0;
 const t0 = Date.now();
@@ -46,5 +53,5 @@ for (const s of SCENARIOS) {
     out.split('\n').filter(l => /❌|异常|Error|超时/.test(l)).slice(0, 14).forEach(l => console.log('      ' + l.trim()));
   }
 }
-console.log(`\nv1.13.0 运维调度/钱包角色 模拟链端到端: ${SCENARIOS.length - failed}/${SCENARIOS.length} 场景通过 (${Math.round((Date.now() - t0) / 1000)}s)`);
+console.log(`\nv1.14.0 运维调度/钱包角色/换IP/矿机/储备/安全删除 模拟链端到端: ${SCENARIOS.length - failed}/${SCENARIOS.length} 场景通过 (${Math.round((Date.now() - t0) / 1000)}s)`);
 process.exit(failed ? 1 : 0);

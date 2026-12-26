@@ -5,10 +5,91 @@
 > 帮你自动排队、自动领退款和 FTS 空投、自动处理中奖额度的本地小工具。
 > 不托管资金、不抽成、不联网上传私钥。
 >
-> **当前版本：v1.13.0**（官网对齐：V9 主房 Room 3 (10U·200席) 自动纳入 + FStar 新队列 0xDAaC…；列表账号=资金账户只出资不入场，游戏钱包由脚本按代理数生成并添加、资金账户按需补足、日终归集回列表账号（归集前 gas 预补 + 已隔离钱包同样转回）、次日重新注资、被ban钱包只标 quarantined 不删除并立即把资金转回列表账户、--init 向导 [10] 一键转回；多协议代理 http/https/socks4/4a/5/5h + 每个代理独立受管浏览器（本地中继）+ 代理体检 + 钱包→代理绑定持久化 + 代理↔RPC 同区亲和；429/业务错误不再误判钱包封禁；静默失败误报修复。详见 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）
+> **当前版本：v1.14.0**（多代理设置引导 [11] 代理管理：查看/添加/编辑/删除/清空/体检/代理池设置/换 IP 设置/RPC 地域映射；代理延迟速度优先 + 代理↔RPC 同地域、钱包数按有效代理数生成、时间窗容量 C 约束；官方每日限制标记一天(次日 UTC+8 自动取消) + 1000 个储备钱包账号(不调用/按需启用/自动补足)；安全删除生成钱包（链上确认无矿机/无币/已无法参加游戏）+ `--cleanup`/`--miners`/`--proxy-test`；IP 被封立即同代理换 IP/切换代理/VPN 重拨；V9+FStar 子母币矿机扫描/保护/选择账号提前撤仓/选择账号转出(向导 [12] 矿机与钱包守护)；隔日空闲补转出 + 转入/转出互斥 + 时间记录；默认抢位区间放宽为 0~220。详见 [RELEASE_NOTES.md](RELEASE_NOTES.md) 与 [docs/TEST-REPORT.md](docs/TEST-REPORT.md)）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Latest Release](https://img.shields.io/github/v/release/0041995/FTS-Queue-Bot)](https://github.com/0041995/FTS-Queue-Bot/releases/latest)
+
+---
+
+## 🆕 v1.14.0 更新（2026-12-26，基于 v1.13.0）
+
+**原地升级**：`--update` 或覆盖 `autofts.sh` / `autofts.ps1`；旧 `config.json` / `wallets.json` 自动兼容；扩展附件名为 `autofts-extension-1.14.0.crx` / `autofts-extension-1.14.0.zip`（固定 ID 不变）。**行为变化请先读**：① 达到官方每日场次限制（不只是封号）也会把该钱包标记为 `daily_limited`，只标记当天，次日 UTC+8 00:00 自动取消；② 默认生成并储备 1000 个储备钱包账号（`WALLET_RESERVE_COUNT=1000`，`ENABLED=false` / `STATUS=reserve`，不调用、不注资、不参与钱包数/出资），在岗钱包被封或删除时按需启用并自动补足；③ 自动安全清理不可用生成钱包默认开启（必须链上确认无任何矿机、无任何币、已无法参加游戏，列表账号/储备账号/矿机保护期内账号永不删除）；④ 代理默认速度优先调度，IP 被封立即换 IP（同代理换 IP → 切换其他代理 → VPN 重拨 → 放弃），`PROXY_FALLBACK_DIRECT` 仍默认 `false`；⑤ 默认抢位人数区间由 30/60 放宽为 **0/220**，尽量不因人数区间错过入场。
+
+> 记号：**已验证** = 本地模拟链 / 单元测试 / 本地回环 mock 实际通过；**推断 / 待验证** = 未在真实环境核对（见 [docs/UNVERIFIED.md](docs/UNVERIFIED.md)）。自动测试不访问真实生产许可接口、不发真实交易、不花真钱。
+
+### 1）多代理设置与用户引导（[11] 代理管理，参照账号管理）
+
+- `--init` 主菜单新增 **[11] 代理管理**（bash 与 PowerShell 两套向导一致）：
+  - `[1] 查看代理列表`：展示序号、类型（住宅/机房/移动/未知）、地域、名称、绑定 RPC、同代理换 IP 是否已配置、超时、TLS 设置；**凭据一律隐藏**（只显示 `//***@` 掩码与“已配置”）。
+  - `[2] 添加代理`：逐步引导填写代理 URL（`http://`/`https://`/`socks5://`/`socks5h://`，可带 `user:pass@` 凭据，输入不回显）、类型 `residential/datacenter/mobile/unknown`、地域标记（如 `jp/us/hk`）、名称、绑定 RPC 节点、单请求超时、是否跳过 TLS 校验、TLS SNI、同代理换 IP URL（可选，输入不回显）、换 IP 后等待毫秒；保存时通过标准输入 JSON 交给 `wadmin proxy-add`，不进命令行参数、不打印密码/换IP地址。
+  - `[3] 编辑代理`：按序号修改类型/地域/名称/rotateUrl/rotateDelayMs/timeoutMs/rpcNodes/tlsInsecure/sni。
+  - `[4] 删除代理` / `[5] 清空代理池`：带确认提示。
+  - `[6] 代理体检与出口 IP`：调用 `node core.js proxy-test`（等价命令行 `--proxy-test`），逐个测试 HTTPS 隧道连通、延迟与出口 IP；结果写回代理池，延迟越低越优先；不输出凭据或换 IP 地址。
+  - `[7] 代理池设置`：引导修改 `PROXY_CAPACITY_C`（每代理安全容量 C，默认 6）、`PROXY_WINDOW_MS`（默认 600000）、`PROXY_COOLDOWN_MS`（默认 300000）、`PROXY_BAN_COOLDOWN_MS`（默认 3600000）、`PROXY_STRICT`（严格模式，默认关）、`PROXY_FALLBACK_DIRECT`（回退直连，默认关；界面明确提示会暴露真实 IP 不建议开）、`PROXY_HEALTHCHECK`、`PROXY_HEALTH_TIMEOUT_MS`、`PROXY_ATTRIBUTION`、`PROXY_BAN_MIN_WALLETS`、`PROXY_WALLET_BAN_PROXIES`、`PROXY_ATTRIBUTION_WINDOW_MS`、`PROXY_BINDINGS_FILE`、`CAPACITY_POLICY`（warn/throttle/block，默认 warn）、`CAPACITY_ACK`。
+  - `[8] 换 IP 设置`：`IP_ROTATE_ENABLED`、`IP_ROTATE_MODE`（auto/same/switch/vpn）、`IP_ROTATE_CHECK_URL`、`IP_ROTATE_TIMEOUT_MS`、`IP_ROTATE_DELAY_MS`、`IP_ROTATE_MIN_INTERVAL_MS`、`IP_ROTATE_MAX_ATTEMPTS`、`IP_ROTATE_VERIFY`、`VPN_ROTATE_COMMAND`（输入不回显，摘要只显示“已配置（隐藏）”）与 `VPN_ROTATE_TIMEOUT_MS`。
+  - `[9] RPC 地域映射`：输入 `URL=region,URL=region`（如 `https://bsc-dataseed.binance.org=jp,https://rpc.ankr.com/bsc=us`），格式校验后保存为 `RPC_REGION_MAP` JSON；输入 `-` 清空。
+- 命令行/账号管理同源子命令：`node core.js wadmin proxy-list` / `proxy-list-text` / `proxy-add`（stdin JSON 或每行一个代理）/ `proxy-edit <idx> <field> <value>` / `proxy-del <idx>` / `proxy-clear`；`wadmin inspect <idx>` 返回矿机保护/每日限制/待转出/时间戳等详情；`wadmin list`/`list-text` 标出储备、每日限制、矿机保护、待转出状态。
+
+### 2）代理与钱包、RPC 配合提速（速度最快且正常参加）
+
+- **延迟优先调度**：`src/v9/ops/affinity.mjs` 的 `AffinityScheduler` 默认 `speedFirst=true`，按代理延迟从低到高排序，再结合同代理容量 C 与冷却约束选择；`healthCheckProxies` 与 `proxy-test` 把实测延迟写回 `ProxyPool`；业务路径与健康检查使用同一份延迟数据。
+- **代理 ↔ RPC 同地域**：`RPC_REGION_MAP` 将 RPC 节点标记地域，调度时为代理优先选择同地域 RPC（`rpcFor`）；未配置时按实测延迟自动排序。
+- **钱包数按有效代理数生成**：游戏钱包数量 = 有效代理数 × `GAME_WALLETS_PER_PROXY`（默认 1），且受每代理容量 C 约束；储备钱包不计入有效代理/在岗数量。
+- **容量与封禁保护**：每个代理在时间窗内最多承载 C 个钱包，超限按 `CAPACITY_POLICY`（warn/throttle/block）处理；多钱包同代理异常可归因到整段代理封禁冷却；`PROXY_STRICT` 开启时无可用代理就等待，绝不静默回退直连。
+
+### 3）每日限制标记（只标一天）+ 1000 个储备钱包
+
+- **官方每日限制也标记**：除封号/受限判断外，V9 与 FStar 入场返回官方每日限制（如 `daily round limit`、`roundsRemainingToday=0`、每日限额/次数用尽等）时，把钱包标为 `STATUS=daily_limited`，写入 `DAILY_LIMITED=true`、`DAILY_LIMITED_SCOPE`（`v9`/`fstar`/`all`）、`DAILY_LIMITED_AT`、`DAILY_LIMITED_UNTIL`（默认到次日 UTC+8 00:00，可用 `WALLET_DAILY_LIMIT_TTL_MS` 调整上限）。只标记当天；启动与周期任务在到期后自动清除标记恢复入场（不会当成封号，不会转出/删除资金）。可通过 `WALLET_DAILY_LIMIT_MARK` 开关。
+- **储备 1000 个钱包账号**：`WALLET_RESERVE_COUNT=1000`（向导 [12]→[5] 可改），启动时若不足自动生成并加密写入 `wallets.json`：`ENABLED=false`、`STATUS=reserve`、`RESERVE=true`、`ORIGIN=reserve`、`ROLE=game`；不参与调度/入场/领取/出资/统计，不会被注入资金。在岗游戏钱包被封/隔离/删除时按需把储备提升为 `active` 并补足；`WALLET_RESERVE_REFILL=true` 保持储备数量稳定。实际调用仍只调用原有数量的在岗游戏钱包（按有效代理数生成），储备账号默认不调用。
+- `wadmin del`/`wadmin clear` 对生成的钱包默认拒绝（`clear` 还会检查矿机保护），需要显式 `--force` 或先走链上核实的 `core.js cleanup`。
+
+### 4）记录时间、隔日空闲补转出、转入/转出互斥
+
+- 每个钱包记录关键时间：`LAST_FUNDED_AT`（最近转入/注资）、`SWEPT_AT`（最近转出/归集）、`LAST_SWEEP_AT`、`PENDING_SWEEP` 等；`wadmin inspect <idx>` 可查看。
+- **隔日补转出**：当天该转出但因繁忙/窗口错过没转出的钱包，次日空闲时由 `sweepAllWallets` 补转出（`SWEEP_IDLE_RETRY=true`，重试间隔 `SWEEP_RETRY_MS`）；失败保留资金并标记 `PENDING_SWEEP=true`，下次空闲重试；可在主循环/启动空闲时触发。
+- **转入/转出互斥**：`OPS.transferBusy` 以钱包地址加锁；转入（注资/补 gas/补门票）与转出（归集/补转出/隔离转回）同一钱包互斥，等待上限 `TRANSFER_BUSY_TIMEOUT_MS`，避免“刚转入又被转走”或“转出中途被注资”的矛盾；转出规则与每日归集一致（先代币后 BNB、预留 gas、只转游戏钱包、列表/资金账户永不转出）。
+
+### 5）IP 被封立即换 IP（脚本内判断 + 立即执行）
+
+- **判断**：许可/入场请求出现 IP 级封禁（HTTP 403/429/451、`nginx 403`、出口 IP 变化等）或钱包封禁/受限归因到代理时，触发换 IP；业务失败仍不误判。
+- **换 IP 策略**（`IP_ROTATE_MODE`，默认 `auto`）：
+  1. `same`：调用当前代理的 `rotateUrl` 同代理换 IP（等待 `rotateDelayMs`/`IP_ROTATE_DELAY_MS`，再经 `IP_ROTATE_CHECK_URL` 验证出口 IP 变化；`IP_ROTATE_VERIFY=false` 可跳过校验）；
+  2. `switch`：切换到其他可用代理（优先未封禁/低延迟）；
+  3. `vpn`：执行 `VPN_ROTATE_COMMAND` 做本机/VPN 重拨并验证出口 IP 变化（`VPN_ROTATE_TIMEOUT_MS`）；
+  4. 都不可用或达到 `IP_ROTATE_MAX_ATTEMPTS` → 停用该出口并告警，不回退真实 IP（除非显式 `PROXY_FALLBACK_DIRECT=true`）；`auto` 按上述顺序自动尝试，受 `IP_ROTATE_MIN_INTERVAL_MS` 最小间隔限制。
+- 直连模式（无代理池）下检测到 IP 被封时，若有 `VPN_ROTATE_COMMAND` 则执行 VPN 重拨换本机出口 IP，否则明确告警提示配置代理/rotateUrl/VPN。
+
+### 6）矿机扫描、选择账号提前撤仓、选择账号转出（V9 母币 + FStar 子币）
+
+- **扫描**：`MINER_TRACK=true`（默认）定时（`MINER_SCAN_MS`，并发 `MINER_SCAN_CONCURRENCY`）及手动 `node core.js miners scan` 扫描所有游戏钱包的矿机相关链上状态：V9 `PositionVault`、V9 `gameLockV7` / legacy `gameLockV7`、legacyMining/v8 矿机、FStar `PositionVault` / `miningVault`，以及对应 LP pair 余额/总供应量；写入 `MINER_ACTIVE`、`MINER_UNTIL`（按 `MINER_RELEASE_DAYS=100` 释放期/链上结束时间取较晚者）、`MINER_LAST_SCAN_AT`。
+- **保护**：`MINER_ACTIVE=true` 或 `MINER_UNTIL` 未到期（矿机释放结束前）的钱包**严禁删除**：自动清理、`wadmin del`、`wadmin clear` 一律拒绝；`wadmin inspect` 返回 `minerDeletionBlock`。
+- **选择账号提前撤仓**：`node core.js miners list` 列出可选游戏钱包（不含列表/储备/已删除/受保护列表账号；已隔离钱包也可选以回收资产），`node core.js miners withdraw --select 1,3` 或 `--select all`（可加 `--dry-run` 演练）。按链上仓位调用撤仓（V9 `withdrawPosition` / 游戏锁仓 `withdrawGameLP` / FStar `withdrawPosition` / 旧矿机撤仓），最小成交额按 `MINER_WITHDRAW_SLIPPAGE_BPS=200`（2%）与 LP 储备/总供应量计算滑点保护；撤仓后重新扫描，仓位关闭则解除保护（但矿机释放期字段仍按链上实际结束时间保护）。该逻辑同时有向导 **[12] 矿机与钱包守护 → [2] 选择账号提前撤仓**（支持多选/全选与演练）。
+- **选择账号转出**：`node core.js miners sweep --select 1,3|all` 或向导 **[12]→[3]**，规则同每日归集（转回各自列表账户，先代币后 BNB，预留 gas）；列表账号永不发送转出。
+
+### 7）安全删除钱包（链上完全核实）
+
+- 只有**脚本生成/托管的游戏钱包**才可能被删除；删除前逐项链上核实：① 无任何矿机仓位（V9/FStar 子母币 + 旧矿机/游戏锁仓）；② 无任何该脚本跟踪的代币余额（USDT/FTS/FSTAR 等）且 BNB 余额为 0；③ 已无法参加游戏（`quarantined`/已隔离、失效/受限等不可入场状态）；④ 不在矿机保护期内、不是储备/列表/资金账户。任一不满足即保留并记录原因。
+- 自动清理默认开启（`WALLET_AUTO_DELETE=true`，周期 `WALLET_CLEANUP_MS=600000`，启动延迟 `WALLET_CLEANUP_INITIAL_DELAY_MS=60000`）；手动 `node core.js cleanup --dry-run` 先预览，`node core.js cleanup` 执行；向导 **[12]→[4]** 同样先预览再确认。每次删除写 `logs/alerts.jsonl` 留痕（`wallet-deleted`，含地址、原因、时间）；成功删除后必要时补足储备钱包。
+
+### 8）不合理的旧设定修正
+
+- 默认抢位人数区间从 `30~60` 放宽为 **`0~220`**（`SNIPE_MIN_COUNT=0`、`SNIPE_MAX_COUNT=220`；向导默认/恢复默认同步），避免人数区间过滤导致正常场次被错过。
+- 代理选择从“仅绑定/顺序”改为延迟优先且保留容量与同地域 RPC 加速；代理失败默认不回退直连；每日限制不再等同封号，只标记一天；每日限制/封号均不会直接丢弃钱包，先安全转出资金并区分可恢复状态。
+- `wadmin del`/`clear` 默认增加护栏，防止误删仍有矿机/资金/在用的生成钱包；转出与转入互斥避免资金抖动。
+
+### 9）新命令 / 新配置 / 快捷入口汇总
+
+| 入口 | 说明 |
+|---|---|
+| `bash autofts.sh --cleanup [--dry-run]` / `powershell -File autofts.ps1 --cleanup` | 安全清理不可用生成钱包（先预览） |
+| `--miners scan|list|withdraw --select 1,3|all [--dry-run]|sweep --select ...` | 矿机扫描/列表/提前撤仓/按账号转出 |
+| `--proxy-test` | 代理体检（隧道/延迟/出口 IP，不打印凭据） |
+| `node core.js wadmin proxy-*` | 代理增删改查（向导 [11] 与 CLI 同源） |
+| 向导 `[11] 代理管理` / `[12] 矿机与钱包守护` | 两套脚本（bash / PowerShell）一致；账号管理仍为 `[1]` |
+| 测试 | `test/ops-modules.test.mjs` 34 项、`test/ops-sim-e2e.js` S38–S58（含 S52 储备 / S53 每日限制 / S54 补转出 / S55 清理 / S56 矿机 / S57 换IP / S58 代理速度）、`test/sim/modes.js` M1–M15（含 M14/M15 新向导）、`test/run-all.js` 24 套 |
+
+新增配置项（`config.example.json` 已含默认值）：`WALLET_DAILY_LIMIT_MARK/TTL_MS`、`WALLET_RESERVE_COUNT/REFILL`、`WALLET_AUTO_DELETE/CLEANUP_MS/INITIAL_DELAY_MS`、`SWEEP_IDLE_RETRY/RETRY_MS`、`TRANSFER_BUSY_TIMEOUT_MS`、`IP_ROTATE_ENABLED/MODE/CHECK_URL/TIMEOUT_MS/DELAY_MS/MIN_INTERVAL_MS/MAX_ATTEMPTS/VERIFY`、`VPN_ROTATE_COMMAND/TIMEOUT_MS`、`V9_POSITION_VAULT_ADDR`、`V9_GAME_LOCK_V7_ADDR`、`V9_LEGACY_GAME_LOCK_V7_ADDR`、`FSTAR_POSITION_VAULT_ADDR`、`FSTAR_MINING_VAULT_ADDR`、`V9_PAIR_ADDR`、`FSTAR_PAIR_ADDR`、`MINER_TRACK/SCAN_MS/SCAN_CONCURRENCY/RELEASE_DAYS/WITHDRAW_SLIPPAGE_BPS`。
 
 ---
 

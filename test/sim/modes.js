@@ -39,7 +39,10 @@ const BASE_CONFIG = {
   CLAIM_INTERVAL_MS: 5000, MIN_BNB_GAS: 0.005, APPROVE_ROUNDS: 1,
   RPC_MIN_SPACING_MS: 20, ACCOUNT_STAGGER_MS: 50, NODE_POOL_ENABLED: true,
   WEB_AUTO_SYNC: false, WEB_SYNC_ALLOW_FUNDS_KEYS: false, AUTO_UPDATE: false,
-  BROWSER_AUTO: false, EXTENSION_MODE: 'off', CAPTCHA_AUTO_SOLVE: false, FSTAR_ENABLED: false, SITE_DISCOVERY: false
+  BROWSER_AUTO: false, EXTENSION_MODE: 'off', CAPTCHA_AUTO_SOLVE: false, FSTAR_ENABLED: false, SITE_DISCOVERY: false,
+  SWEEP_ENABLED: false, PROXY_HEALTHCHECK: false,
+  WALLET_DAILY_LIMIT_MARK: false, WALLET_RESERVE_COUNT: 0, WALLET_AUTO_DELETE: false, MINER_TRACK: false,
+  IP_ROTATE_ENABLED: false, SWEEP_IDLE_RETRY: false
 };
 const BASE_ENV = {
   FTS_POLL_MS: '300', FTS_TX_WAIT_MS: '5000', FTS_DRAIN_MS: '1500',
@@ -540,6 +543,114 @@ mode('M13 --init PowerShell 向导 [10] 一键转回: 新建游戏钱包资金�
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { }
   }
 }, 150000);
+
+
+// ---------- v1.14.0: 配置向导 [11] 代理管理 / [12] 矿机与钱包守护 ----------
+function wizardGuardInput() {
+  const proxyUrl = 'http://alice:s3cr3t@127.0.0.1:8888';
+  const rotateUrl = 'http://127.0.0.1:8888/rotate?token=ROTATESECRET';
+  return [
+    '11',
+    '2', proxyUrl, 'residential', 'jp', 'jp-1', 'https://rpc1.example', '5000', 'n', 'sni.example', rotateUrl, '1000',
+    '1',
+    '3', '1', '2', 'us',
+    '7', '8', '300000', '60000', '120000', 'y', 'n', 'y', '4000', 'y', '3', '3', '600000', 'bindings.json', '2', 'y',
+    '8', 'y', '2', 'https://ip.example/check', '6000', '500', '10000', '3', 'y', '-', '15000',
+    '9', 'https://rpc1.example=jp,https://rpc2.example=us',
+    '0',
+    '12',
+    '5', 'y', '3600000', '10', 'y', 'y', '120000', '30000', 'y', '30000', '60000', 'y', '600000', '2', '100', '300',
+    '0',
+    '9'
+  ].join('\n') + '\n';
+}
+function verifyWizardGuard(sim, outText, label) {
+  const cfg = JSON.parse(fs.readFileSync(path.join(sim.dir, 'config.json'), 'utf8'));
+  const pp = Array.isArray(cfg.PROXY_POOL) ? cfg.PROXY_POOL : [];
+  check(`${label}: [11] 添加并编辑代理: PROXY_POOL 1 个对象, 类型/地域(已改为us)/RPC/超时/换IP接口齐全`,
+    pp.length === 1 && pp[0].url === 'http://alice:s3cr3t@127.0.0.1:8888' && pp[0].type === 'residential' && pp[0].region === 'us' &&
+    pp[0].name === 'jp-1' && Array.isArray(pp[0].rpcNodes) && pp[0].rpcNodes[0] === 'https://rpc1.example' && pp[0].timeoutMs === 5000 &&
+    typeof pp[0].rotateUrl === 'string' && pp[0].rotateUrl.includes('/rotate') && pp[0].rotateDelayMs === 1000,
+    JSON.stringify(pp));
+  check(`${label}: [11] 代理池设置保存(PROXY_CAPACITY_C=8 / 严格=开 / 回退直连=关 / 策略=throttle / 确认=开 / 绑定文件)`,
+    cfg.PROXY_CAPACITY_C === 8 && cfg.PROXY_WINDOW_MS === 300000 && cfg.PROXY_COOLDOWN_MS === 60000 && cfg.PROXY_BAN_COOLDOWN_MS === 120000 &&
+    cfg.PROXY_STRICT === true && cfg.PROXY_FALLBACK_DIRECT === false && cfg.PROXY_HEALTHCHECK === true && cfg.PROXY_HEALTH_TIMEOUT_MS === 4000 &&
+    cfg.PROXY_ATTRIBUTION === true && cfg.PROXY_BAN_MIN_WALLETS === 3 && cfg.PROXY_WALLET_BAN_PROXIES === 3 && cfg.PROXY_ATTRIBUTION_WINDOW_MS === 600000 &&
+    cfg.PROXY_BINDINGS_FILE === 'bindings.json' && cfg.CAPACITY_POLICY === 'throttle' && cfg.CAPACITY_ACK === true,
+    JSON.stringify({ c: cfg.PROXY_CAPACITY_C, s: cfg.PROXY_STRICT, f: cfg.PROXY_FALLBACK_DIRECT, p: cfg.CAPACITY_POLICY, a: cfg.CAPACITY_ACK }));
+  check(`${label}: [11] 换 IP 设置保存(模式 same / URL / 超时 / 最大次数 3 / VPN 命令已清除)`,
+    cfg.IP_ROTATE_ENABLED === true && cfg.IP_ROTATE_MODE === 'same' && cfg.IP_ROTATE_CHECK_URL === 'https://ip.example/check' &&
+    cfg.IP_ROTATE_TIMEOUT_MS === 6000 && cfg.IP_ROTATE_DELAY_MS === 500 && cfg.IP_ROTATE_MIN_INTERVAL_MS === 10000 &&
+    cfg.IP_ROTATE_MAX_ATTEMPTS === 3 && cfg.IP_ROTATE_VERIFY === true && cfg.VPN_ROTATE_COMMAND === '' && cfg.VPN_ROTATE_TIMEOUT_MS === 15000,
+    JSON.stringify({ m: cfg.IP_ROTATE_MODE, v: cfg.VPN_ROTATE_COMMAND, a: cfg.IP_ROTATE_MAX_ATTEMPTS }));
+  check(`${label}: [11] RPC 地域映射保存`,
+    cfg.RPC_REGION_MAP && cfg.RPC_REGION_MAP['https://rpc1.example'] === 'jp' && cfg.RPC_REGION_MAP['https://rpc2.example'] === 'us',
+    JSON.stringify(cfg.RPC_REGION_MAP));
+  check(`${label}: [12] 矿机与钱包守护设置保存(储备 10 / TTL / 清理周期 / 隔日补转出 / 矿机扫描与滑点)`,
+    cfg.WALLET_DAILY_LIMIT_MARK === true && cfg.WALLET_DAILY_LIMIT_TTL_MS === 3600000 && cfg.WALLET_RESERVE_COUNT === 10 && cfg.WALLET_RESERVE_REFILL === true &&
+    cfg.WALLET_AUTO_DELETE === true && cfg.WALLET_CLEANUP_MS === 120000 && cfg.WALLET_CLEANUP_INITIAL_DELAY_MS === 30000 &&
+    cfg.SWEEP_IDLE_RETRY === true && cfg.SWEEP_RETRY_MS === 30000 && cfg.TRANSFER_BUSY_TIMEOUT_MS === 60000 &&
+    cfg.MINER_TRACK === true && cfg.MINER_SCAN_MS === 600000 && cfg.MINER_SCAN_CONCURRENCY === 2 && cfg.MINER_RELEASE_DAYS === 100 && cfg.MINER_WITHDRAW_SLIPPAGE_BPS === 300,
+    JSON.stringify({ r: cfg.WALLET_RESERVE_COUNT, m: cfg.MINER_SCAN_CONCURRENCY, s: cfg.MINER_WITHDRAW_SLIPPAGE_BPS }));
+  check(`${label}: 向导不泄露代理密码与换IP地址，列表只显示隐藏状态`,
+    !outText.includes('s3cr3t') && !outText.includes('ROTATESECRET') && /有效代理: 1 个/.test(outText) && /同代理换IP=已配置/.test(outText),
+    outText.split('\n').filter(l => /s3cr3t|ROTATESECRET/.test(l)).slice(0, 3).join(' | '));
+  check(`${label}: 向导输出包含代理管理与矿机守护引导界面`, outText.includes('---- 代理管理 ----') && outText.includes('---- 换 IP 设置（IP 被封立即换） ----') && outText.includes('---- 矿机与钱包守护 ----') && outText.includes('---- 矿机与钱包守护设置 ----'));
+}
+
+mode('M14 --init v1.14.0 配置向导 [11]代理管理/[12]矿机守护(管道输入, bash): 代理增改/容量/换IP/RPC映射/守护设置保存且不泄露凭据', async () => {
+  const sim = new ShellSim('M14');
+  try {
+    const w = ethers.Wallet.createRandom();
+    sim.writeConfig({ GAME_URL: 'http://127.0.0.1:1/dapp/game' });
+    fs.writeFileSync(path.join(sim.dir, 'wallets.json'), JSON.stringify({ wallets: [{ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO, ROLE: 'list' }] }, null, 2));
+    const ex = await sim.run(['--init'], { input: wizardGuardInput(), env: { FTS_ALLOW_PIPE_INIT: '1', FTS_WALLET_PASSWORD: '' }, timeout: 120000 });
+    const out = sim.text();
+    check('sh [11]/[12] 向导正常完成 exit 0', ex.code === 0, 'exit=' + JSON.stringify(ex) + ' tail=' + sim.lines.slice(-8).join(' | ').replace(/\x1b\[[0-9;]*m/g, ''));
+    verifyWizardGuard(sim, out, 'sh');
+    check('sh 主菜单包含 [11] 代理管理 与 [12] 矿机与钱包守护', out.includes('[11] 代理管理') && out.includes('[12] 矿机与钱包守护'));
+    const help = await sim.run(['--help'], { timeout: 30000 });
+    const hp = sim.lines.join('\n');
+    check('sh --help 列出 --cleanup/--miners/--proxy-test 三种新命令', help.code === 0 && /--cleanup/.test(hp) && /--miners/.test(hp) && /--proxy-test/.test(hp) && /模式\(共 12 个\)/.test(hp));
+  } finally { await sim.stop(); sim.cleanup(); }
+}, 150000);
+
+mode('M15 --init v1.14.0 配置向导 [11]代理管理/[12]矿机守护(管道输入, PowerShell): 与 bash 版一致的代理/换IP/守护设置', async () => {
+  const hasPwsh = cp.spawnSync('pwsh', ['-NoProfile', '-Command', '$PSVersionTable.PSVersion.Major'], { encoding: 'utf8' }).status === 0;
+  if (!hasPwsh) { console.log('    (跳过: 未找到 pwsh)'); return; }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fts-psguard-'));
+  let outText = '';
+  try {
+    fs.copyFileSync(DIST_PS1, path.join(dir, 'autofts.ps1'));
+    try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(dir, 'node_modules'), 'junction'); } catch (e) { try { fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(dir, 'node_modules'), 'dir'); } catch (e2) { } }
+    const w = ethers.Wallet.createRandom();
+    const cfg = Object.assign({}, BASE_CONFIG, { HTTP_POOL: ['http://127.0.0.1:1'], WSS_POOL: [], GAME_URL: 'http://127.0.0.1:1/dapp/game' });
+    fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify(cfg, null, 2));
+    fs.writeFileSync(path.join(dir, 'wallets.json'), JSON.stringify({ wallets: [{ ADDRESS: w.address, PRIVATE_KEY: w.privateKey, REFERRER: ADDR.ZERO, ROLE: 'list' }] }, null, 2));
+    const r = await new Promise(resolve => {
+      const child = cp.spawn('pwsh', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(dir, 'autofts.ps1'), '--init'], {
+        cwd: dir,
+        env: Object.assign({}, process.env, BASE_ENV, DEAD_PERMIT_BASE, { FTS_ALLOW_PIPE_INIT: '1', FTS_WALLET_PASSWORD: '', FTS_BROWSER_AUTO: 'false' }),
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      child.stdout.on('data', d => { outText += String(d); });
+      child.stderr.on('data', d => { outText += String(d); });
+      try { child.stdin.end(wizardGuardInput()); } catch (e) { }
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch (e) { } }, 120000);
+      child.on('close', code => { clearTimeout(t); resolve({ code }); });
+      child.on('error', e => { outText += String(e); clearTimeout(t); resolve({ code: -1 }); });
+    });
+    const clean = outText.replace(/\x1b\[[0-9;]*m/g, '');
+    const fakeSim = { dir };
+    check('ps1 [11]/[12] 向导正常完成 exit 0', r.code === 0, 'exit=' + r.code + ' tail=' + clean.split('\n').slice(-10).join(' | '));
+    // 去掉终端控制符后校验输出与配置
+    verifyWizardGuard(fakeSim, outText, 'ps1');
+    check('ps1 主菜单包含 [11] 代理管理 与 [12] 矿机与钱包守护', clean.includes('[11] 代理管理') && clean.includes('[12] 矿机与钱包守护'));
+  } finally {
+    try { fs.rmSync(path.join(dir, 'node_modules'), { recursive: true, force: true }); } catch (e) { }
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { }
+  }
+}, 160000);
 
 // ---------------- 主入口 ----------------
 (async () => {

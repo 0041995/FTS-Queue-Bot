@@ -62,7 +62,7 @@ function normalizeConfig(raw = {}) {
   const captchaMode = CAPTCHA_MODES.has(String(raw.captchaMode)) ? String(raw.captchaMode) : 'manual';
   const out = {
     root,
-    version: String(raw.version || '1.13.0'),
+    version: String(raw.version || '1.14.0'),
     gameUrl: String(raw.gameUrl || 'https://fatris.fans/dapp/game'),
     permitApiBase: String(raw.permitApiBase || 'https://fatris.fans/api/entry-permit').replace(/\/+$/, ''),
     fstarGameUrl: String(raw.fstarGameUrl || 'https://fatris.fans/fstar/'),
